@@ -1,0 +1,955 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  DEFAULT_MODULE_SELECTIONS,
+  type AgyFixpackConfig,
+  type HookInstallStatus,
+  type InstalledManifest,
+  type ModuleBChoice,
+  type ModuleDChoice,
+  type ModuleSelections,
+  type RulesTargetChoice,
+} from "../shared/types.ts";
+import { getHookInstallStatus, installAgyFixpackHooks, uninstallAgyFixpackHooks } from "../core/agy-binding.ts";
+import { getAgyFixpackState, type AgyFixpackState } from "../core/state.ts";
+import { checksumText, removeFencedBlock, renderManagedRulesContent, upsertFencedBlock } from "./rules-templates.ts";
+
+const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap", "agy-fast", "agy-dart"]);
+const VALID_MODULE_D = new Set<ModuleDChoice>(["unchanged", "smart-pretooluse-gate", "herdr-skip-perms-blacklist"]);
+const VALID_RULES_TARGETS = new Set<RulesTargetChoice>(["global-rule", "project-rule", "fenced-agents-md"]);
+const VALID_SUMMARIZER_MODES = new Set(["in-session-cached", "agy-cli", "openai-compatible"]);
+
+export const FEATURE_IDS = [
+  "session-binding",
+  "output-filter",
+  "auto-approve",
+  "rules",
+  "subagent-guard",
+  "stop-guard",
+  "compaction",
+  "keepalive",
+  "safety-monitor",
+] as const;
+
+export type FeatureId = (typeof FEATURE_IDS)[number];
+
+export interface ExtendedManifest extends InstalledManifest {
+  sessionBindingEnabled?: boolean;
+  outputCapBytes?: number;
+}
+
+export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelections> = {
+  minimal: {
+    moduleA: {
+      contextCompaction400k: true,
+      summarizerMode: "in-session-cached",
+      summarizerModel: "Gemini 4 Hydrogen (Medium)",
+      subagentBudgetGuard: true,
+      keepaliveCacheWarm: false,
+    },
+    moduleB: "none",
+    moduleC: {
+      target: "global-rule",
+      fastIo: true,
+      unattendedDiscipline: false,
+      subagentIsolation: false,
+    },
+    moduleD: "unchanged",
+    moduleE: {
+      stopTestGate: false,
+      safetyMonitor: false,
+    },
+  },
+  unattended: {
+    moduleA: {
+      contextCompaction400k: true,
+      summarizerMode: "in-session-cached",
+      summarizerModel: "Gemini 4 Hydrogen (Medium)",
+      subagentBudgetGuard: true,
+      keepaliveCacheWarm: true,
+    },
+    moduleB: "builtin-output-cap",
+    moduleC: {
+      target: "global-rule",
+      fastIo: true,
+      unattendedDiscipline: true,
+      subagentIsolation: false,
+    },
+    moduleD: "smart-pretooluse-gate",
+    moduleE: {
+      stopTestGate: false,
+      safetyMonitor: true,
+    },
+  },
+};
+
+export function manifestFilePath(stateDir?: string): string {
+  const root = stateDir ?? getAgyFixpackState().stateDir;
+  return join(root, "agy-fixpack", "installed-manifest.json");
+}
+
+function legacyManifestFilePath(stateDir?: string): string {
+  const root = stateDir ?? getAgyFixpackState().stateDir;
+  return join(root, "agy-next", "installed-manifest.json");
+}
+
+export function validateModuleSelections(selections: unknown): string[] {
+  const errors: string[] = [];
+  if (!selections || typeof selections !== "object") {
+    return ["selections must be an object."];
+  }
+  const s = selections as Partial<ModuleSelections>;
+  if (!s.moduleA || typeof s.moduleA !== "object") {
+    errors.push("moduleA is required.");
+  } else {
+    for (const k of ["contextCompaction400k", "subagentBudgetGuard", "keepaliveCacheWarm"] as const) {
+      if (typeof s.moduleA[k] !== "boolean") errors.push(`moduleA.${k} must be a boolean.`);
+    }
+    if (s.moduleA.summarizerMode !== undefined && !VALID_SUMMARIZER_MODES.has(s.moduleA.summarizerMode)) {
+      errors.push(`Invalid moduleA.summarizerMode '${String(s.moduleA.summarizerMode)}'.`);
+    }
+    if (s.moduleA.summarizerModel !== undefined && typeof s.moduleA.summarizerModel !== "string") {
+      errors.push("moduleA.summarizerModel must be a string.");
+    }
+  }
+  if (!VALID_MODULE_B.has(s.moduleB as ModuleBChoice)) {
+    errors.push(`Invalid Module B choice '${String(s.moduleB)}'. Module B is mutually exclusive single-select.`);
+  }
+  if (!s.moduleC || typeof s.moduleC !== "object") {
+    errors.push("moduleC is required.");
+  } else {
+    if (!VALID_RULES_TARGETS.has(s.moduleC.target)) {
+      errors.push(`Invalid moduleC.target '${String(s.moduleC.target)}'.`);
+    }
+    for (const k of ["fastIo", "unattendedDiscipline", "subagentIsolation"] as const) {
+      if (typeof s.moduleC[k] !== "boolean") errors.push(`moduleC.${k} must be a boolean.`);
+    }
+  }
+  if (!VALID_MODULE_D.has(s.moduleD as ModuleDChoice)) {
+    errors.push(`Invalid Module D choice '${String(s.moduleD)}'. Module D is mutually exclusive single-select.`);
+  }
+  if (!s.moduleE || typeof s.moduleE !== "object") {
+    errors.push("moduleE is required.");
+  } else {
+    for (const k of ["stopTestGate", "safetyMonitor"] as const) {
+      if (typeof s.moduleE[k] !== "boolean") errors.push(`moduleE.${k} must be a boolean.`);
+    }
+  }
+  return errors;
+}
+
+export function readInstalledManifest(stateDir?: string): ExtendedManifest | null {
+  const file = manifestFilePath(stateDir);
+  if (existsSync(file)) {
+    try {
+      return JSON.parse(readFileSync(file, "utf8")) as ExtendedManifest;
+    } catch {
+      return null;
+    }
+  }
+  const legacyFile = legacyManifestFilePath(stateDir);
+  if (existsSync(legacyFile)) {
+    try {
+      return JSON.parse(readFileSync(legacyFile, "utf8")) as ExtendedManifest;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function writeAtomic(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, "utf8");
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function resolveRulesPath(
+  target: ModuleSelections["moduleC"]["target"],
+  home: string,
+  projectDir?: string,
+): string {
+  if (target === "project-rule") {
+    return join(projectDir || process.cwd(), ".agents", "rules", "agy-fixpack.md");
+  }
+  if (target === "fenced-agents-md") {
+    return join(projectDir || process.cwd(), "AGENTS.md");
+  }
+  return join(home, ".gemini", "config", "rules", "agy-fixpack.md");
+}
+
+function cleanupLegacyRuleFiles(home: string, projectDir?: string): void {
+  const candidates = [
+    join(home, ".gemini", "config", "rules", "agy-next.md"),
+    ...(projectDir ? [join(projectDir, ".agents", "rules", "agy-next.md")] : []),
+  ];
+  for (const file of candidates) {
+    if (existsSync(file)) {
+      try { rmSync(file, { force: true }); } catch {}
+    }
+  }
+}
+
+function cleanupManagedRules(filePath: string, mode: RulesTargetChoice, createdFile = false): void {
+  if (!existsSync(filePath)) return;
+  if (mode === "fenced-agents-md") {
+    const existing = readFileSync(filePath, "utf8");
+    const cleaned = removeFencedBlock(existing);
+    if (cleaned !== existing) {
+      if (createdFile && cleaned.trim() === "") {
+        rmSync(filePath, { force: true });
+      } else {
+        writeAtomic(filePath, cleaned);
+      }
+    }
+    return;
+  }
+  try {
+    rmSync(filePath, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+export interface ApplyModulesOptions {
+  selections: ModuleSelections;
+  preset?: "minimal" | "unattended" | "custom";
+  home?: string;
+  stateDir?: string;
+  projectDir?: string;
+  store?: AgyFixpackState;
+  sessionBinding?: boolean;
+  outputCapBytes?: number;
+}
+
+export interface ApplyModulesResult {
+  ok: boolean;
+  errors: string[];
+  manifest: ExtendedManifest | null;
+  externalHints: string[];
+}
+
+export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesResult {
+  const errors = validateModuleSelections(opts.selections);
+  if (errors.length > 0) {
+    return { ok: false, errors, manifest: null, externalHints: [] };
+  }
+
+  const home = opts.home ?? homedir();
+  const store = opts.store ?? getAgyFixpackState(opts.stateDir);
+  const stateDir = opts.stateDir ?? store.stateDir;
+  const prev = readInstalledManifest(stateDir);
+  const currentCfg = store.getConfig();
+
+  const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
+  const outputCapBytes = opts.outputCapBytes ?? prev?.outputCapBytes ?? 7900;
+
+  // 1. Install hooks first (fails cleanly without clobbering existing rules if hooks.json is corrupt)
+  const hookStatus = installAgyFixpackHooks({
+    home,
+    stateDir,
+    sessionStart: sessionBinding,
+    subagentGuard: opts.selections.moduleA.subagentBudgetGuard,
+    moduleB: opts.selections.moduleB,
+    outputCapBytes,
+    moduleD: opts.selections.moduleD,
+    stopGuard: opts.selections.moduleE.stopTestGate,
+    warnTokens: currentCfg.subagent.warnTokens,
+    hardLimitTokens: currentCfg.subagent.hardLimitTokens,
+  });
+
+  // 2. Write new Module C rules
+  const rulesBody = renderManagedRulesContent(opts.selections.moduleC);
+  let rulesFilePath: string | null = null;
+  let rulesMode: RulesTargetChoice | null = null;
+  let rulesChecksum: string | null = null;
+  let rulesCreatedFile = false;
+
+  if (rulesBody.trim().length > 0) {
+    rulesMode = opts.selections.moduleC.target;
+    rulesFilePath = resolveRulesPath(rulesMode, home, opts.projectDir);
+    const existedBefore = existsSync(rulesFilePath);
+    if (rulesMode === "fenced-agents-md") {
+      const existing = existedBefore ? readFileSync(rulesFilePath, "utf8") : "";
+      const merged = upsertFencedBlock(existing, rulesBody);
+      writeAtomic(rulesFilePath, merged);
+      rulesCreatedFile = !existedBefore || (prev?.rulesFilePath === rulesFilePath && prev.rulesCreatedFile === true);
+    } else {
+      writeAtomic(rulesFilePath, rulesBody);
+      rulesCreatedFile = true;
+    }
+    rulesChecksum = checksumText(rulesBody);
+  }
+
+  // 3. Clean up previous rules target and any legacy agy-next rules files AFTER new hooks & rules succeeded
+  if (prev?.rulesFilePath && prev.rulesMode && prev.rulesFilePath !== rulesFilePath) {
+    cleanupManagedRules(prev.rulesFilePath, prev.rulesMode, prev.rulesCreatedFile === true);
+  } else if (prev?.rulesFilePath && prev.rulesMode && rulesFilePath === null) {
+    cleanupManagedRules(prev.rulesFilePath, prev.rulesMode, prev.rulesCreatedFile === true);
+  }
+  cleanupLegacyRuleFiles(home, opts.projectDir);
+
+  // 4. Sync runtime config with Module A choices
+  store.updateConfig({
+    autoCompact: opts.selections.moduleA.contextCompaction400k,
+    summarizer: {
+      ...currentCfg.summarizer,
+      backend: opts.selections.moduleA.summarizerMode ?? currentCfg.summarizer.backend,
+      agyModel: opts.selections.moduleA.summarizerModel?.trim() || currentCfg.summarizer.agyModel,
+    },
+    keepalive: {
+      ...currentCfg.keepalive,
+      enabled: opts.selections.moduleA.keepaliveCacheWarm,
+    },
+    subagent: {
+      ...currentCfg.subagent,
+      enabled: opts.selections.moduleA.subagentBudgetGuard,
+    },
+  });
+
+  const externalIntegrations: string[] = [];
+  const externalHints: string[] = [];
+  if (opts.selections.moduleB === "agy-fast") {
+    externalIntegrations.push("INK-Q/agy-fast");
+    externalHints.push("Selected external MCP: INK-Q/agy-fast (builtin output-filter hook disabled to prevent overlap).");
+  } else if (opts.selections.moduleB === "agy-dart") {
+    externalIntegrations.push("zou172866/Antigravity-agy-dart");
+    externalHints.push("Selected external plugin: zou172866/Antigravity-agy-dart (builtin output-filter hook disabled to prevent overlap).");
+  }
+  if (opts.selections.moduleD === "herdr-skip-perms-blacklist") {
+    externalHints.push("Launch agy with `--dangerously-skip-permissions`; Layer-1 sensitive-path/destructive-command blacklist PreToolUse hook is active.");
+  }
+
+  const normalizedSelections = normalizeModuleSelections(opts.selections);
+  const nowIso = new Date().toISOString();
+  const manifest: ExtendedManifest = {
+    schemaVersion: 1,
+    pluginVersion: "1.0.0",
+    installedAt: prev?.installedAt ?? nowIso,
+    updatedAt: nowIso,
+    preset: opts.preset ?? "custom",
+    selections: normalizedSelections,
+    hooksFilePath: hookStatus.hooksFilePath,
+    installedHookKeys: hookStatus.installedKeys,
+    rulesFilePath,
+    rulesMode,
+    rulesChecksum,
+    rulesCreatedFile,
+    externalIntegrations,
+    sessionBindingEnabled: sessionBinding,
+    outputCapBytes,
+  };
+
+  writeAtomic(manifestFilePath(stateDir), JSON.stringify(manifest, null, 2) + "\n");
+  const legacyMPath = legacyManifestFilePath(stateDir);
+  if (existsSync(legacyMPath)) {
+    try { rmSync(legacyMPath, { force: true }); } catch {}
+  }
+
+  return { ok: true, errors: [], manifest, externalHints };
+}
+
+export interface UninstallOptions {
+  home?: string;
+  stateDir?: string;
+  projectDir?: string;
+  store?: AgyFixpackState;
+}
+
+export interface UninstallResult {
+  removedHooks: string[];
+  cleanedRulesPath: string | null;
+  removedManifest: boolean;
+}
+
+export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
+  const home = opts.home ?? homedir();
+  const stateDir = opts.stateDir ?? opts.store?.stateDir ?? getAgyFixpackState().stateDir;
+  const manifest = readInstalledManifest(stateDir);
+
+  const { removedKeys } = uninstallAgyFixpackHooks(home);
+
+  let cleanedRulesPath: string | null = null;
+  if (manifest?.rulesFilePath && manifest.rulesMode) {
+    cleanupManagedRules(manifest.rulesFilePath, manifest.rulesMode, manifest.rulesCreatedFile === true);
+    cleanedRulesPath = manifest.rulesFilePath;
+  }
+  for (const candidate of [
+    join(home, ".gemini", "config", "rules", "agy-fixpack.md"),
+    join(home, ".gemini", "config", "rules", "agy-next.md"),
+    ...(opts.projectDir
+      ? [
+          join(opts.projectDir, ".agents", "rules", "agy-fixpack.md"),
+          join(opts.projectDir, ".agents", "rules", "agy-next.md"),
+        ]
+      : []),
+  ]) {
+    if (existsSync(candidate)) {
+      try {
+        rmSync(candidate, { force: true });
+        cleanedRulesPath ??= candidate;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (opts.projectDir) {
+    const projAgents = join(opts.projectDir, "AGENTS.md");
+    if (existsSync(projAgents)) {
+      const before = readFileSync(projAgents, "utf8");
+      const after = removeFencedBlock(before);
+      if (after !== before) {
+        writeAtomic(projAgents, after);
+        cleanedRulesPath ??= projAgents;
+      }
+    }
+  }
+
+  let removedManifest = false;
+  for (const mPath of [manifestFilePath(stateDir), legacyManifestFilePath(stateDir)]) {
+    if (existsSync(mPath)) {
+      rmSync(mPath, { force: true });
+      removedManifest = true;
+    }
+  }
+
+  return { removedHooks: removedKeys, cleanedRulesPath, removedManifest };
+}
+
+export const uninstallAgyFixpackSuite = uninstallAll;
+
+export function normalizeModuleSelections(raw: unknown): ModuleSelections {
+  const base = structuredClone(DEFAULT_MODULE_SELECTIONS);
+  if (!raw || typeof raw !== "object") return base;
+  const s = raw as Partial<ModuleSelections>;
+  if (s.moduleA && typeof s.moduleA === "object") {
+    if (typeof s.moduleA.contextCompaction400k === "boolean") base.moduleA.contextCompaction400k = s.moduleA.contextCompaction400k;
+    if (s.moduleA.summarizerMode && VALID_SUMMARIZER_MODES.has(s.moduleA.summarizerMode)) {
+      base.moduleA.summarizerMode = s.moduleA.summarizerMode;
+    }
+    if (typeof s.moduleA.summarizerModel === "string" && s.moduleA.summarizerModel.trim().length > 0) {
+      base.moduleA.summarizerModel = s.moduleA.summarizerModel.trim();
+    }
+    if (typeof s.moduleA.subagentBudgetGuard === "boolean") base.moduleA.subagentBudgetGuard = s.moduleA.subagentBudgetGuard;
+    if (typeof s.moduleA.keepaliveCacheWarm === "boolean") base.moduleA.keepaliveCacheWarm = s.moduleA.keepaliveCacheWarm;
+  }
+  if ((s.moduleB as string) === "context-mode") {
+    base.moduleB = "builtin-output-cap";
+  } else if (VALID_MODULE_B.has(s.moduleB as ModuleBChoice)) {
+    base.moduleB = s.moduleB as ModuleBChoice;
+  }
+  if (s.moduleC && typeof s.moduleC === "object") {
+    if (VALID_RULES_TARGETS.has(s.moduleC.target)) base.moduleC.target = s.moduleC.target;
+    if (typeof s.moduleC.fastIo === "boolean") base.moduleC.fastIo = s.moduleC.fastIo;
+    if (typeof s.moduleC.unattendedDiscipline === "boolean") base.moduleC.unattendedDiscipline = s.moduleC.unattendedDiscipline;
+    if (typeof s.moduleC.subagentIsolation === "boolean") base.moduleC.subagentIsolation = s.moduleC.subagentIsolation;
+  }
+  if (VALID_MODULE_D.has(s.moduleD as ModuleDChoice)) {
+    base.moduleD = s.moduleD as ModuleDChoice;
+  }
+  if (s.moduleE && typeof s.moduleE === "object") {
+    if (typeof s.moduleE.stopTestGate === "boolean") base.moduleE.stopTestGate = s.moduleE.stopTestGate;
+    if (typeof s.moduleE.safetyMonitor === "boolean") base.moduleE.safetyMonitor = s.moduleE.safetyMonitor;
+  }
+  return base;
+}
+
+export function getEffectiveSelections(stateDir?: string): ModuleSelections {
+  const existing = readInstalledManifest(stateDir)?.selections;
+  return existing ? normalizeModuleSelections(existing) : structuredClone(DEFAULT_MODULE_SELECTIONS);
+}
+
+export interface FeatureOpOptions {
+  home?: string;
+  stateDir?: string;
+  projectDir?: string;
+  store?: AgyFixpackState;
+}
+
+export interface FeatureStatusInfo {
+  id: FeatureId;
+  enabled: boolean;
+  installed: boolean;
+  summaryEn: string;
+  summaryZh: string;
+  config: Record<string, unknown>;
+}
+
+export interface FeatureOpResult {
+  ok: boolean;
+  featureId: FeatureId;
+  action: "install" | "uninstall" | "config";
+  errors: string[];
+  feature: FeatureStatusInfo | null;
+  manifest: ExtendedManifest | null;
+  hooks: HookInstallStatus;
+}
+
+function buildNeutralBaseSelections(): ModuleSelections {
+  return {
+    moduleA: {
+      contextCompaction400k: false,
+      summarizerMode: "in-session-cached",
+      summarizerModel: "Gemini 4 Hydrogen (Medium)",
+      subagentBudgetGuard: false,
+      keepaliveCacheWarm: false,
+    },
+    moduleB: "none",
+    moduleC: {
+      target: "global-rule",
+      fastIo: false,
+      unattendedDiscipline: false,
+      subagentIsolation: false,
+    },
+    moduleD: "unchanged",
+    moduleE: {
+      stopTestGate: false,
+      safetyMonitor: false,
+    },
+  };
+}
+
+function loadFeatureStateContext(opts: FeatureOpOptions): {
+  home: string;
+  store: AgyFixpackState;
+  stateDir: string;
+  manifest: ExtendedManifest | null;
+  selections: ModuleSelections;
+  cfg: AgyFixpackConfig;
+  hooks: HookInstallStatus;
+  sessionBindingEnabled: boolean;
+  outputCapBytes: number;
+} {
+  const home = opts.home ?? homedir();
+  const store = opts.store ?? getAgyFixpackState(opts.stateDir);
+  const stateDir = opts.stateDir ?? store.stateDir;
+  const manifest = readInstalledManifest(stateDir);
+  const selections = manifest ? normalizeModuleSelections(manifest.selections) : buildNeutralBaseSelections();
+  const cfg = store.getConfig();
+  const hooks = getHookInstallStatus(home);
+  const sessionBindingEnabled = manifest?.sessionBindingEnabled ?? hooks.sessionStartInstalled;
+  const outputCapBytes = manifest?.outputCapBytes ?? 7900;
+  return { home, store, stateDir, manifest, selections, cfg, hooks, sessionBindingEnabled, outputCapBytes };
+}
+
+export function isValidFeatureId(id: string): id is FeatureId {
+  return (FEATURE_IDS as readonly string[]).includes(id);
+}
+
+export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusInfo[] {
+  const ctx = loadFeatureStateContext(opts);
+  const { selections, cfg, hooks, manifest, sessionBindingEnabled, outputCapBytes } = ctx;
+  const rulesEnabled = selections.moduleC.fastIo || selections.moduleC.unattendedDiscipline || selections.moduleC.subagentIsolation;
+  const rulesInstalled = Boolean(manifest?.rulesFilePath && existsSync(manifest.rulesFilePath));
+
+  return [
+    {
+      id: "session-binding",
+      enabled: sessionBindingEnabled,
+      installed: hooks.sessionStartInstalled,
+      summaryEn: "0ms SessionStart transcript & pane binding hook",
+      summaryZh: "0ms SessionStart 会话与窗格自动绑定 Hook",
+      config: { installed: hooks.sessionStartInstalled },
+    },
+    {
+      id: "output-filter",
+      enabled: selections.moduleB !== "none",
+      installed: selections.moduleB === "builtin-output-cap" ? hooks.outputFilterInstalled : selections.moduleB !== "none",
+      summaryEn: `Active CLI output cap (mode=${selections.moduleB}, cap=${outputCapBytes}B)`,
+      summaryZh: `命令行输出精简过滤 (模式=${selections.moduleB}, 上限=${outputCapBytes}B)`,
+      config: { mode: selections.moduleB, capBytes: outputCapBytes },
+    },
+    {
+      id: "auto-approve",
+      enabled: selections.moduleD !== "unchanged",
+      installed: selections.moduleD === "unchanged" ? false : hooks.autoApproveInstalled,
+      summaryEn: `Unattended PreToolUse permission gate (mode=${selections.moduleD})`,
+      summaryZh: `无人值守工具权限审批守卫 (模式=${selections.moduleD})`,
+      config: { mode: selections.moduleD },
+    },
+    {
+      id: "rules",
+      enabled: rulesEnabled,
+      installed: rulesInstalled,
+      summaryEn: `Isolated rules (target=${selections.moduleC.target})`,
+      summaryZh: `隔离规则注入 (目标=${selections.moduleC.target})`,
+      config: { ...selections.moduleC },
+    },
+    {
+      id: "subagent-guard",
+      enabled: selections.moduleA.subagentBudgetGuard,
+      installed: hooks.subagentGuardInstalled,
+      summaryEn: `Subagent context guard (${cfg.subagent.warnTokens.toLocaleString()} warn / ${cfg.subagent.hardLimitTokens.toLocaleString()} stop)`,
+      summaryZh: `子代理上下文熔断守卫 (${cfg.subagent.warnTokens.toLocaleString()} 预警 / ${cfg.subagent.hardLimitTokens.toLocaleString()} 硬停)`,
+      config: { enabled: selections.moduleA.subagentBudgetGuard, warnTokens: cfg.subagent.warnTokens, hardLimitTokens: cfg.subagent.hardLimitTokens },
+    },
+    {
+      id: "stop-guard",
+      enabled: selections.moduleE.stopTestGate,
+      installed: hooks.stopGuardInstalled,
+      summaryEn: "Stop hook verification & 3-retry stall release guard",
+      summaryZh: "Stop 钩子验证与 3 次重试防卡死放行守卫",
+      config: { enabled: selections.moduleE.stopTestGate },
+    },
+    {
+      id: "compaction",
+      enabled: selections.moduleA.contextCompaction400k,
+      installed: selections.moduleA.contextCompaction400k,
+      summaryEn: `400k 4-layer compaction (summarizer=${cfg.summarizer.backend})`,
+      summaryZh: `400k 四层智能压缩 (摘要器=${cfg.summarizer.backend})`,
+      config: {
+        enabled: selections.moduleA.contextCompaction400k,
+        contextCap: cfg.contextCap,
+        precomputeLead: cfg.precomputeLead,
+        rawUserTailTokens: cfg.rawUserTailTokens,
+        strategy: cfg.strategy,
+        summarizerMode: cfg.summarizer.backend,
+        summarizerModel: cfg.summarizer.agyModel,
+      },
+    },
+    {
+      id: "keepalive",
+      enabled: selections.moduleA.keepaliveCacheWarm,
+      installed: selections.moduleA.keepaliveCacheWarm,
+      summaryEn: `Closed-loop cache keepalive (intervals=${cfg.keepalive.intervalsSec.join(",")}s, max=${cfg.keepalive.maxPingsPerIdle})`,
+      summaryZh: `闭环缓存保活心跳 (间隔=${cfg.keepalive.intervalsSec.join(",")}s, 最大=${cfg.keepalive.maxPingsPerIdle}次)`,
+      config: {
+        enabled: selections.moduleA.keepaliveCacheWarm,
+        intervalsSec: cfg.keepalive.intervalsSec,
+        maxPingsPerIdle: cfg.keepalive.maxPingsPerIdle,
+        minTokensRoi: cfg.keepalive.minTokensRoi,
+      },
+    },
+    {
+      id: "safety-monitor",
+      enabled: selections.moduleE.safetyMonitor,
+      installed: selections.moduleE.safetyMonitor,
+      summaryEn: "429 rate-limit, silent-burn & cloud risk monitor",
+      summaryZh: "429 限流、静默空转与云端风险哨兵",
+      config: { enabled: selections.moduleE.safetyMonitor },
+    },
+  ];
+}
+
+function parseBool(raw: string | boolean | number): boolean | null {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  const v = raw.trim().toLowerCase();
+  if (["true", "1", "yes", "on", "y"].includes(v)) return true;
+  if (["false", "0", "no", "off", "n"].includes(v)) return false;
+  return null;
+}
+
+function parsePositiveInt(raw: string | boolean | number): number | null {
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.floor(n);
+}
+
+export function installSingleFeature(featureId: FeatureId, opts: FeatureOpOptions = {}): FeatureOpResult {
+  const ctx = loadFeatureStateContext(opts);
+  const next = structuredClone(ctx.selections);
+  let nextSessionBinding = ctx.sessionBindingEnabled;
+
+  switch (featureId) {
+    case "session-binding":
+      nextSessionBinding = true;
+      break;
+    case "output-filter":
+      if (next.moduleB === "none") next.moduleB = "builtin-output-cap";
+      break;
+    case "auto-approve":
+      if (next.moduleD === "unchanged") next.moduleD = "smart-pretooluse-gate";
+      break;
+    case "rules":
+      if (!next.moduleC.fastIo && !next.moduleC.unattendedDiscipline && !next.moduleC.subagentIsolation) {
+        next.moduleC.fastIo = true;
+        next.moduleC.unattendedDiscipline = true;
+      }
+      break;
+    case "subagent-guard":
+      next.moduleA.subagentBudgetGuard = true;
+      break;
+    case "stop-guard":
+      next.moduleE.stopTestGate = true;
+      break;
+    case "compaction":
+      next.moduleA.contextCompaction400k = true;
+      break;
+    case "keepalive":
+      next.moduleA.keepaliveCacheWarm = true;
+      break;
+    case "safety-monitor":
+      next.moduleE.safetyMonitor = true;
+      break;
+  }
+
+  const res = applyModuleSelections({
+    selections: next,
+    preset: "custom",
+    home: ctx.home,
+    stateDir: ctx.stateDir,
+    projectDir: opts.projectDir,
+    store: ctx.store,
+    sessionBinding: nextSessionBinding,
+    outputCapBytes: ctx.outputCapBytes,
+  });
+  const hooks = getHookInstallStatus(ctx.home);
+  const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;
+  return { ok: res.ok, featureId, action: "install", errors: res.errors, feature, manifest: res.manifest, hooks };
+}
+
+export function uninstallSingleFeature(featureId: FeatureId, opts: FeatureOpOptions = {}): FeatureOpResult {
+  const ctx = loadFeatureStateContext(opts);
+  const next = structuredClone(ctx.selections);
+  let nextSessionBinding = ctx.sessionBindingEnabled;
+
+  switch (featureId) {
+    case "session-binding":
+      nextSessionBinding = false;
+      break;
+    case "output-filter":
+      next.moduleB = "none";
+      break;
+    case "auto-approve":
+      next.moduleD = "unchanged";
+      break;
+    case "rules":
+      next.moduleC.fastIo = false;
+      next.moduleC.unattendedDiscipline = false;
+      next.moduleC.subagentIsolation = false;
+      break;
+    case "subagent-guard":
+      next.moduleA.subagentBudgetGuard = false;
+      break;
+    case "stop-guard":
+      next.moduleE.stopTestGate = false;
+      break;
+    case "compaction":
+      next.moduleA.contextCompaction400k = false;
+      break;
+    case "keepalive":
+      next.moduleA.keepaliveCacheWarm = false;
+      break;
+    case "safety-monitor":
+      next.moduleE.safetyMonitor = false;
+      break;
+  }
+
+  const res = applyModuleSelections({
+    selections: next,
+    preset: "custom",
+    home: ctx.home,
+    stateDir: ctx.stateDir,
+    projectDir: opts.projectDir,
+    store: ctx.store,
+    sessionBinding: nextSessionBinding,
+    outputCapBytes: ctx.outputCapBytes,
+  });
+  const hooks = getHookInstallStatus(ctx.home);
+  const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;
+  return { ok: res.ok, featureId, action: "uninstall", errors: res.errors, feature, manifest: res.manifest, hooks };
+}
+
+export function configureFeature(
+  featureId: FeatureId,
+  updates: Record<string, string | boolean | number>,
+  opts: FeatureOpOptions = {},
+): FeatureOpResult {
+  const ctx = loadFeatureStateContext(opts);
+  const next = structuredClone(ctx.selections);
+  const cfgPatch: Partial<AgyFixpackConfig> = {};
+  let nextSessionBinding = ctx.sessionBindingEnabled;
+  let nextOutputCapBytes = ctx.outputCapBytes;
+  const errors: string[] = [];
+
+  for (const [key, rawVal] of Object.entries(updates)) {
+    const k = key.trim();
+    switch (featureId) {
+      case "session-binding": {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else nextSessionBinding = b;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "output-filter": {
+        if (k === "mode") {
+          const val = String(rawVal) === "context-mode" ? "builtin-output-cap" : String(rawVal);
+          if (!VALID_MODULE_B.has(val as ModuleBChoice)) errors.push(`Invalid output-filter mode '${val}'`);
+          else next.moduleB = val as ModuleBChoice;
+        } else if (k === "capBytes" || k === "cap_bytes" || k === "outputCapBytes") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 1024 || n > 65_536) errors.push("capBytes must be between 1024 and 65536");
+          else nextOutputCapBytes = n;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "auto-approve": {
+        if (k === "mode") {
+          const val = String(rawVal);
+          if (!VALID_MODULE_D.has(val as ModuleDChoice)) errors.push(`Invalid auto-approve mode '${val}'`);
+          else next.moduleD = val as ModuleDChoice;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "rules": {
+        if (k === "target") {
+          const val = String(rawVal);
+          if (!VALID_RULES_TARGETS.has(val as RulesTargetChoice)) errors.push(`Invalid rules target '${val}'`);
+          else next.moduleC.target = val as RulesTargetChoice;
+        } else if (k === "fastIo" || k === "unattendedDiscipline" || k === "subagentIsolation") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleC[k] = b;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "subagent-guard": {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleA.subagentBudgetGuard = b;
+        } else if (k === "warnTokens") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 50_000) errors.push("warnTokens must be >= 50000");
+          else cfgPatch.subagent = { ...(cfgPatch.subagent ?? ctx.cfg.subagent), warnTokens: n };
+        } else if (k === "hardLimitTokens") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 60_000) errors.push("hardLimitTokens must be >= 60000");
+          else cfgPatch.subagent = { ...(cfgPatch.subagent ?? ctx.cfg.subagent), hardLimitTokens: n };
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "stop-guard": {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleE.stopTestGate = b;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "compaction": {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleA.contextCompaction400k = b;
+        } else if (k === "summarizerMode") {
+          const val = String(rawVal);
+          if (!VALID_SUMMARIZER_MODES.has(val)) errors.push(`Invalid summarizerMode '${val}'`);
+          else next.moduleA.summarizerMode = val as ModuleSelections["moduleA"]["summarizerMode"];
+        } else if (k === "summarizerModel") {
+          const val = String(rawVal).trim();
+          if (!val) errors.push("summarizerModel cannot be empty");
+          else next.moduleA.summarizerModel = val;
+        } else if (k === "contextCap") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 50_000) errors.push("contextCap must be >= 50000");
+          else cfgPatch.contextCap = n;
+        } else if (k === "precomputeLead") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 10_000) errors.push("precomputeLead must be >= 10000");
+          else cfgPatch.precomputeLead = n;
+        } else if (k === "rawUserTailTokens") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 2_000) errors.push("rawUserTailTokens must be >= 2000");
+          else cfgPatch.rawUserTailTokens = n;
+        } else if (k === "strategy") {
+          const val = String(rawVal);
+          if (val !== "clear-splice" && val !== "native-compact") errors.push(`Invalid strategy '${val}'`);
+          else cfgPatch.strategy = val;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "keepalive": {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleA.keepaliveCacheWarm = b;
+        } else if (k === "intervalsSec") {
+          const nums = String(rawVal)
+            .split(",")
+            .map((p) => Number(p.trim()))
+            .filter((n) => Number.isFinite(n) && n >= 30)
+            .map((n) => Math.floor(n));
+          if (nums.length === 0) errors.push("intervalsSec must contain integers >= 30");
+          else cfgPatch.keepalive = { ...(cfgPatch.keepalive ?? ctx.cfg.keepalive), intervalsSec: nums };
+        } else if (k === "maxPingsPerIdle") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n > 20) errors.push("maxPingsPerIdle must be 1..20");
+          else cfgPatch.keepalive = { ...(cfgPatch.keepalive ?? ctx.cfg.keepalive), maxPingsPerIdle: n };
+        } else if (k === "minTokensRoi") {
+          const n = Number(String(rawVal).trim());
+          if (!Number.isFinite(n) || n < 0) errors.push("minTokensRoi must be >= 0");
+          else cfgPatch.keepalive = { ...(cfgPatch.keepalive ?? ctx.cfg.keepalive), minTokensRoi: Math.floor(n) };
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+      case "safety-monitor": {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleE.safetyMonitor = b;
+        } else {
+          errors.push(`Unknown key '${k}' for ${featureId}`);
+        }
+        break;
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      featureId,
+      action: "config",
+      errors,
+      feature: null,
+      manifest: ctx.manifest,
+      hooks: ctx.hooks,
+    };
+  }
+
+  if (Object.keys(cfgPatch).length > 0) {
+    ctx.store.updateConfig(cfgPatch);
+  }
+
+  const res = applyModuleSelections({
+    selections: next,
+    preset: "custom",
+    home: ctx.home,
+    stateDir: ctx.stateDir,
+    projectDir: opts.projectDir,
+    store: ctx.store,
+    sessionBinding: nextSessionBinding,
+    outputCapBytes: nextOutputCapBytes,
+  });
+  const hooks = getHookInstallStatus(ctx.home);
+  const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;
+  return { ok: res.ok, featureId, action: "config", errors: res.errors, feature, manifest: res.manifest, hooks };
+}

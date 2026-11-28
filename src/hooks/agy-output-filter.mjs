@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+// Zero-dependency PreToolUse (`overwrite` <= 7,900 B -> <= 8,800 B inline) + PostToolUse audit hook
+// for agy-fixpack. Zero MCP tools, zero Turn-0 schema bloat, zero SQLite dependency.
+
+import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  compressCliOutput,
+  encodeBase64UrlCommand,
+  MAX_FILTERED_OUTPUT_BYTES,
+  normalizeTerminalOutput,
+} from "./cli-filter.mjs";
+
+export { normalizeTerminalOutput };
+
+function parseArg(flag, fallback) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : fallback;
+}
+
+const MAX_BYTES =
+  Number(
+    parseArg(
+      "--cap-bytes",
+      process.env.AGY_FIXPACK_OUTPUT_CAP_BYTES || process.env.AGY_NEXT_OUTPUT_CAP_BYTES || String(MAX_FILTERED_OUTPUT_BYTES),
+    ),
+  ) || MAX_FILTERED_OUTPUT_BYTES;
+const STATE_DIR = parseArg("--state-dir", process.env.AGY_FIXPACK_STATE_DIR || process.env.OVIS_STATE_DIR || "");
+const PHASE = parseArg("--phase", "auto"); // "pre" | "post" | "auto"
+const DEFAULT_DECISION = parseArg("--default-decision", "allow") === "ask" ? "ask" : "allow";
+const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024;
+
+// Noisy test/build/lint/git commands whose stdout/stderr regularly exceeds agy's ~10 KB disk-spill threshold
+const WRAPPABLE_COMMAND_RE =
+  /^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:test|run\s+(?:test(?::[a-z0-9_-]+)?|build|lint|typecheck|check|fmt|format)|build|typecheck|lint)|pytest\b|vitest\b|jest\b|tsc\b|cargo\s+(?:test|check|build|clippy)\b|go\s+(?:test|build|vet)\b|git\s+(?:log|diff|status|show)\b|docker\s+(?:logs|ps|build|compose\s+logs)\b)/i;
+
+// Never rewrite interactive commands, shell chains/redirects/pipelines/subshells/heredocs/multiline, or already-wrapped commands
+const UNWRAPPABLE_RE =
+  /cli-filter\.mjs|[\r\n<>&|;`$()]|<<|(?:^|\s)(?:--watch|-w|--interactive|-it)(?=\s|$)|\b(?:vim|nano|less|more|top|htop)\b/i;
+
+function readStdinJson() {
+  return new Promise((resolvePromise) => {
+    let data = "";
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { process.stdin.pause(); } catch {}
+      try { process.stdin.unref?.(); } catch {}
+      try { process.stdin.destroy?.(); } catch {}
+      resolvePromise(data);
+    };
+    const timer = setTimeout(finish, 1500);
+    timer.unref?.();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      data += chunk;
+      const trimmed = data.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          JSON.parse(trimmed);
+          finish();
+        } catch {
+          // wait for remaining bytes
+        }
+      }
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+  });
+}
+
+export function trimToolOutputPayload(text, maxBytes = 8800) {
+  return compressCliOutput(text, maxBytes);
+}
+
+export function shouldWrapCommand(command) {
+  if (typeof command !== "string") return false;
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > 4000) return false;
+  if (UNWRAPPABLE_RE.test(trimmed)) return false;
+  return WRAPPABLE_COMMAND_RE.test(trimmed);
+}
+
+function quoteFilterPath(p) {
+  return process.platform === "win32" ? `"${p.replace(/"/g, "")}"` : `'${p.replace(/'/g, "'\\''")}'`;
+}
+
+export function evaluatePreToolOutputFilter(payload, opts = {}) {
+  const decision = opts.defaultDecision === "ask" ? "ask" : (opts.defaultDecision === "allow" ? "allow" : DEFAULT_DECISION);
+  const toolCall = payload?.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : null;
+  const toolName = String(toolCall?.name || payload?.toolName || payload?.name || "");
+  const args = toolCall?.args || payload?.toolInput || payload?.args || {};
+
+  if (toolName !== "run_command" && toolName !== "bash" && toolName !== "execute_command") {
+    return { decision };
+  }
+  if (args?.IsDaemon === true || args?.is_daemon === true) {
+    return { decision };
+  }
+
+  const cmdKey = typeof args.CommandLine === "string" ? "CommandLine" : typeof args.command === "string" ? "command" : null;
+  if (!cmdKey) return { decision };
+  const command = args[cmdKey];
+  if (!shouldWrapCommand(command)) {
+    return { decision };
+  }
+
+  const filterScript = opts.filterScriptPath ?? join(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
+  const capBytes = opts.capBytes ?? MAX_BYTES;
+  const encoded = encodeBase64UrlCommand(command);
+  const rewritten = `node ${quoteFilterPath(filterScript)} --cap-bytes ${capBytes} --b64 ${encoded}`;
+
+  return {
+    decision,
+    overwrite: { [cmdKey]: rewritten },
+  };
+}
+
+export function appendAuditEntry(payload, stateDir = STATE_DIR) {
+  if (!stateDir) return;
+  if (!payload?.error && !payload?.toolCall?.name) return;
+  try {
+    const logDir = join(stateDir, "agy-fixpack");
+    mkdirSync(logDir, { recursive: true });
+    const auditFile = join(logDir, "tool-audit.jsonl");
+    const rawError = typeof payload.error === "string" ? payload.error.trim().slice(0, 400) : null;
+    const entryLine = JSON.stringify({
+      ts: new Date().toISOString(),
+      conversationId: payload.conversationId ?? payload.conversation_id ?? null,
+      stepIdx: payload.stepIdx ?? null,
+      tool: payload.toolCall?.name ?? payload.toolName ?? null,
+      error: rawError || null,
+    }) + "\n";
+    if (existsSync(auditFile) && statSync(auditFile).size > MAX_AUDIT_LOG_BYTES) {
+      writeFileSync(auditFile, entryLine, "utf8");
+    } else {
+      appendFileSync(auditFile, entryLine, "utf8");
+    }
+  } catch {
+    // Non-fatal telemetry logging
+  }
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const target = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === "win32"
+    ? import.meta.url.toLowerCase() === target.toLowerCase()
+    : import.meta.url === target;
+}
+
+function isInternalSummarizer() {
+  return process.env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || process.env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
+}
+
+async function main() {
+  if (isInternalSummarizer()) {
+    process.stdout.write(PHASE === "pre" ? JSON.stringify({ decision: "allow" }) + "\n" : "{}\n");
+    return;
+  }
+
+  const raw = await readStdinJson();
+  let payload = {};
+  try {
+    if (raw.trim()) payload = JSON.parse(raw);
+  } catch {
+    // ignore
+  }
+
+  const eventName = String(payload?.hookEventName || "");
+  const isPre = PHASE === "pre" || (PHASE === "auto" && eventName === "PreToolUse");
+  if (isPre) {
+    const result = evaluatePreToolOutputFilter(payload);
+    process.stdout.write(JSON.stringify(result) + "\n");
+    return;
+  }
+
+  appendAuditEntry(payload);
+  process.stdout.write("{}\n");
+}
+
+if (isMainModule()) {
+  main().catch(() => {
+    process.stdout.write(PHASE === "pre" ? JSON.stringify({ decision: DEFAULT_DECISION }) + "\n" : "{}\n");
+  });
+}

@@ -1,0 +1,113 @@
+diff --git a/server/agy-store.ts b/server/agy-store.ts
+index 5281e85f..92c3aa11 100644
+--- a/server/agy-store.ts
++++ b/server/agy-store.ts
+@@ -6,6 +6,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
+ import type { HerdrPane } from "../shared/protocol.ts";
+ import { paneProcessInfo } from "./herdr/client.ts";
+ import { agyStartScreenUnused } from "./start-screen.ts";
++import { resolveAgyStoreFromHook } from "../plugins/agy-fixpack/core/agy-binding.ts";
+ 
+ export interface AgyStore { root: string; session: string; path: string; pid: number; started: string }
+ const LOCK = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.lock$/i;
+@@ -303,6 +304,8 @@ async function agyPaneProcess(paneId: string): Promise<{ pid: number; argv?: str
+ 
+ export async function resolveAgyStore(pane: HerdrPane): Promise<AgyStore | null> {
+   if (pane.agent !== "agy") return null;
++  const hooked = resolveAgyStoreFromHook(pane);
++  if (hooked !== null) return hooked;
+   try {
+     const owner = await agyPaneProcess(pane.pane_id);
+     if (!owner) return null;
+diff --git a/server/conversation.ts b/server/conversation.ts
+index 0224781f..c981aa22 100644
+--- a/server/conversation.ts
++++ b/server/conversation.ts
+@@ -62,6 +62,7 @@ import { forgetGrokState, GROK_IMAGE_REF, grokImage, grokProjection, grokToolOut
+ import { resolveGrokStore } from "./grok-store.ts";
+ import { AGY_CATALOG_BYTES, AgyUnavailable, agyCatalogOffThread, agyDatabasePath, agyToolOutput, forgetAgyState, parseAgyTranscript, withAgyHistory, type AgyProjection } from "./agy.ts";
+ import { agyFreshSession, resolveAgyStore, sameAgyStore, type AgyStore } from "./agy-store.ts";
++import { transformAgyConversationAnswer } from "../plugins/agy-fixpack/server/segment-splicer.ts";
+ import { FileBusyError } from "./file-pool.ts";
+ import { museSession, museToolOutput, MuseUnavailable, parseMuseTranscript } from "./muse.ts";
+ import { MuseLogUnreadable, resolveMuseSession } from "./muse-store.ts";
+@@ -2586,6 +2587,9 @@ async function readPaneConversation(paneId: string, codexHome?: string, page: Co
+       || copilotHistoryIdentity(resolved.path) !== history) throw new HistoryChanged();
+     return bindCopilotAnswer(answer, prefix);
+   }
++  if (resolved.source === "agy-transcript") {
++    answer = transformAgyConversationAnswer(paneId, resolved.path, resolved.agy?.session ?? null, page, answer);
++  }
+   if (agyScreen !== null) {
+     // Enrich the response, never the shared page.
+     // Live screen wins when readable (e.g. a /model switch before the next turn);
+diff --git a/server/dispatch.ts b/server/dispatch.ts
+index da344448..54ab1133 100644
+--- a/server/dispatch.ts
++++ b/server/dispatch.ts
+@@ -96,6 +96,7 @@ import { MachineRelay, type RelayReceiptIds } from "./machine-relay.ts";
+ import { RECEIPT_RESUME_ID } from "../shared/receipt-resume.ts";
+ import { sameOrigin } from "./machine-security.ts";
+ import { handlePluginRequest } from "./plugin-routes.ts";
++import { handleAgyFixpackRequest } from "../plugins/agy-fixpack/server/routes.ts";
+ import type { createServer } from "./index.ts";
+ import type { TailnetIdentity } from "./tailscale.ts";
+ import type { CLIProxyRoutes } from "./cliproxy-routes.ts";
+@@ -1144,6 +1145,9 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
+     }
+   }
+ 
++  const agyFixpackResponse = await handleAgyFixpackRequest(request, url, pathname, ctx, { readOnly, owner: ownerAccess(access) });
++  if (agyFixpackResponse) return agyFixpackResponse;
++
+   if (pathname.startsWith("/api/")) {
+     return jsonResponse({ error: { code: "not_found", message: `unknown endpoint ${pathname}` } }, 404);
+   }
+diff --git a/server/index.ts b/server/index.ts
+index d067599e..61bc2244 100644
+--- a/server/index.ts
++++ b/server/index.ts
+@@ -117,6 +117,7 @@ import { holdCommandHistory } from "./claude-command-history.ts";
+ import { holdFilePool } from "./file-pool.ts";
+ import type { MachineHc } from "./herdr-core/machine-files.ts";
+ import { handleRequest, type RequestServices, type ServerContext } from "./dispatch.ts";
++import { startAgyFixpackPlugin } from "../plugins/agy-fixpack/server/index.ts";
+ import { lanHttpsCertificate, lanHttpsConfig, privateLanAddresses, privateLanPeer, type LanHttpsConfig } from "./lan-https.ts";
+ 
+ 
+@@ -979,6 +980,7 @@ export function createServer(
+   const releaseFilePool = holdFilePool();
+   const releaseCommandHistory = holdCommandHistory();
+   core.start();
++  const stopAgyFixpack = startAgyFixpackPlugin({ stateDir, localFiles: options.localFiles });
+ 
+   // No deferred listener from a failed HTTP/LAN bind may replace a running server's hub.
+   if (acp && process.platform !== "win32" && hcMachine() === null) {
+@@ -1014,6 +1016,7 @@ export function createServer(
+       });
+     },
+     stop() {
++      stopAgyFixpack();
+       services.runtimeMove?.stop();
+       accountMove?.stop();
+       accountMailbox.stop();
+diff --git a/src/App.tsx b/src/App.tsx
+index bc03daed..77de3355 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -155,6 +155,7 @@ import { useNotificationState, useNotificationSwitch } from "./lib/useNotificati
+ import { alertsBell } from "./lib/alertsBell.ts";
+ import { Droplet } from "./components/Droplet.tsx";
+ import { MarkdownLinkMenu } from "./components/MarkdownLinkMenu.tsx";
++import { AgyFixpackHost } from "../plugins/agy-fixpack/web/AgyFixpackHost.tsx";
+ import { paneDragData, PANE_DRAG_TYPE, slotSide, type SplitSlot, type SplitTarget } from "./lib/split.ts";
+ import { paneMoveNotice, useLayoutNotice, useLayoutRefused, useMoveRefused } from "./lib/useLayoutNotice.ts";
+ import { PaneCoveredContext, PaneFollowContext, PanePressContext } from "./lib/paneSubmitContext.ts";
+@@ -1504,6 +1505,7 @@ export function App() {
+       {unsentFor && <UnsentTextDialog machines={machines} target={unsentFor} canRecover={unsentFor.pane.agent != null} onClose={closeUnsent} onRecover={recover} />}
+       <CommandPalette key={selectedMachineId} machines={sidebarMachines} onSelect={selectTarget} open={paletteOpen} initialQuery={paletteQuery} onClose={() => setPaletteOpen(false)} snapshot={snapshot} online={selectedMachine?.state === "connected"} selectedPaneId={selectedPaneId}
+         view={terminalPeek !== null ? "terminal" : view} actions={actions} watching={viewOnly(selectedMachineId)} inboxMode={inMode} />
++      <AgyFixpackHost selectedPane={selectedPane} selectedMachineId={selectedMachineId} openFile={openFile} openDiff={openDiff} />
+       <MarkdownLinkMenu />
+     </div></AppLayoutContext.Provider></MachineContext.Provider></MachineSessionsProvider>
+     </MachineRosterContext.Provider>

@@ -1,0 +1,388 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import type { AgyStore, HerdrPane, HookInstallStatus, ModuleBChoice, ModuleDChoice } from "../shared/types.ts";
+import { getAgyFixpackState, isAgyFixpackServerInitialized } from "./state.ts";
+
+export interface SessionStartBindingRecord {
+  version: number;
+  sessionId: string;
+  root: string;
+  transcriptPath: string;
+  paneId: string | null;
+  pid: number;
+  cwd: string | null;
+  updatedAt: number;
+  isoTime?: string;
+}
+
+export const AGY_FIXPACK_HOOK_PREFIX = "agy-fixpack-";
+export const LEGACY_HOOK_PREFIX = "agy-next-";
+
+export function agyHooksFilePath(home: string = homedir()): string {
+  return join(home, ".gemini", "config", "hooks.json");
+}
+
+export function agyBindingDir(stateDir?: string): string {
+  if (process.env["AGY_FIXPACK_BINDING_DIR"]) return process.env["AGY_FIXPACK_BINDING_DIR"];
+  return join(stateDir ?? getAgyFixpackState().stateDir, "agy-fixpack", "bindings");
+}
+
+export function pluginHooksDir(): string {
+  return resolve(dirname(import.meta.path), "..", "hooks");
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    // EPERM means process exists but owned by another permission level; ESRCH means dead
+    return code === "EPERM";
+  }
+}
+
+function readBindingFile(filePath: string): SessionStartBindingRecord | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Partial<SessionStartBindingRecord>;
+    if (
+      typeof raw.sessionId !== "string" ||
+      typeof raw.transcriptPath !== "string" ||
+      typeof raw.root !== "string" ||
+      typeof raw.updatedAt !== "number"
+    ) {
+      return null;
+    }
+    return {
+      version: raw.version ?? 1,
+      sessionId: raw.sessionId,
+      root: raw.root,
+      transcriptPath: raw.transcriptPath,
+      paneId: typeof raw.paneId === "string" ? raw.paneId : null,
+      pid: typeof raw.pid === "number" ? raw.pid : 0,
+      cwd: typeof raw.cwd === "string" ? raw.cwd : null,
+      updatedAt: raw.updatedAt,
+      isoTime: raw.isoTime,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 0ms SessionStart hook lookup for standalone Tier-2 daemon and Tier-3 Ovis integration.
+ * Strictly returns `null` for any non-agy pane, uninitialized unit-test runs (unless explicit stateDir passed),
+ * expired bindings, missing transcript files, or dead recorded PIDs, allowing clean fallback.
+ */
+export function resolveAgyStoreFromHook(
+  pane: HerdrPane,
+  options?: { stateDir?: string; maxAgeMs?: number },
+): AgyStore | null {
+  if (pane.agent !== "agy") return null;
+  if (!options?.stateDir && !process.env["AGY_FIXPACK_BINDING_DIR"] && !isAgyFixpackServerInitialized()) {
+    return null;
+  }
+  const maxAgeMs = options?.maxAgeMs ?? 12 * 60 * 60 * 1000;
+  const dir = agyBindingDir(options?.stateDir);
+  const safePane = pane.pane_id.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const record = readBindingFile(join(dir, `pane-${safePane}.json`));
+  if (!record) return null;
+  if (Date.now() - record.updatedAt > maxAgeMs) return null;
+  if (!existsSync(record.transcriptPath)) return null;
+  if (record.pid > 1 && !isProcessAlive(record.pid)) return null;
+
+  try {
+    getAgyFixpackState(options?.stateDir).observePaneSession(
+      pane.pane_id,
+      record.sessionId,
+      record.transcriptPath,
+      pane.foreground_cwd ?? pane.cwd ?? record.cwd,
+    );
+  } catch {
+    // Non-fatal
+  }
+
+  return {
+    root: record.root,
+    session: record.sessionId,
+    path: record.transcriptPath,
+    pid: record.pid > 1 ? record.pid : 0,
+    started: `hook:${record.updatedAt}`,
+  };
+}
+
+export interface AgyHookCommandHandler {
+  type?: "command";
+  command: string;
+  timeout?: number;
+}
+
+export interface AgyHookMatcherGroup {
+  matcher: string;
+  hooks: AgyHookCommandHandler[];
+}
+
+export interface AgyNamedHookSpec {
+  enabled?: boolean;
+  SessionStart?: AgyHookCommandHandler[];
+  PreToolUse?: AgyHookMatcherGroup[];
+  PostToolUse?: AgyHookMatcherGroup[];
+  PreInvocation?: AgyHookCommandHandler[];
+  PostInvocation?: AgyHookCommandHandler[];
+  Stop?: AgyHookCommandHandler[];
+}
+
+type HooksFileMap = Record<string, AgyNamedHookSpec | unknown>;
+
+/**
+ * Strictly distinguishes `ENOENT` (starts clean `{}`) from corrupt/unparseable `hooks.json`
+ * (throws an error rather than silently overwriting all existing user hooks).
+ */
+function readHooksJsonStrict(filePath: string): HooksFileMap {
+  if (!existsSync(filePath)) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (err) {
+    throw new Error(
+      `Refusing to modify unparseable ${filePath}: ${err instanceof Error ? err.message : String(err)}. Fix the JSON syntax first.`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Refusing to modify ${filePath}: top-level value must be a JSON object.`);
+  }
+  return parsed as HooksFileMap;
+}
+
+function readHooksJsonLenient(filePath: string): HooksFileMap {
+  try {
+    return readHooksJsonStrict(filePath);
+  } catch {
+    return {};
+  }
+}
+
+function writeHooksJson(filePath: string, data: HooksFileMap): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function isManagedOrLegacyKey(key: string): boolean {
+  return key.startsWith(AGY_FIXPACK_HOOK_PREFIX) || key.startsWith(LEGACY_HOOK_PREFIX);
+}
+
+function collectManagedKeys(config: HooksFileMap): string[] {
+  return Object.keys(config)
+    .filter((key) => key.startsWith(AGY_FIXPACK_HOOK_PREFIX))
+    .sort();
+}
+
+export function getHookInstallStatus(home: string = homedir()): HookInstallStatus {
+  const hooksFilePath = agyHooksFilePath(home);
+  const config = readHooksJsonLenient(hooksFilePath);
+  const installedKeys = collectManagedKeys(config);
+  const keySet = new Set(installedKeys);
+  const sessionStartInstalled = keySet.has("agy-fixpack-session-start");
+  const subagentGuardInstalled = keySet.has("agy-fixpack-subagent-guard");
+  const autoApproveInstalled = keySet.has("agy-fixpack-auto-approve");
+  const outputFilterInstalled = keySet.has("agy-fixpack-output-filter");
+  const stopGuardInstalled = keySet.has("agy-fixpack-stop-guard");
+
+  return {
+    hooksFilePath,
+    installed: installedKeys.length > 0,
+    sessionStartInstalled,
+    subagentGuardInstalled,
+    autoApproveInstalled,
+    outputFilterInstalled,
+    stopGuardInstalled,
+    installedKeys,
+  };
+}
+
+export interface InstallHooksOptions {
+  home?: string;
+  stateDir?: string;
+  sessionStart?: boolean;
+  subagentGuard?: boolean;
+  moduleB?: ModuleBChoice;
+  outputCapBytes?: number;
+  moduleD?: ModuleDChoice;
+  stopGuard?: boolean;
+  warnTokens?: number;
+  hardLimitTokens?: number;
+}
+
+/**
+ * Cross-platform shell argument quoting safe for both Windows `cmd /c` and Unix `sh -c`:
+ * - Strips trailing path separators (avoids trailing `\"` CRT escape bugs on Windows).
+ * - On Windows: escapes `%` as `%%` inside double quotes and strips embedded quotes/newlines.
+ * - On POSIX: single-quotes with `'\''`.
+ */
+export function quoteShellArg(rawValue: string): string {
+  const normalized = rawValue.replace(/[\r\n"]/g, "").replace(/[\\/]+$/, (m, offset, str) => {
+    // Preserve drive root like `C:\` or POSIX `/`
+    return offset === 0 || (offset === 2 && /^[A-Za-z]:/.test(str)) ? m[0]! : "";
+  });
+  if (process.platform === "win32") {
+    // Avoid trailing `\"` CRT escape bug for Windows drive roots like `C:\` -> `"C:\\"`
+    const safeWin = normalized.endsWith("\\") ? `${normalized}\\` : normalized;
+    return `"${safeWin.replace(/%/g, "%%")}"`;
+  }
+  return `'${normalized.replace(/'/g, "'\\''")}'`;
+}
+
+export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInstallStatus {
+  const home = opts.home ?? homedir();
+  const hooksFilePath = agyHooksFilePath(home);
+  const hooksDir = pluginHooksDir();
+  if (!existsSync(hooksDir)) {
+    throw new Error(`Hook scripts directory not found on disk: ${hooksDir}`);
+  }
+  const stateDir = opts.stateDir ?? getAgyFixpackState().stateDir;
+  const bindingDir = agyBindingDir(stateDir);
+  const config = readHooksJsonStrict(hooksFilePath);
+
+  // Remove any existing agy-fixpack-* and legacy agy-next-* keys before writing enabled hooks; never touch user hooks
+  for (const key of Object.keys(config)) {
+    if (isManagedOrLegacyKey(key)) delete config[key];
+  }
+
+  if (opts.sessionStart !== false) {
+    const script = join(hooksDir, "agy-session-start.mjs");
+    config["agy-fixpack-session-start"] = {
+      SessionStart: [
+        {
+          type: "command",
+          command: `node ${quoteShellArg(script)} --binding-dir ${quoteShellArg(bindingDir)}`,
+          timeout: 5,
+        },
+      ],
+    };
+  }
+
+  if (opts.subagentGuard !== false) {
+    const script = join(hooksDir, "agy-subagent-guard.mjs");
+    const warn = opts.warnTokens ?? 340_000;
+    const hard = opts.hardLimitTokens ?? 400_000;
+    config["agy-fixpack-subagent-guard"] = {
+      PreInvocation: [
+        {
+          type: "command",
+          command: `node ${quoteShellArg(script)} --warn ${warn} --hard-limit ${hard} --state-dir ${quoteShellArg(stateDir)}`,
+          timeout: 5,
+        },
+      ],
+    };
+  }
+
+  const hasAutoApprove = opts.moduleD === "smart-pretooluse-gate" || opts.moduleD === "herdr-skip-perms-blacklist";
+
+  if (hasAutoApprove) {
+    const script = join(hooksDir, "agy-auto-approve.mjs");
+    const mode = opts.moduleD === "herdr-skip-perms-blacklist" ? "blacklist-only" : "smart";
+    config["agy-fixpack-auto-approve"] = {
+      PreToolUse: [
+        {
+          matcher: "*",
+          hooks: [
+            {
+              type: "command",
+              command: `node ${quoteShellArg(script)} --mode ${mode} --state-dir ${quoteShellArg(stateDir)}`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (opts.moduleB === "builtin-output-cap") {
+    const script = join(hooksDir, "agy-output-filter.mjs");
+    const capBytes =
+      typeof opts.outputCapBytes === "number" && Number.isFinite(opts.outputCapBytes) && opts.outputCapBytes >= 512
+        ? Math.floor(opts.outputCapBytes)
+        : 7900;
+    // Empirically on agy 1.5.19: PreToolUse combines hooks by most-restrictive (deny > force_ask > ask > allow).
+    // When auto-approve is active, emit `allow` so output-filter does not downgrade auto-approve's `allow` to `ask`
+    // (auto-approve's `deny` short-circuits and `ask` still overrides `allow`). When auto-approve is OFF, emit `ask`
+    // so installing the output filter alone never bypasses Antigravity's native permission prompts.
+    const filterDecision = hasAutoApprove ? "allow" : "ask";
+    config["agy-fixpack-output-filter"] = {
+      PreToolUse: [
+        {
+          matcher: "run_command",
+          hooks: [
+            {
+              type: "command",
+              command: `node ${quoteShellArg(script)} --phase pre --default-decision ${filterDecision} --cap-bytes ${capBytes} --state-dir ${quoteShellArg(stateDir)}`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: "*",
+          hooks: [
+            {
+              type: "command",
+              command: `node ${quoteShellArg(script)} --phase post --state-dir ${quoteShellArg(stateDir)}`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (opts.stopGuard === true) {
+    const script = join(hooksDir, "agy-stop-guard.mjs");
+    config["agy-fixpack-stop-guard"] = {
+      Stop: [
+        {
+          type: "command",
+          command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
+          timeout: 65,
+        },
+      ],
+    };
+  }
+
+  writeHooksJson(hooksFilePath, config);
+  return getHookInstallStatus(home);
+}
+
+/**
+ * Removes ONLY `agy-fixpack-*` and legacy `agy-next-*` managed hook entries, never touching user-authored hooks.
+ * Returns the exact list of keys actually deleted from `hooks.json`.
+ */
+export function uninstallAgyFixpackHooks(home: string = homedir()): { status: HookInstallStatus; removedKeys: string[] } {
+  const hooksFilePath = agyHooksFilePath(home);
+  if (!existsSync(hooksFilePath)) {
+    return { status: getHookInstallStatus(home), removedKeys: [] };
+  }
+  const config = readHooksJsonStrict(hooksFilePath);
+  const removedKeys: string[] = [];
+  for (const key of Object.keys(config)) {
+    if (isManagedOrLegacyKey(key)) {
+      delete config[key];
+      removedKeys.push(key);
+    }
+  }
+  if (removedKeys.length > 0) {
+    writeHooksJson(hooksFilePath, config);
+  }
+  return { status: getHookInstallStatus(home), removedKeys: removedKeys.sort() };
+}

@@ -1,0 +1,7 @@
+{
+  "repo": "https://github.com/devswha/ovis.git",
+  "branch": "main",
+  "commit": "df6bd8ab7dda3337ad8ff23778f7a933279ee950",
+  "pluginDir": "plugins/agy-fixpack",
+  "patchFile": "patches/ovis-host.patch"
+}

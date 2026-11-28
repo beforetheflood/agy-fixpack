@@ -1,0 +1,167 @@
+#!/usr/bin/env node
+// Zero-dependency SessionStart hook for agy-fixpack.
+// Follows Antigravity official camelCase protojson SessionStart contract:
+// - Stdin: { conversationId, workspacePaths, transcriptPath, artifactDirectoryPath, modelName, cwd, hookEventName }
+// - Stdout: {}
+
+import { randomBytes } from "node:crypto";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+function parseArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : null;
+}
+
+function readStdin() {
+  return new Promise((resolvePromise) => {
+    let data = "";
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { process.stdin.pause(); } catch {}
+      try { process.stdin.unref?.(); } catch {}
+      try { process.stdin.destroy?.(); } catch {}
+      resolvePromise(data);
+    };
+    const timer = setTimeout(finish, 1500);
+    timer.unref?.();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      data += chunk;
+      const trimmed = data.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try { JSON.parse(trimmed); finish(); } catch {}
+      }
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+  });
+}
+
+function defaultBindingDir() {
+  const fromArg = parseArg("--binding-dir");
+  if (fromArg) return fromArg;
+  if (process.env.AGY_FIXPACK_BINDING_DIR) return process.env.AGY_FIXPACK_BINDING_DIR;
+  if (process.env.AGY_NEXT_BINDING_DIR) return process.env.AGY_NEXT_BINDING_DIR;
+  if (process.env.AGY_FIXPACK_STATE_DIR) return join(process.env.AGY_FIXPACK_STATE_DIR, "agy-fixpack", "bindings");
+  if (process.env.OVIS_STATE_DIR) return join(process.env.OVIS_STATE_DIR, "agy-fixpack", "bindings");
+  return join(homedir(), ".local", "state", "agy-fixpack", "agy-fixpack", "bindings");
+}
+
+function extractString(obj, keys) {
+  for (const key of keys) {
+    const val = obj?.[key];
+    if (typeof val === "string" && val.trim().length > 0) return val.trim();
+  }
+  return null;
+}
+
+export function resolveFullTranscriptPath(rawTranscriptPath, appDataDir, sessionId) {
+  if (rawTranscriptPath) {
+    if (basename(rawTranscriptPath) === "transcript.jsonl") {
+      return join(dirname(rawTranscriptPath), "transcript_full.jsonl");
+    }
+    return rawTranscriptPath;
+  }
+  return join(appDataDir, "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+}
+
+export function buildBindingRecord(payload, env = process.env) {
+  const sessionId =
+    extractString(payload, ["conversationId", "conversation_id", "sessionId", "session_id"]) ||
+    env.ANTIGRAVITY_CONVERSATION_ID ||
+    env.AGY_CONVERSATION_ID ||
+    null;
+
+  if (!sessionId) return null;
+
+  const rawTranscript = extractString(payload, ["transcriptPath", "transcript_path"]);
+  const appDataDir =
+    extractString(payload, ["appDataDir", "app_data_dir"]) ||
+    env.ANTIGRAVITY_APP_DATA_DIR ||
+    join(homedir(), ".gemini", "antigravity-cli");
+
+  const transcriptPath = resolveFullTranscriptPath(rawTranscript, appDataDir, sessionId);
+  const paneId =
+    extractString(payload, ["paneId", "pane_id"]) ||
+    env.HERDR_PANE_ID ||
+    env.HC_PANE_ID ||
+    null;
+
+  const cwd =
+    extractString(payload, ["cwd", "working_directory"]) ||
+    (Array.isArray(payload?.workspacePaths) && typeof payload.workspacePaths[0] === "string" ? payload.workspacePaths[0] : null) ||
+    process.cwd();
+
+  const rawAgyPid = typeof env.AGY_PID === "string" ? env.AGY_PID.trim() : "";
+  const parsedAgyPid = rawAgyPid ? Number(rawAgyPid) : NaN;
+  const pid = Number.isSafeInteger(parsedAgyPid) && parsedAgyPid > 1
+    ? parsedAgyPid
+    : (process.ppid > 1 ? process.ppid : process.pid);
+
+  return {
+    version: 1,
+    sessionId,
+    root: appDataDir,
+    transcriptPath,
+    paneId,
+    pid,
+    cwd,
+    updatedAt: Date.now(),
+    isoTime: new Date().toISOString(),
+  };
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const target = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === "win32"
+    ? import.meta.url.toLowerCase() === target.toLowerCase()
+    : import.meta.url === target;
+}
+
+function isInternalSummarizer() {
+  return process.env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || process.env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
+}
+
+async function main() {
+  if (isInternalSummarizer()) {
+    process.stdout.write("{}\n");
+    return;
+  }
+  const raw = await readStdin();
+  let payload = {};
+  try {
+    if (raw.trim()) payload = JSON.parse(raw);
+  } catch {
+    // Non-JSON stdin: fall back to environment variables only.
+  }
+
+  const record = buildBindingRecord(payload);
+  if (record && record.paneId) {
+    const dir = defaultBindingDir();
+    const file = `pane-${record.paneId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+    const target = join(dir, file);
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", "utf8");
+      renameSync(tmp, target);
+    } catch {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+
+  process.stdout.write("{}\n");
+}
+
+if (isMainModule()) {
+  main().catch(() => {
+    process.stdout.write("{}\n");
+  });
+}

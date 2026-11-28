@@ -1,0 +1,274 @@
+#!/usr/bin/env node
+// Zero-dependency bounded CLI output filter for agy-fixpack.
+// Invoked transparently via PreToolUse `overwrite` with base64url-encoded commands (`--b64 b:...`),
+// preserving exact exit codes while capping output <= 7,900 B (<= 8,800 B with host banner).
+
+import { spawn } from "node:child_process";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const MAX_FILTERED_OUTPUT_BYTES = 7_900;
+const MAX_HEAD_CAPTURE_BYTES = 2 * 1024 * 1024; // 2 MiB head cap
+const TAIL_RING_BYTES = 64 * 1024; // 64 KiB tail ring buffer
+
+// Strip false-positive clauses like "0 errors", "0 fail", "0 failed", "errors: 0" before matching failure lines
+const ZERO_ERROR_CLAUSE_RE =
+  /(?:\b0\s+(?:errors?|failures?|failed|fail|fatals?|warnings?|problems?|issues?)\b|\b(?:errors?|failures?|failed|fail|fatals?|warnings?|problems?|issues?)\s*[:=]\s*0\b)/gi;
+const FAILURE_LINE_RE =
+  /(?:^|\b)(?:FAIL(?:ED)?|ERROR|AssertionError|TypeError|ReferenceError|SyntaxError|Expected:|Received:|Traceback|panic:|exit code [1-9]|✗|×|\(fail\)|error TS\d+|ERR!|EACCES|ENOENT|FATAL)(?:\b|$)/i;
+const PASS_NOISE_RE = /^\s*(?:\(pass\)|PASS\b|✓|ok\s+\d+|Running\s+\d+\s+tests?|\.{3,})\b/;
+
+/**
+ * Strips ANSI escape sequences and resolves `\r` / `\x1B[2K` carriage-return overwrites
+ * so progress spinners (Vite, Vitest, Cargo, Docker) do not waste inline byte budget.
+ */
+export function normalizeTerminalOutput(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  // Normalize CRLF -> LF first so bare `\r` exclusively represents in-place line overwrites
+  const lf = raw.replace(/\r\n/g, "\n");
+  // Strip CSI/OSC ANSI escapes (preserving \x1B[2K semantics via \r collapse)
+  const noAnsi = lf
+    .replace(/\x1B\[2K/g, "\r")
+    .replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g, "");
+  const lines = noAnsi.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.includes("\r")) {
+      const parts = line.split("\r");
+      // Keep the last non-empty overwrite segment (or empty if intentionally cleared)
+      let kept = parts[parts.length - 1] ?? "";
+      if (!kept) {
+        for (let j = parts.length - 2; j >= 0; j -= 1) {
+          if (parts[j]) { kept = parts[j]; break; }
+        }
+      }
+      lines[i] = kept;
+    }
+  }
+  return lines.join("\n");
+}
+
+function sliceUtf8Head(text, maxBytes) {
+  if (maxBytes <= 0) return "";
+  let bytes = 0;
+  let endIdx = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    endIdx += ch.length;
+  }
+  return text.slice(0, endIdx);
+}
+
+function sliceUtf8Tail(text, maxBytes) {
+  if (maxBytes <= 0 || !text) return "";
+  // Every UTF-16 code unit encodes to >= 1 UTF-8 byte, so slicing the last (maxBytes + 2)
+  // code units is guaranteed to cover >= maxBytes UTF-8 bytes in O(maxBytes) time.
+  let windowStart = Math.max(0, text.length - (maxBytes + 2));
+  if (windowStart > 0) {
+    const code = text.charCodeAt(windowStart);
+    if (code >= 0xdc00 && code <= 0xdfff) windowStart += 1;
+  }
+  const chars = [...text.slice(windowStart)];
+  let bytes = 0;
+  let startChar = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const chBytes = Buffer.byteLength(chars[i], "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    startChar = i;
+  }
+  return chars.slice(startChar).join("");
+}
+
+function snapHeadToNewline(head, budgetBytes) {
+  const nl = head.lastIndexOf("\n");
+  if (nl > 0 && Buffer.byteLength(head.slice(0, nl), "utf8") >= budgetBytes * 0.5) {
+    return head.slice(0, nl);
+  }
+  return head;
+}
+
+function snapTailToNewline(tail, budgetBytes) {
+  const nl = tail.indexOf("\n");
+  if (nl >= 0 && Buffer.byteLength(tail.slice(nl + 1), "utf8") >= budgetBytes * 0.5) {
+    return tail.slice(nl + 1);
+  }
+  return tail;
+}
+
+function isRealFailureLine(line) {
+  const scrubbed = line.replace(ZERO_ERROR_CLAUSE_RE, "");
+  return FAILURE_LINE_RE.test(scrubbed);
+}
+
+function extractFailureDigest(cleanText) {
+  const lines = cleanText.split("\n");
+  const important = [];
+  let failCount = 0;
+  let suppressedPass = 0;
+  let lastAdded = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (isRealFailureLine(lines[i])) {
+      failCount += 1;
+      const start = Math.max(lastAdded + 1, i - 1);
+      const end = Math.min(lines.length - 1, i + 3);
+      if (start > lastAdded + 1 && important.length > 0) important.push("---");
+      for (let j = start; j <= end; j += 1) {
+        important.push(`${j + 1}: ${lines[j]}`);
+        lastAdded = j;
+      }
+    } else if (PASS_NOISE_RE.test(lines[i])) {
+      suppressedPass += 1;
+    }
+  }
+
+  if (failCount === 0) return null;
+  const tail = lines.slice(-20).join("\n");
+  const header = `[agy-fixpack filtered: ${lines.length} lines, ${failCount} failure match(es), ${suppressedPass} pass line(s) collapsed]`;
+  return `${header}\n${important.slice(0, 120).join("\n")}\n[tail]\n${tail}`;
+}
+
+/**
+ * Normalizes ANSI/CR spinners, extracts failure digests when present, and folds oversized
+ * payloads with newline-aligned 38% head / 62% tail UTF-8 slicing strictly `<= maxBytes`.
+ */
+export function compressCliOutput(rawText, maxBytes = MAX_FILTERED_OUTPUT_BYTES) {
+  if (typeof rawText !== "string") return { trimmed: false, text: "" };
+  const clean = normalizeTerminalOutput(rawText);
+  const byteLen = Buffer.byteLength(clean, "utf8");
+  if (byteLen <= maxBytes) return { trimmed: false, text: clean };
+
+  const digest = extractFailureDigest(clean);
+  let candidate = digest ?? clean;
+  if (Buffer.byteLength(candidate, "utf8") > maxBytes) {
+    const banner = `\n... [agy-fixpack trimmed ${byteLen - maxBytes}B; cap ${maxBytes}B] ...\n`;
+    const bannerBytes = Buffer.byteLength(banner, "utf8");
+    const avail = Math.max(0, maxBytes - bannerBytes);
+    if (avail === 0) {
+      candidate = sliceUtf8Head(candidate, maxBytes);
+    } else {
+      const headBudget = Math.floor(avail * 0.38);
+      const tailBudget = avail - headBudget;
+      const head = snapHeadToNewline(sliceUtf8Head(candidate, headBudget), headBudget);
+      const tail = snapTailToNewline(sliceUtf8Tail(candidate, tailBudget), tailBudget);
+      candidate = `${head}${banner}${tail}`;
+    }
+  }
+  return { trimmed: true, text: candidate };
+}
+
+export function decodeBase64UrlCommand(raw) {
+  const body = raw.startsWith("b:") ? raw.slice(2) : raw;
+  const padded = body.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (body.length % 4)) % 4);
+  return Buffer.from(padded, "base64").toString("utf8");
+}
+
+export function encodeBase64UrlCommand(command) {
+  const b64 = Buffer.from(command, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return `b:${b64}`;
+}
+
+function parseArg(flag, fallback = null) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : fallback;
+}
+
+function decodeTailRingUtf8(buf) {
+  // Skip up to 3 leading UTF-8 continuation bytes (10xxxxxx) if ring slice split a multi-byte char
+  let offset = 0;
+  while (offset < buf.length && offset < 3 && (buf[offset] & 0xc0) === 0x80) {
+    offset += 1;
+  }
+  return buf.subarray(offset).toString("utf8");
+}
+
+function buildPowerShellCommand(command) {
+  // Force UTF-8 output (no BOM) and propagate exact native exit code ($LASTEXITCODE) or cmdlet failure ($?)
+  return [
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$global:LASTEXITCODE = 0",
+    command,
+    "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "if (-not $?) { exit 1 }",
+    "exit 0",
+  ].join("\n");
+}
+
+function runWrappedCommand(command, capBytes) {
+  return new Promise((resolvePromise) => {
+    const isWin = process.platform === "win32";
+    const shell = isWin ? "powershell.exe" : "/bin/sh";
+    const shellArgs = isWin
+      ? ["-NoProfile", "-NonInteractive", "-Command", buildPowerShellCommand(command)]
+      : ["-c", command];
+
+    const child = spawn(shell, shellArgs, {
+      stdio: ["inherit", "pipe", "pipe"],
+      env: process.env,
+    });
+
+    const headChunks = [];
+    let headBytes = 0;
+    let overflowed = false;
+    let tailBuf = Buffer.alloc(0);
+
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (!overflowed && headBytes + buf.length <= MAX_HEAD_CAPTURE_BYTES) {
+        headChunks.push(buf);
+        headBytes += buf.length;
+      } else {
+        overflowed = true;
+        const combined = tailBuf.length > 0 ? Buffer.concat([tailBuf, buf]) : buf;
+        tailBuf = combined.length > TAIL_RING_BYTES ? combined.subarray(combined.length - TAIL_RING_BYTES) : combined;
+      }
+    };
+
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+
+    child.on("error", (err) => {
+      process.stderr.write(`[agy-fixpack cli-filter] spawn failed: ${err.message}\n`);
+      resolvePromise(127);
+    });
+
+    child.on("close", (code, signal) => {
+      let fullText = Buffer.concat(headChunks).toString("utf8");
+      if (overflowed && tailBuf.length > 0) {
+        fullText += `\n... [agy-fixpack capture >2MiB; showing trailing 64KiB] ...\n${decodeTailRingUtf8(tailBuf)}`;
+      }
+      // Reserve 1 byte when adding trailing newline so emitted stdout stays strictly <= capBytes
+      const effectiveCap = capBytes > 64 ? capBytes - 1 : capBytes;
+      const { text } = compressCliOutput(fullText, effectiveCap);
+      if (text) {
+        const out = text.endsWith("\n") ? text : `${text}\n`;
+        process.stdout.write(Buffer.byteLength(out, "utf8") <= capBytes ? out : text);
+      }
+      resolvePromise(typeof code === "number" ? code : signal ? 128 : 1);
+    });
+  });
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const target = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === "win32"
+    ? import.meta.url.toLowerCase() === target.toLowerCase()
+    : import.meta.url === target;
+}
+
+if (isMainModule()) {
+  const b64 = parseArg("--b64");
+  const cap = Number(parseArg("--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES))) || MAX_FILTERED_OUTPUT_BYTES;
+  if (!b64) {
+    process.stderr.write("[agy-fixpack cli-filter] missing --b64 command payload\n");
+    process.exit(2);
+  }
+  const command = decodeBase64UrlCommand(b64);
+  const exitCode = await runWrappedCommand(command, cap);
+  process.exit(exitCode);
+}

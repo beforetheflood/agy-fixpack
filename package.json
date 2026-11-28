@@ -1,0 +1,47 @@
+{
+  "name": "agy-fixpack",
+  "version": "1.0.0",
+  "description": "All-in-one harness fixpack for Google Antigravity CLI (agy): 7.9 KB active output filter, smart PreToolUse permission gate, 400k 4-layer compaction, closed-loop prompt-cache keepalive, subagent & safety guards, and optional Ovis UI integration.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/beforetheflood/agy-fixpack.git"
+  },
+  "homepage": "https://github.com/beforetheflood/agy-fixpack#readme",
+  "bugs": {
+    "url": "https://github.com/beforetheflood/agy-fixpack/issues"
+  },
+  "type": "module",
+  "private": false,
+  "bin": {
+    "agy-fixpack": "./bin/agy-fixpack.ts"
+  },
+  "scripts": {
+    "setup": "bun run src/cli/setup.ts",
+    "uninstall": "bun run src/cli/uninstall.ts",
+    "doctor": "bun run src/cli/doctor.ts",
+    "daemon": "bun run src/cli/daemon.ts",
+    "ovis": "bun run src/cli/ovis.ts",
+    "test": "bun test tests/*.test.ts",
+    "typecheck": "bun x tsc --noEmit"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "gemini",
+    "cli",
+    "harness",
+    "fixpack",
+    "compaction",
+    "hooks",
+    "herdr",
+    "ovis"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

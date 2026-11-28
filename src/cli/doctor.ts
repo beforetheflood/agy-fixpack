@@ -1,0 +1,799 @@
+#!/usr/bin/env bun
+// Diagnostic CLI for agy-fixpack:
+//   agy-fixpack doctor [--home <dir>] [--cwd <dir>] [--state-dir <dir>] [--lang zh|en] [--json]
+
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { agyHooksFilePath, getHookInstallStatus } from "../core/agy-binding.ts";
+import { getAgyFixpackState } from "../core/state.ts";
+import type { HookInstallStatus, InstalledManifest } from "../shared/types.ts";
+import { detectCliLang, tr, type CliLang } from "./i18n.ts";
+import { readInstalledManifest } from "./installer.ts";
+
+export interface ToolchainEntry {
+  name: string;
+  found: boolean;
+  path: string | null;
+  version: string | null;
+}
+
+export interface CustomAgentFinding {
+  path: string;
+  scope: "gemini-global" | "agents-global" | "project";
+}
+
+export interface PrefixFileBudget {
+  path: string;
+  kind: "managed" | "user";
+  bytes: number;
+  asciiChars: number;
+  cjkChars: number;
+  otherChars: number;
+  estimatedTokens: number;
+}
+
+export interface VolatileTaintFinding {
+  hookKey: string;
+  event: "SessionStart" | "PreInvocation";
+  command: string;
+  scriptPath: string | null;
+  patterns: string[];
+  reason: string;
+}
+
+export type CacheBucketLabel = "<60s" | "60-180s" | "180-300s" | "300-600s" | ">600s";
+
+export interface CacheBucketStat {
+  bucket: CacheBucketLabel;
+  transitions: number;
+  survived: number;
+  survivalRatePct: number | null;
+}
+
+export interface CacheSurvivalHistogram {
+  filesScanned: number;
+  totalTransitions: number;
+  totalSurvived: number;
+  overallSurvivalRatePct: number | null;
+  buckets: CacheBucketStat[];
+}
+
+export interface DoctorReport {
+  checkedAt: string;
+  home: string;
+  projectDir: string;
+  stateDir: string;
+  toolchain: ToolchainEntry[];
+  hooks: HookInstallStatus;
+  manifest: Pick<InstalledManifest, "preset" | "updatedAt" | "installedHookKeys" | "rulesFilePath" | "rulesMode"> | null;
+  customAgents1890: {
+    findings: CustomAgentFinding[];
+    warning: string | null;
+  };
+  prefixBudget: {
+    files: PrefixFileBudget[];
+    totalBytes: number;
+    totalAsciiChars: number;
+    totalCjkChars: number;
+    totalEstimatedTokens: number;
+    hookTurn0Tokens: 0;
+    warning: string | null;
+  };
+  volatileHookTaint: {
+    parseError: string | null;
+    findings: VolatileTaintFinding[];
+  };
+  cacheHistogram: CacheSurvivalHistogram;
+}
+
+export interface DoctorOptions {
+  home?: string;
+  projectDir?: string;
+  stateDir?: string;
+}
+
+const CJK_CHAR_RE =
+  /[\u2E80-\u2EFF\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u3100-\u312F\u3130-\u318F\u3190-\u31FF\u3200-\u32FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF\u{20000}-\u{2FA1F}]/u;
+
+export function estimateTokensCjkAware(text: string): {
+  asciiChars: number;
+  cjkChars: number;
+  otherChars: number;
+  estimatedTokens: number;
+} {
+  let asciiChars = 0;
+  let cjkChars = 0;
+  let otherChars = 0;
+  let rawTokens = 0;
+
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x7f) {
+      asciiChars += 1;
+      rawTokens += 0.25;
+    } else if (CJK_CHAR_RE.test(ch)) {
+      cjkChars += 1;
+      rawTokens += 1.25;
+    } else {
+      otherChars += 1;
+      rawTokens += 1.0;
+    }
+  }
+
+  return {
+    asciiChars,
+    cjkChars,
+    otherChars,
+    estimatedTokens: Math.ceil(rawTokens),
+  };
+}
+
+const execFileAsync = promisify(execFile);
+
+function resolveWhich(cmd: string): string | null {
+  if (typeof Bun !== "undefined" && typeof Bun.which === "function") {
+    const found = Bun.which(cmd);
+    if (found) return found;
+  } else {
+    try {
+      const bin = process.platform === "win32" ? "where.exe" : "which";
+      const out = execFileSync(bin, [cmd], {
+        encoding: "utf8",
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const first = out.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim();
+      if (first) return first;
+    } catch {
+      // fall through
+    }
+  }
+
+  const userHome = homedir();
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const localApp = process.env["LOCALAPPDATA"] || join(userHome, "AppData", "Local");
+    if (cmd === "hc") candidates.push(join(localApp, "Programs", "herdr-core", "hc.exe"));
+    if (cmd === "agy") candidates.push(join(localApp, "agy", "bin", "agy.exe"));
+    if (cmd === "bun") candidates.push(join(userHome, ".bun", "bin", "bun.exe"));
+  } else {
+    candidates.push(join(userHome, ".local", "bin", cmd));
+    if (cmd === "bun") candidates.push(join(userHome, ".bun", "bin", "bun"));
+  }
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+const TOOLCHAIN_LIST = ["bun", "node", "agy", "hc", "rg", "git"] as const;
+
+export function checkToolchain(): ToolchainEntry[] {
+  return TOOLCHAIN_LIST.map((name) => {
+    const path = resolveWhich(name);
+    if (!path) {
+      return { name, found: false, path: null, version: null };
+    }
+    let version: string | null = null;
+    try {
+      const out = execFileSync(path, ["--version"], {
+        encoding: "utf8",
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      version = out.split(/\r?\n/)[0]?.trim() || null;
+    } catch {
+      version = null;
+    }
+    return { name, found: true, path, version };
+  });
+}
+
+export async function checkToolchainAsync(): Promise<ToolchainEntry[]> {
+  return Promise.all(
+    TOOLCHAIN_LIST.map(async (name): Promise<ToolchainEntry> => {
+      const path = resolveWhich(name);
+      if (!path) {
+        return { name, found: false, path: null, version: null };
+      }
+      let version: string | null = null;
+      try {
+        const { stdout } = await execFileAsync(path, ["--version"], {
+          encoding: "utf8",
+          timeout: 1500,
+          windowsHide: true,
+        });
+        version = stdout.trim().split(/\r?\n/)[0]?.trim() || null;
+      } catch {
+        version = null;
+      }
+      return { name, found: true, path, version };
+    }),
+  );
+}
+
+function collectMarkdownFiles(dir: string, out: string[]): void {
+  if (!existsSync(dir)) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectMarkdownFiles(full, out);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      out.push(full);
+    }
+  }
+}
+
+export function scanCustomAgents1890(home: string, projectDir: string): DoctorReport["customAgents1890"] {
+  const roots: Array<{ dir: string; scope: CustomAgentFinding["scope"] }> = [
+    { dir: join(home, ".gemini", "agents"), scope: "gemini-global" },
+    { dir: join(home, ".agents", "agents"), scope: "agents-global" },
+    { dir: join(projectDir, ".agents", "agents"), scope: "project" },
+  ];
+  const findings: CustomAgentFinding[] = [];
+  const seen = new Set<string>();
+  for (const r of roots) {
+    const files: string[] = [];
+    collectMarkdownFiles(r.dir, files);
+    files.sort();
+    for (const file of files) {
+      const key = resolve(file).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      findings.push({ path: file, scope: r.scope });
+    }
+  }
+
+  const warning =
+    findings.length > 0
+      ? `Found ${findings.length} custom *.md agent(s) — agy 1.5.17+ #1890 applies a 4x quota multiplier to custom agent definitions. Prefer built-in 'research' or 'self' subagents unless custom prompts are strictly required.`
+      : null;
+
+  return { findings, warning };
+}
+
+export function auditTurn0PrefixBudget(home: string, projectDir: string): DoctorReport["prefixBudget"] {
+  const candidates: Array<{ path: string; kind: "managed" | "user" }> = [];
+  const seen = new Set<string>();
+  const addFile = (filePath: string, kind: "managed" | "user"): void => {
+    if (!existsSync(filePath)) return;
+    try {
+      if (!statSync(filePath).isFile()) return;
+    } catch {
+      return;
+    }
+    const key = resolve(filePath).toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ path: filePath, kind });
+  };
+
+  addFile(join(home, ".gemini", "GEMINI.md"), "user");
+  addFile(join(home, ".gemini", "config", "GEMINI.md"), "user");
+
+  for (const rulesDir of [join(home, ".gemini", "config", "rules"), join(projectDir, ".agents", "rules")]) {
+    const mdFiles: string[] = [];
+    collectMarkdownFiles(rulesDir, mdFiles);
+    mdFiles.sort();
+    for (const f of mdFiles) {
+      const base = basename(f);
+      addFile(f, base === "agy-fixpack.md" || base === "agy-next.md" ? "managed" : "user");
+    }
+  }
+
+  const projectAgentsMd = join(projectDir, "AGENTS.md");
+  if (existsSync(projectAgentsMd)) {
+    const raw = readFileSync(projectAgentsMd, "utf8");
+    const kind = raw.includes("<!-- AGY-FIXPACK:BEGIN -->") || raw.includes("<!-- agy-next:rules:start -->") ? "managed" : "user";
+    addFile(projectAgentsMd, kind);
+  }
+
+  const files: PrefixFileBudget[] = [];
+  let totalBytes = 0;
+  let totalAsciiChars = 0;
+  let totalCjkChars = 0;
+  let totalEstimatedTokens = 0;
+
+  for (const item of candidates) {
+    try {
+      const content = readFileSync(item.path, "utf8");
+      const bytes = Buffer.byteLength(content, "utf8");
+      const stats = estimateTokensCjkAware(content);
+      files.push({
+        path: item.path,
+        kind: item.kind,
+        bytes,
+        asciiChars: stats.asciiChars,
+        cjkChars: stats.cjkChars,
+        otherChars: stats.otherChars,
+        estimatedTokens: stats.estimatedTokens,
+      });
+      totalBytes += bytes;
+      totalAsciiChars += stats.asciiChars;
+      totalCjkChars += stats.cjkChars;
+      totalEstimatedTokens += stats.estimatedTokens;
+    } catch {
+      // ignore
+    }
+  }
+
+  const warning =
+    totalEstimatedTokens > 4_000
+      ? `Turn-0 rules prefix budget is high (${totalEstimatedTokens.toLocaleString()} est. tokens across ${files.length} file(s)); trim verbose rules to preserve prompt-cache headroom.`
+      : null;
+
+  return {
+    files,
+    totalBytes,
+    totalAsciiChars,
+    totalCjkChars,
+    totalEstimatedTokens,
+    hookTurn0Tokens: 0,
+    warning,
+  };
+}
+
+const VOLATILE_PATTERNS: Array<{ label: string; re: RegExp }> = [
+  { label: "Date.now()", re: /\bDate\.now\s*\(/ },
+  { label: "new Date()", re: /\bnew\s+Date\s*\(/ },
+  { label: "randomUUID()", re: /\brandomUUID\s*\(/ },
+  { label: "$(date)", re: /\$\(\s*date\b|`\s*date\b/ },
+];
+
+function tokenizeShellWords(command: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < command.length && (command[i + 1] === '"' || command[i + 1] === "\\")) {
+        current += command[i + 1]!;
+        i += 1;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function findReferencedScript(command: string, projectDir: string, home: string): string | null {
+  const words = tokenizeShellWords(command);
+  const runners = new Set(["node", "bun", "sh", "bash", "zsh", "pwsh", "powershell", "env", "cmd"]);
+  for (const rawWord of words) {
+    const word = rawWord.replace(/^~(?=[\\/])/, home);
+    const base = basename(word).toLowerCase();
+    if (runners.has(base) || word.startsWith("-")) continue;
+    if (!/\.(?:mjs|cjs|js|ts|sh|ps1)$/i.test(word)) continue;
+    if (existsSync(word)) return word;
+    const fromProject = resolve(projectDir, word);
+    if (existsSync(fromProject)) return fromProject;
+  }
+  return null;
+}
+
+function scriptWritesOnlyStaticStdout(source: string): boolean {
+  const stdoutWrites = [...source.matchAll(/process\.stdout\.write\s*\(([^)]*)\)/g)];
+  const hasOtherStdout =
+    /\bconsole\.(?:log|info)\s*\(/.test(source) ||
+    /(?:^|[;&|\s])(?:echo|printf|Write-Output)\b/m.test(source);
+  if (hasOtherStdout) return false;
+  if (stdoutWrites.length === 0) return false;
+  return stdoutWrites.every((m) => {
+    const arg = (m[1] ?? "").trim();
+    return /^(['"`])(?:\{\}|[^$`]*)\1$/.test(arg);
+  });
+}
+
+function detectVolatileMatches(text: string): string[] {
+  return VOLATILE_PATTERNS.filter((p) => p.re.test(text)).map((p) => p.label);
+}
+
+export function checkVolatileHookTaint(home: string, projectDir: string): DoctorReport["volatileHookTaint"] {
+  const hooksFile = agyHooksFilePath(home);
+  if (!existsSync(hooksFile)) {
+    return { parseError: null, findings: [] };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(readFileSync(hooksFile, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { parseError: `${hooksFile}: top-level value is not a JSON object.`, findings: [] };
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch (err) {
+    return {
+      parseError: `${hooksFile}: ${err instanceof Error ? err.message : String(err)}`,
+      findings: [],
+    };
+  }
+
+  const findings: VolatileTaintFinding[] = [];
+  for (const [hookKey, spec] of Object.entries(parsed)) {
+    if (!spec || typeof spec !== "object") continue;
+    const specObj = spec as Record<string, unknown>;
+    for (const event of ["SessionStart", "PreInvocation"] as const) {
+      const handlers = specObj[event];
+      if (!Array.isArray(handlers)) continue;
+      for (const h of handlers) {
+        const cmd = (h as { command?: unknown } | null)?.command;
+        if (typeof cmd !== "string" || !cmd.trim()) continue;
+
+        const inlinePatterns = detectVolatileMatches(cmd);
+        if (inlinePatterns.length > 0) {
+          findings.push({
+            hookKey,
+            event,
+            command: cmd,
+            scriptPath: null,
+            patterns: inlinePatterns,
+            reason: `Inline ${event} command contains volatile pattern(s) (${inlinePatterns.join(", ")}), which can bust the prompt prefix cache on every turn.`,
+          });
+        }
+
+        const scriptPath = findReferencedScript(cmd, projectDir, home);
+        if (!scriptPath) continue;
+        try {
+          const source = readFileSync(scriptPath, "utf8");
+          const scriptPatterns = detectVolatileMatches(source);
+          if (scriptPatterns.length > 0 && !scriptWritesOnlyStaticStdout(source)) {
+            findings.push({
+              hookKey,
+              event,
+              command: cmd,
+              scriptPath,
+              patterns: scriptPatterns,
+              reason: `${event} script outputs dynamic stdout while referencing volatile value(s) (${scriptPatterns.join(", ")}), risking prompt prefix cache invalidation.`,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return { parseError: null, findings };
+}
+
+function findAntigravityTranscriptFiles(home: string): string[] {
+  const geminiDir = join(home, ".gemini");
+  if (!existsSync(geminiDir)) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  let dirs: string[] = [];
+  try {
+    dirs = readdirSync(geminiDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith("antigravity"))
+      .map((d) => join(geminiDir, d.name));
+  } catch {
+    return [];
+  }
+
+  for (const agyDir of dirs) {
+    const brainDir = join(agyDir, "brain");
+    if (!existsSync(brainDir)) continue;
+    let sessions: string[] = [];
+    try {
+      sessions = readdirSync(brainDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => join(brainDir, d.name));
+    } catch {
+      continue;
+    }
+    for (const sessDir of sessions) {
+      for (const candidate of [
+        join(sessDir, "transcript_full.jsonl"),
+        join(sessDir, ".system_generated", "logs", "transcript_full.jsonl"),
+      ]) {
+        if (!existsSync(candidate)) continue;
+        const key = resolve(candidate).toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          found.push(candidate);
+        }
+      }
+    }
+  }
+  return found.sort();
+}
+
+function readNum(obj: Record<string, unknown>, keys: string[]): number {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+  }
+  return 0;
+}
+
+function extractStepUsageAndTime(raw: Record<string, unknown>): {
+  createdAtMs: number | null;
+  totalPromptTokens: number;
+  cacheReadTokens: number;
+} | null {
+  const createdRaw = raw["created_at"] ?? raw["createdAt"];
+  const createdAtMs = typeof createdRaw === "string" ? Date.parse(createdRaw) : Number.NaN;
+  if (!Number.isFinite(createdAtMs)) return null;
+
+  const nested = (raw["usage"] ?? raw["token_usage"]) as Record<string, unknown> | undefined;
+  const src = nested && typeof nested === "object" ? nested : raw;
+  const inputTokens = readNum(src, ["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"]);
+  const cacheReadTokens = readNum(src, [
+    "cache_read_input_tokens",
+    "cache_read_tokens",
+    "cached_content_token_count",
+    "cachedContentTokenCount",
+    "cachedReadTokens",
+    "cacheReadTokens",
+  ]);
+  const cacheCreationTokens = readNum(src, [
+    "cache_creation_input_tokens",
+    "cache_creation_tokens",
+    "cachedWriteTokens",
+    "cacheCreationTokens",
+  ]);
+  const totalPromptTokens = inputTokens + cacheReadTokens + cacheCreationTokens;
+  if (totalPromptTokens <= 0) return null;
+  return { createdAtMs, totalPromptTokens, cacheReadTokens };
+}
+
+function bucketForGapSec(gapSec: number): CacheBucketLabel {
+  if (gapSec < 60) return "<60s";
+  if (gapSec < 180) return "60-180s";
+  if (gapSec < 300) return "180-300s";
+  if (gapSec < 600) return "300-600s";
+  return ">600s";
+}
+
+export function computeCacheSurvivalHistogram(home: string): CacheSurvivalHistogram {
+  const files = findAntigravityTranscriptFiles(home);
+  const bucketOrder: CacheBucketLabel[] = ["<60s", "60-180s", "180-300s", "300-600s", ">600s"];
+  const counts = new Map<CacheBucketLabel, { transitions: number; survived: number }>(
+    bucketOrder.map((b) => [b, { transitions: 0, survived: 0 }]),
+  );
+
+  let totalTransitions = 0;
+  let totalSurvived = 0;
+
+  for (const file of files) {
+    let raw: string;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+
+    let prevMs: number | null = null;
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const step = extractStepUsageAndTime(parsed);
+      if (!step) continue;
+
+      if (prevMs !== null && step.createdAtMs !== null && step.createdAtMs >= prevMs) {
+        const gapSec = (step.createdAtMs - prevMs) / 1000;
+        const bucket = bucketForGapSec(gapSec);
+        const stat = counts.get(bucket)!;
+        stat.transitions += 1;
+        totalTransitions += 1;
+        const hitRate = step.cacheReadTokens / step.totalPromptTokens;
+        if (step.cacheReadTokens > 0 && hitRate >= 0.5) {
+          stat.survived += 1;
+          totalSurvived += 1;
+        }
+      }
+      prevMs = step.createdAtMs;
+    }
+  }
+
+  const buckets: CacheBucketStat[] = bucketOrder.map((bucket) => {
+    const c = counts.get(bucket)!;
+    return {
+      bucket,
+      transitions: c.transitions,
+      survived: c.survived,
+      survivalRatePct: c.transitions > 0 ? Math.round((c.survived / c.transitions) * 1000) / 10 : null,
+    };
+  });
+
+  return {
+    filesScanned: files.length,
+    totalTransitions,
+    totalSurvived,
+    overallSurvivalRatePct: totalTransitions > 0 ? Math.round((totalSurvived / totalTransitions) * 1000) / 10 : null,
+    buckets,
+  };
+}
+
+function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]): DoctorReport {
+  const home = options.home ?? homedir();
+  const projectDir = options.projectDir ?? process.cwd();
+  const stateDir = options.stateDir ?? getAgyFixpackState().stateDir;
+
+  const hooks = getHookInstallStatus(home);
+  const manifestRaw = readInstalledManifest(stateDir);
+  const manifest = manifestRaw
+    ? {
+        preset: manifestRaw.preset,
+        updatedAt: manifestRaw.updatedAt,
+        installedHookKeys: manifestRaw.installedHookKeys,
+        rulesFilePath: manifestRaw.rulesFilePath,
+        rulesMode: manifestRaw.rulesMode,
+      }
+    : null;
+
+  const customAgents1890 = scanCustomAgents1890(home, projectDir);
+  const prefixBudget = auditTurn0PrefixBudget(home, projectDir);
+  const volatileHookTaint = checkVolatileHookTaint(home, projectDir);
+  const cacheHistogram = computeCacheSurvivalHistogram(home);
+
+  return {
+    checkedAt: new Date().toISOString(),
+    home,
+    projectDir,
+    stateDir,
+    toolchain,
+    hooks,
+    manifest,
+    customAgents1890,
+    prefixBudget,
+    volatileHookTaint,
+    cacheHistogram,
+  };
+}
+
+export function runDoctor(options: DoctorOptions = {}): DoctorReport {
+  return buildDoctorReport(options, checkToolchain());
+}
+
+export async function runDoctorAsync(options: DoctorOptions = {}): Promise<DoctorReport> {
+  return buildDoctorReport(options, await checkToolchainAsync());
+}
+
+export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): string {
+  const lines: string[] = [];
+  lines.push(tr(lang, "=== agy-fixpack Doctor ===", "=== agy-fixpack 环境诊断 ==="));
+  lines.push(`${tr(lang, "Home     ", "Home 目录")} : ${report.home}`);
+  lines.push(`${tr(lang, "Project  ", "项目目录 ")} : ${report.projectDir}`);
+  lines.push(`${tr(lang, "State Dir", "状态目录 ")} : ${report.stateDir}`);
+
+  lines.push(tr(lang, "\n[1] Toolchain & Hook Install Status", "\n[1] 工具链与 Hook 安装状态"));
+  for (const t of report.toolchain) {
+    lines.push(`  - ${t.name.padEnd(5)} : ${t.found ? `OK (${t.version ?? tr(lang, "installed", "已安装")})` : tr(lang, "MISSING", "未检测到")}`);
+  }
+  lines.push(
+    `  - hooks : ${report.hooks.installed ? `${tr(lang, "INSTALLED", "已安装")} (${report.hooks.installedKeys.join(", ")})` : tr(lang, "NOT INSTALLED", "未安装")} (${report.hooks.hooksFilePath})`,
+  );
+  lines.push(
+    `  - setup : ${report.manifest ? `preset=${report.manifest.preset}, rules=${report.manifest.rulesFilePath ?? "none"}` : tr(lang, "no manifest found", "尚无配置清单")}`,
+  );
+
+  lines.push(tr(lang, "\n[2] #1890 Custom-Agent 4x Quota Trap Check", "\n[2] #1890 自定义代理 4 倍配额陷阱检测"));
+  if (report.customAgents1890.findings.length === 0) {
+    lines.push(tr(lang, "  - OK: 0 custom *.md agent definitions found.", "  - 正常: 未检测到自定义 *.md 代理文件。"));
+  } else {
+    lines.push(
+      tr(
+        lang,
+        `  - WARN: ${report.customAgents1890.warning}`,
+        `  - 警告: 检测到 ${report.customAgents1890.findings.length} 个自定义 *.md 代理定义 — agy 1.5.17+ (#1890) 会对此触发 4 倍配额消耗，建议优先使用内置 research / self 子代理。`,
+      ),
+    );
+    for (const f of report.customAgents1890.findings) {
+      lines.push(`    * [${f.scope}] ${f.path}`);
+    }
+  }
+
+  lines.push(tr(lang, "\n[3] Turn-0 Prefix Budget Audit (0.25 tok/ASCII, 1.25 tok/CJK)", "\n[3] Turn-0 前缀上下文预算审计 (0.25 tok/ASCII, 1.25 tok/CJK)"));
+  lines.push(tr(lang, "  - Hooks overhead : 0 tokens", "  - Hooks 提示词开销: 0 tokens"));
+  lines.push(
+    tr(
+      lang,
+      `  - Rules total    : ${report.prefixBudget.totalEstimatedTokens.toLocaleString()} est. tokens (${report.prefixBudget.totalBytes.toLocaleString()} B, ASCII=${report.prefixBudget.totalAsciiChars}, CJK=${report.prefixBudget.totalCjkChars})`,
+      `  - 规则总开销     : 约 ${report.prefixBudget.totalEstimatedTokens.toLocaleString()} tokens (${report.prefixBudget.totalBytes.toLocaleString()} B, ASCII=${report.prefixBudget.totalAsciiChars}, CJK=${report.prefixBudget.totalCjkChars})`,
+    ),
+  );
+  for (const f of report.prefixBudget.files) {
+    lines.push(`    * [${f.kind}] ${f.path}: ${f.estimatedTokens} tok (${f.bytes} B, ASCII=${f.asciiChars}, CJK=${f.cjkChars})`);
+  }
+  if (report.prefixBudget.warning) {
+    lines.push(`  - ${tr(lang, "WARN", "警告")}: ${report.prefixBudget.warning}`);
+  }
+
+  lines.push(tr(lang, "\n[4] Volatile Hook Taint Check (SessionStart / PreInvocation stdout)", "\n[4] 动态时间戳/UUID 污染缓存检查 (SessionStart / PreInvocation 标准输出)"));
+  if (report.volatileHookTaint.parseError) {
+    lines.push(`  - ERROR: ${report.volatileHookTaint.parseError}`);
+  } else if (report.volatileHookTaint.findings.length === 0) {
+    lines.push(tr(lang, "  - OK: No volatile timestamps or UUIDs detected in SessionStart/PreInvocation stdout paths.", "  - 正常: 未在 SessionStart/PreInvocation 输出路径中发现易失效动态值。"));
+  } else {
+    for (const f of report.volatileHookTaint.findings) {
+      lines.push(`  - WARN [${f.hookKey} / ${f.event}]: ${f.reason}${f.scriptPath ? ` (${f.scriptPath})` : ""}`);
+    }
+  }
+
+  lines.push(tr(lang, "\n[5] Passive Local Cache-Survival Histogram (Numeric Telemetry Only)", "\n[5] 本地提示词缓存存活直方图 (仅统计纯数字，不读取隐私内容)"));
+  lines.push(
+    tr(
+      lang,
+      `  - Transcripts scanned: ${report.cacheHistogram.filesScanned}, transitions: ${report.cacheHistogram.totalTransitions}, overall survival: ${report.cacheHistogram.overallSurvivalRatePct !== null ? `${report.cacheHistogram.overallSurvivalRatePct}%` : "n/a"}`,
+      `  - 扫描记录数: ${report.cacheHistogram.filesScanned}, 状态跃迁数: ${report.cacheHistogram.totalTransitions}, 总体缓存存活率: ${report.cacheHistogram.overallSurvivalRatePct !== null ? `${report.cacheHistogram.overallSurvivalRatePct}%` : "n/a"}`,
+    ),
+  );
+  for (const b of report.cacheHistogram.buckets) {
+    const rate = b.survivalRatePct !== null ? `${b.survivalRatePct}%` : "n/a";
+    lines.push(`    * ${b.bucket.padEnd(8)} : ${String(b.survived).padStart(4)} / ${String(b.transitions).padStart(4)} (${rate})`);
+  }
+
+  return lines.join("\n");
+}
+
+function parseArg(argv: readonly string[], flag: string): string | undefined {
+  const idx = argv.indexOf(flag);
+  if (idx < 0) return undefined;
+  return argv[idx + 1];
+}
+
+export async function runDoctorCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const lang = detectCliLang(argv);
+  const jsonMode = argv.includes("--json");
+  const report = await runDoctorAsync({
+    home: parseArg(argv, "--home"),
+    projectDir: parseArg(argv, "--cwd") ?? parseArg(argv, "--project"),
+    stateDir: parseArg(argv, "--state-dir"),
+  });
+  if (jsonMode) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatDoctorReport(report, lang));
+  }
+  return 0;
+}
+
+function isMainModule(): boolean {
+  if (typeof import.meta.main === "boolean") return import.meta.main;
+  if (!process.argv[1]) return false;
+  const target = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === "win32"
+    ? import.meta.url.toLowerCase() === target.toLowerCase()
+    : import.meta.url === target;
+}
+
+if (isMainModule()) {
+  const code = await runDoctorCli(process.argv.slice(2));
+  if (code !== 0) process.exit(code);
+}

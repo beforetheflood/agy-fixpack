@@ -1,0 +1,617 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import {
+  DEFAULT_AGY_FIXPACK_CONFIG,
+  type AgyFixpackConfig,
+  type AgyFixpackPaneRuntime,
+  type PaneSegment,
+  type PrecomputedHandoff,
+  type SafetyAlert,
+  type TokenTelemetry,
+} from "../shared/types.ts";
+
+export interface SafetyLogOffsetState {
+  offset: number;
+  dev: number;
+  ino: number;
+  updatedAtMs: number;
+}
+
+export interface CloudSafetyState {
+  sirFlashLiteTimestamps: number[];
+  severeInternalRisksTimestamps: number[];
+  lastSirAlertAtMs: number | null;
+  lastSevereRiskAlertAtMs: number | null;
+}
+
+interface PersistedState {
+  version: 1;
+  config: AgyFixpackConfig;
+  safetyLogOffsets?: Record<string, SafetyLogOffsetState>;
+  panes: Record<
+    string,
+    {
+      generation: number;
+      segments: PaneSegment[];
+      keepaliveEnabledOverride: boolean | null;
+      keepalivePingsInCurrentIdle?: number;
+      keepaliveIdleSinceMs?: number | null;
+      keepaliveLastPingAtMs?: number | null;
+      keepaliveTotalPings?: number;
+      keepaliveCurrentIntervalSec?: number | null;
+      keepaliveDowngradedTo120s?: boolean;
+      keepaliveAbortedByCold120s?: boolean;
+      keepaliveLastPingCacheHitRate?: number | null;
+      keepaliveLastPingStepIndex?: number | null;
+      keepalivePrevPromptTokensBeforePing?: number | null;
+      keepaliveLastNonKeepaliveStepIndex?: number | null;
+      lastCompactedAtMs: number | null;
+    }
+  >;
+}
+
+export interface SafetyPaneSample {
+  sessionId: string | null;
+  atMs: number;
+  tokens: number;
+  rateLimitTimestamps: number[];
+  lastSeenStepIndex: number;
+}
+
+export function defaultAgyFixpackStateDir(home: string = homedir()): string {
+  const envDir = process.env["AGY_FIXPACK_STATE_DIR"];
+  if (envDir && envDir.trim()) return envDir.trim();
+  return join(home, ".local", "state", "agy-fixpack");
+}
+
+function resolvePluginDir(stateDir: string): string {
+  return basename(stateDir) === "agy-fixpack" ? stateDir : join(stateDir, "agy-fixpack");
+}
+
+function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpackConfig {
+  const base = DEFAULT_AGY_FIXPACK_CONFIG;
+  if (!partial) return structuredClone(base);
+
+  const contextCap =
+    typeof partial.contextCap === "number" && Number.isFinite(partial.contextCap) && partial.contextCap >= 50_000
+      ? Math.floor(partial.contextCap)
+      : base.contextCap;
+  const rawLead =
+    typeof partial.precomputeLead === "number" && Number.isFinite(partial.precomputeLead) && partial.precomputeLead >= 10_000
+      ? Math.floor(partial.precomputeLead)
+      : base.precomputeLead;
+  const precomputeLead = Math.min(rawLead, Math.max(10_000, contextCap - 20_000));
+
+  const hardLimitTokens =
+    typeof partial.subagent?.hardLimitTokens === "number" &&
+    Number.isFinite(partial.subagent.hardLimitTokens) &&
+    partial.subagent.hardLimitTokens >= 60_000
+      ? Math.floor(partial.subagent.hardLimitTokens)
+      : base.subagent.hardLimitTokens;
+  const rawWarn =
+    typeof partial.subagent?.warnTokens === "number" &&
+    Number.isFinite(partial.subagent.warnTokens) &&
+    partial.subagent.warnTokens >= 50_000
+      ? Math.floor(partial.subagent.warnTokens)
+      : base.subagent.warnTokens;
+  const warnTokens = Math.min(rawWarn, hardLimitTokens);
+
+  const intervalsSec =
+    Array.isArray(partial.keepalive?.intervalsSec) &&
+    partial.keepalive.intervalsSec.length > 0 &&
+    partial.keepalive.intervalsSec.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 30)
+      ? partial.keepalive.intervalsSec.map((v) => Math.floor(v))
+      : [...base.keepalive.intervalsSec];
+
+  return {
+    contextCap,
+    precomputeLead,
+    rawUserTailTokens:
+      typeof partial.rawUserTailTokens === "number" && Number.isFinite(partial.rawUserTailTokens) && partial.rawUserTailTokens >= 2_000
+        ? Math.floor(partial.rawUserTailTokens)
+        : base.rawUserTailTokens,
+    autoCompact: typeof partial.autoCompact === "boolean" ? partial.autoCompact : base.autoCompact,
+    compactCooldownMs:
+      typeof partial.compactCooldownMs === "number" && Number.isFinite(partial.compactCooldownMs) && partial.compactCooldownMs >= 5_000
+        ? Math.floor(partial.compactCooldownMs)
+        : base.compactCooldownMs,
+    strategy: partial.strategy === "native-compact" ? "native-compact" : "clear-splice",
+    summarizer: {
+      backend:
+        partial.summarizer?.backend === "openai-compatible"
+          ? "openai-compatible"
+          : partial.summarizer?.backend === "agy-cli"
+            ? "agy-cli"
+            : "in-session-cached",
+      agyModel:
+        typeof partial.summarizer?.agyModel === "string" && partial.summarizer.agyModel.trim()
+          ? partial.summarizer.agyModel.trim()
+          : base.summarizer.agyModel,
+      apiBaseUrl: typeof partial.summarizer?.apiBaseUrl === "string" ? partial.summarizer.apiBaseUrl.trim() : base.summarizer.apiBaseUrl,
+      apiKeyEnv:
+        typeof partial.summarizer?.apiKeyEnv === "string" && partial.summarizer.apiKeyEnv.trim()
+          ? partial.summarizer.apiKeyEnv.trim()
+          : base.summarizer.apiKeyEnv,
+      apiModel:
+        typeof partial.summarizer?.apiModel === "string" && partial.summarizer.apiModel.trim()
+          ? partial.summarizer.apiModel.trim()
+          : base.summarizer.apiModel,
+      timeoutMs:
+        typeof partial.summarizer?.timeoutMs === "number" && Number.isFinite(partial.summarizer.timeoutMs) && partial.summarizer.timeoutMs >= 5_000
+          ? Math.floor(partial.summarizer.timeoutMs)
+          : base.summarizer.timeoutMs,
+    },
+    keepalive: {
+      enabled: typeof partial.keepalive?.enabled === "boolean" ? partial.keepalive.enabled : base.keepalive.enabled,
+      intervalsSec,
+      maxPingsPerIdle:
+        typeof partial.keepalive?.maxPingsPerIdle === "number" &&
+        Number.isFinite(partial.keepalive.maxPingsPerIdle) &&
+        partial.keepalive.maxPingsPerIdle >= 1 &&
+        partial.keepalive.maxPingsPerIdle <= 20
+          ? Math.floor(partial.keepalive.maxPingsPerIdle)
+          : base.keepalive.maxPingsPerIdle,
+      minTokensRoi:
+        typeof partial.keepalive?.minTokensRoi === "number" && Number.isFinite(partial.keepalive.minTokensRoi) && partial.keepalive.minTokensRoi >= 0
+          ? Math.floor(partial.keepalive.minTokensRoi)
+          : base.keepalive.minTokensRoi,
+      jitterSec:
+        typeof partial.keepalive?.jitterSec === "number" &&
+        Number.isFinite(partial.keepalive.jitterSec) &&
+        partial.keepalive.jitterSec >= 0 &&
+        partial.keepalive.jitterSec <= 60
+          ? Math.floor(partial.keepalive.jitterSec)
+          : base.keepalive.jitterSec,
+    },
+    subagent: {
+      enabled: typeof partial.subagent?.enabled === "boolean" ? partial.subagent.enabled : base.subagent.enabled,
+      warnTokens,
+      hardLimitTokens,
+    },
+  };
+}
+
+export class AgyFixpackState {
+  readonly stateDir: string;
+  readonly pluginDir: string;
+  readonly stateFile: string;
+  readonly persist: boolean;
+  private dirty = false;
+  private config: AgyFixpackConfig;
+  private panes = new Map<string, AgyFixpackPaneRuntime>();
+  private precomputed = new Map<string, PrecomputedHandoff>();
+  private alerts = new Map<string, SafetyAlert[]>();
+  /** Per-instance in-flight precompute promises (avoids module-global cross-server leakage). */
+  readonly inFlightPrecomputes = new Map<string, Promise<PrecomputedHandoff | null>>();
+  /** Per-instance safety monitor samples (evicted with closed panes). */
+  readonly safetySamples = new Map<string, SafetyPaneSample>();
+  /** Incremental byte offsets for Antigravity cli-*.log / language_server.log safety scans. */
+  readonly safetyLogOffsets = new Map<string, SafetyLogOffsetState>();
+  /** Rolling event state for cloud safety monitor (sir_flash_lite & severe_internal_risks_agy). */
+  readonly cloudSafetyState: CloudSafetyState = {
+    sirFlashLiteTimestamps: [],
+    severeInternalRisksTimestamps: [],
+    lastSirAlertAtMs: null,
+    lastSevereRiskAlertAtMs: null,
+  };
+
+  constructor(stateDir: string = defaultAgyFixpackStateDir(), options?: { persist?: boolean }) {
+    this.stateDir = stateDir;
+    this.pluginDir = resolvePluginDir(stateDir);
+    this.stateFile = join(this.pluginDir, "state.json");
+    this.persist = options?.persist ?? true;
+    this.config = structuredClone(DEFAULT_AGY_FIXPACK_CONFIG);
+    if (this.persist) this.load();
+  }
+
+  private load(): void {
+    if (!existsSync(this.stateFile)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.stateFile, "utf8")) as Partial<PersistedState>;
+      this.config = mergeConfig(parsed.config);
+      if (parsed.safetyLogOffsets && typeof parsed.safetyLogOffsets === "object") {
+        for (const [filePath, entry] of Object.entries(parsed.safetyLogOffsets)) {
+          if (
+            entry &&
+            typeof entry.offset === "number" &&
+            Number.isFinite(entry.offset) &&
+            entry.offset >= 0
+          ) {
+            this.safetyLogOffsets.set(filePath, {
+              offset: Math.floor(entry.offset),
+              dev: typeof entry.dev === "number" ? entry.dev : 0,
+              ino: typeof entry.ino === "number" ? entry.ino : 0,
+              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
+            });
+          }
+        }
+      }
+      if (parsed.panes && typeof parsed.panes === "object") {
+        for (const [paneId, saved] of Object.entries(parsed.panes)) {
+          const runtime = this.ensurePane(paneId);
+          runtime.generation = typeof saved.generation === "number" && saved.generation >= 1 ? saved.generation : 1;
+          runtime.segments = Array.isArray(saved.segments) ? saved.segments : [];
+          runtime.keepalive.enabledOverride =
+            typeof saved.keepaliveEnabledOverride === "boolean" ? saved.keepaliveEnabledOverride : null;
+          runtime.keepalive.pingsInCurrentIdle =
+            typeof saved.keepalivePingsInCurrentIdle === "number" ? saved.keepalivePingsInCurrentIdle : 0;
+          runtime.keepalive.idleSinceMs =
+            typeof saved.keepaliveIdleSinceMs === "number" ? saved.keepaliveIdleSinceMs : null;
+          runtime.keepalive.lastPingAtMs =
+            typeof saved.keepaliveLastPingAtMs === "number" ? saved.keepaliveLastPingAtMs : null;
+          runtime.keepalive.totalPings =
+            typeof saved.keepaliveTotalPings === "number" ? saved.keepaliveTotalPings : 0;
+          runtime.keepalive.currentIntervalSec =
+            typeof saved.keepaliveCurrentIntervalSec === "number" ? saved.keepaliveCurrentIntervalSec : null;
+          runtime.keepalive.downgradedTo120s = saved.keepaliveDowngradedTo120s === true;
+          runtime.keepalive.abortedByCold120s = saved.keepaliveAbortedByCold120s === true;
+          runtime.keepalive.lastPingCacheHitRate =
+            typeof saved.keepaliveLastPingCacheHitRate === "number" ? saved.keepaliveLastPingCacheHitRate : null;
+          runtime.keepalive.lastPingStepIndex =
+            typeof saved.keepaliveLastPingStepIndex === "number" ? saved.keepaliveLastPingStepIndex : null;
+          runtime.keepalive.prevPromptTokensBeforePing =
+            typeof saved.keepalivePrevPromptTokensBeforePing === "number" ? saved.keepalivePrevPromptTokensBeforePing : null;
+          runtime.keepalive.lastNonKeepaliveStepIndex =
+            typeof saved.keepaliveLastNonKeepaliveStepIndex === "number" ? saved.keepaliveLastNonKeepaliveStepIndex : null;
+          runtime.lastCompactedAtMs = typeof saved.lastCompactedAtMs === "number" ? saved.lastCompactedAtMs : null;
+          const lastSeg = runtime.segments.at(-1);
+          if (lastSeg) {
+            runtime.sessionId = lastSeg.sessionId;
+            runtime.transcriptPath = lastSeg.transcriptPath;
+          }
+        }
+      }
+      this.dirty = false;
+    } catch {
+      // Corrupt state file starts fresh without crashing host or daemon.
+    }
+  }
+
+  save(force = false): void {
+    if (!this.persist) return;
+    if (!this.dirty && !force) return;
+    const tmp = `${this.stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(this.pluginDir, { recursive: true });
+      const panesObj: PersistedState["panes"] = {};
+      for (const [paneId, rt] of this.panes.entries()) {
+        panesObj[paneId] = {
+          generation: rt.generation,
+          segments: rt.segments.slice(-24),
+          keepaliveEnabledOverride: rt.keepalive.enabledOverride,
+          keepalivePingsInCurrentIdle: rt.keepalive.pingsInCurrentIdle,
+          keepaliveIdleSinceMs: rt.keepalive.idleSinceMs,
+          keepaliveLastPingAtMs: rt.keepalive.lastPingAtMs,
+          keepaliveTotalPings: rt.keepalive.totalPings,
+          keepaliveCurrentIntervalSec: rt.keepalive.currentIntervalSec,
+          keepaliveDowngradedTo120s: rt.keepalive.downgradedTo120s,
+          keepaliveAbortedByCold120s: rt.keepalive.abortedByCold120s,
+          keepaliveLastPingCacheHitRate: rt.keepalive.lastPingCacheHitRate,
+          keepaliveLastPingStepIndex: rt.keepalive.lastPingStepIndex,
+          keepalivePrevPromptTokensBeforePing: rt.keepalive.prevPromptTokensBeforePing,
+          keepaliveLastNonKeepaliveStepIndex: rt.keepalive.lastNonKeepaliveStepIndex,
+          lastCompactedAtMs: rt.lastCompactedAtMs,
+        };
+      }
+      const safetyOffsetsObj: Record<string, SafetyLogOffsetState> = {};
+      const sortedOffsets = [...this.safetyLogOffsets.entries()]
+        .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+        .slice(0, 64);
+      for (const [filePath, entry] of sortedOffsets) {
+        safetyOffsetsObj[filePath] = entry;
+      }
+      const payload: PersistedState = {
+        version: 1,
+        config: this.config,
+        safetyLogOffsets: safetyOffsetsObj,
+        panes: panesObj,
+      };
+      writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      renameSync(tmp, this.stateFile);
+      this.dirty = false;
+    } catch {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+
+  markDirty(): void {
+    this.dirty = true;
+  }
+
+  getConfig(): AgyFixpackConfig {
+    return structuredClone(this.config);
+  }
+
+  updateConfig(patch: Partial<AgyFixpackConfig>): AgyFixpackConfig {
+    const merged: Partial<AgyFixpackConfig> = {
+      ...this.config,
+      ...patch,
+      summarizer: { ...this.config.summarizer, ...(patch.summarizer ?? {}) },
+      keepalive: { ...this.config.keepalive, ...(patch.keepalive ?? {}) },
+      subagent: { ...this.config.subagent, ...(patch.subagent ?? {}) },
+    };
+    this.config = mergeConfig(merged);
+    this.dirty = true;
+    this.save();
+    return this.getConfig();
+  }
+
+  ensurePane(paneId: string): AgyFixpackPaneRuntime {
+    let rt = this.panes.get(paneId);
+    if (!rt) {
+      rt = {
+        paneId,
+        sessionId: null,
+        transcriptPath: null,
+        cwd: null,
+        generation: 1,
+        segments: [],
+        telemetry: null,
+        precompute: { phase: "idle", readyAt: null, computedAtTokens: null, error: null },
+        keepalive: {
+          enabledOverride: null,
+          idleSinceMs: null,
+          pingsInCurrentIdle: 0,
+          lastPingAtMs: null,
+          nextPingAtMs: null,
+          lastPingTag: null,
+          pendingPingAtMs: null,
+          lastNonKeepaliveStepIndex: null,
+          totalPings: 0,
+          currentIntervalSec: null,
+          downgradedTo120s: false,
+          abortedByCold120s: false,
+          lastPingCacheHitRate: null,
+          lastPingStepIndex: null,
+          prevPromptTokensBeforePing: null,
+        },
+        compacting: false,
+        lastCompactedAtMs: null,
+        lastError: null,
+      };
+      this.panes.set(paneId, rt);
+    }
+    return rt;
+  }
+
+  getPane(paneId: string): AgyFixpackPaneRuntime | null {
+    return this.panes.get(paneId) ?? null;
+  }
+
+  listPanes(): AgyFixpackPaneRuntime[] {
+    return [...this.panes.values()];
+  }
+
+  getAllPanes(): AgyFixpackPaneRuntime[] {
+    return this.listPanes();
+  }
+
+  /** Prunes closed panes from runtime caches so long-running processes do not grow unbounded. */
+  pruneClosedPanes(livePaneIds: ReadonlySet<string>): void {
+    let removed = false;
+    for (const paneId of [...this.panes.keys()]) {
+      if (!livePaneIds.has(paneId)) {
+        this.panes.delete(paneId);
+        this.precomputed.delete(paneId);
+        this.alerts.delete(paneId);
+        this.inFlightPrecomputes.delete(paneId);
+        this.safetySamples.delete(paneId);
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
+  /**
+   * Registers the live transcript segment for an agy pane.
+   * When `/clear` starts a new `conversationId` under the same pane, closes the previous segment,
+   * clears stale telemetry/precompute, and appends the new generation.
+   * Deduplicates if a previously seen `sessionId` is resumed (`/resume`).
+   */
+  observePaneSession(paneId: string, sessionId: string, transcriptPath: string, cwd?: string | null): AgyFixpackPaneRuntime {
+    const rt = this.ensurePane(paneId);
+    if (cwd) rt.cwd = cwd;
+    const current = rt.segments.at(-1);
+    if (!current) {
+      rt.segments.push({
+        generation: 1,
+        sessionId,
+        transcriptPath,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        summaryText: null,
+        tokensBefore: null,
+        tokensAfter: null,
+        lastStepIndex: null,
+      });
+      rt.generation = 1;
+      rt.sessionId = sessionId;
+      rt.transcriptPath = transcriptPath;
+      this.dirty = true;
+      this.save();
+      return rt;
+    }
+
+    if (current.sessionId !== sessionId || current.transcriptPath !== transcriptPath) {
+      const nowIso = new Date().toISOString();
+      if (!current.endedAt) current.endedAt = nowIso;
+      if (current.tokensBefore === null && rt.telemetry) {
+        current.tokensBefore = rt.telemetry.usedTokens;
+        current.lastStepIndex = rt.telemetry.lastStepIndex;
+      }
+
+      const existingIdx = rt.segments.findIndex((s) => s.sessionId === sessionId && s.transcriptPath === transcriptPath);
+      if (existingIdx >= 0) {
+        const [resumed] = rt.segments.splice(existingIdx, 1);
+        resumed!.endedAt = null;
+        rt.segments.push(resumed!);
+        rt.generation = resumed!.generation;
+      } else {
+        const nextGen = Math.max(...rt.segments.map((s) => s.generation), 0) + 1;
+        rt.segments.push({
+          generation: nextGen,
+          sessionId,
+          transcriptPath,
+          startedAt: nowIso,
+          endedAt: null,
+          summaryText: null,
+          tokensBefore: null,
+          tokensAfter: null,
+          lastStepIndex: null,
+        });
+        rt.generation = nextGen;
+      }
+
+      rt.sessionId = sessionId;
+      rt.transcriptPath = transcriptPath;
+      rt.telemetry = null;
+      this.precomputed.delete(paneId);
+      rt.precompute = { phase: "idle", readyAt: null, computedAtTokens: null, error: null };
+      this.dirty = true;
+      this.save();
+    }
+    return rt;
+  }
+
+  attachSegmentSummary(
+    paneId: string,
+    sessionId: string,
+    summaryText: string,
+    tokensBefore: number | null,
+    tokensAfter?: number | null,
+  ): void {
+    const rt = this.ensurePane(paneId);
+    const seg = [...rt.segments].reverse().find((s) => s.sessionId === sessionId) ?? rt.segments.at(-1);
+    if (seg) {
+      seg.summaryText = summaryText;
+      if (tokensBefore !== null) seg.tokensBefore = tokensBefore;
+      if (tokensAfter !== undefined) seg.tokensAfter = tokensAfter;
+      this.dirty = true;
+      this.save();
+    }
+  }
+
+  updateTelemetry(paneId: string, telemetry: TokenTelemetry): void {
+    const rt = this.ensurePane(paneId);
+    rt.telemetry = telemetry;
+  }
+
+  recordCompaction(paneId: string, atMs: number = Date.now()): void {
+    const rt = this.ensurePane(paneId);
+    rt.lastCompactedAtMs = atMs;
+    this.dirty = true;
+    this.save();
+  }
+
+  setKeepaliveOverride(paneId: string, enabled: boolean | null): AgyFixpackPaneRuntime {
+    const rt = this.ensurePane(paneId);
+    rt.keepalive.enabledOverride = enabled;
+    if (enabled === false) {
+      rt.keepalive.nextPingAtMs = null;
+      rt.keepalive.idleSinceMs = null;
+    }
+    this.dirty = true;
+    this.save();
+    return rt;
+  }
+
+  setPrecompute(paneId: string, patch: Partial<AgyFixpackPaneRuntime["precompute"]>): void {
+    const rt = this.ensurePane(paneId);
+    rt.precompute = { ...rt.precompute, ...patch };
+  }
+
+  getPrecomputed(paneId: string): PrecomputedHandoff | null {
+    return this.precomputed.get(paneId) ?? null;
+  }
+
+  getPrecomputedHandoff(paneId: string): PrecomputedHandoff | null {
+    return this.getPrecomputed(paneId);
+  }
+
+  setPrecomputed(paneId: string, handoff: PrecomputedHandoff | null): void {
+    const rt = this.ensurePane(paneId);
+    if (!handoff) {
+      this.precomputed.delete(paneId);
+      rt.precompute = { phase: "idle", readyAt: null, computedAtTokens: null, error: null };
+      return;
+    }
+    this.precomputed.set(paneId, handoff);
+    rt.precompute = {
+      phase: "ready",
+      readyAt: handoff.computedAt,
+      computedAtTokens: handoff.computedAtTokens,
+      error: handoff.fallbackError ?? null,
+    };
+  }
+
+  setPrecomputedHandoff(paneId: string, handoff: PrecomputedHandoff): void {
+    this.setPrecomputed(paneId, handoff);
+  }
+
+  clearPrecomputedHandoff(paneId: string): void {
+    this.setPrecomputed(paneId, null);
+  }
+
+  addAlert(alert: SafetyAlert): void {
+    const list = this.alerts.get(alert.paneId) ?? [];
+    list.push(alert);
+    this.alerts.set(alert.paneId, list.slice(-20));
+  }
+
+  getAlerts(paneId: string): SafetyAlert[] {
+    const paneAlerts = this.alerts.get(paneId) ?? [];
+    if (paneId === "__global__") return [...paneAlerts];
+    const globalAlerts = this.alerts.get("__global__") ?? [];
+    return [...paneAlerts, ...globalAlerts];
+  }
+
+  clearAlerts(paneId: string): void {
+    this.alerts.delete(paneId);
+  }
+}
+
+export { AgyFixpackState as AgyFixpackStateStore };
+
+const registeredStores = new Map<string, AgyFixpackState>();
+let activeStateDir: string | null = null;
+let ephemeralFallbackStore: AgyFixpackState | null = null;
+
+export function initAgyFixpackState(stateDir: string): AgyFixpackState {
+  const store = new AgyFixpackState(stateDir, { persist: true });
+  registeredStores.set(stateDir, store);
+  activeStateDir = stateDir;
+  return store;
+}
+
+export function unregisterAgyFixpackState(stateDir: string, store?: AgyFixpackState): void {
+  const existing = registeredStores.get(stateDir);
+  if (!existing || (store && existing !== store)) return;
+  registeredStores.delete(stateDir);
+  if (activeStateDir === stateDir) {
+    const remaining = [...registeredStores.keys()];
+    activeStateDir = remaining.at(-1) ?? null;
+  }
+}
+
+export function getAgyFixpackState(stateDir?: string): AgyFixpackState {
+  if (stateDir) {
+    const existing = registeredStores.get(stateDir);
+    if (existing) return existing;
+    return new AgyFixpackState(stateDir, { persist: true });
+  }
+  if (activeStateDir) {
+    const active = registeredStores.get(activeStateDir);
+    if (active) return active;
+  }
+  ephemeralFallbackStore ??= new AgyFixpackState(defaultAgyFixpackStateDir(), { persist: false });
+  return ephemeralFallbackStore;
+}
+
+export function isAgyFixpackServerInitialized(): boolean {
+  return activeStateDir !== null && registeredStores.has(activeStateDir);
+}

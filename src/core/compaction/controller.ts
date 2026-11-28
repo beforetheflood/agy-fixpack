@@ -1,0 +1,592 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  COMPACT_SUMMARIZE_MARKER_PREFIX,
+  type AgyFixpackConfig,
+  type AgyStore,
+  type HerdrPane,
+  type PrecomputedHandoff,
+  type SummarizerBackend,
+} from "../../shared/types.ts";
+import { resolveAgyStoreFromHook } from "../agy-binding.ts";
+import { createHerdrBridge, type HerdrBridge } from "../herdr-bridge.ts";
+import { getAgyFixpackState, type AgyFixpackState } from "../state.ts";
+import { extractCompactionBundleAsync, readTranscriptTelemetry } from "./extractor.ts";
+import { assembleFourLayerHandoff, generatePrecomputedHandoff } from "./summarizer.ts";
+
+export interface CompactionDeps {
+  store?: AgyFixpackState;
+  bridge?: HerdrBridge;
+  sendLine?: (paneId: string, line: string) => Promise<void>;
+  sendCommand?: (paneId: string, command: string) => Promise<void>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  resolveStore?: (pane: HerdrPane) => Promise<AgyStore | null>;
+  resolveSession?: (pane: HerdrPane) => Promise<string | null>;
+  getPaneStatus?: (paneId: string) => Promise<HerdrPane["agent_status"] | null>;
+  customSummarizeFn?: (prompt: string) => Promise<string>;
+}
+
+export interface CompactionActionResult {
+  ok: boolean;
+  paneId: string;
+  strategy: AgyFixpackConfig["strategy"];
+  summarizerUsed: SummarizerBackend | "fallback" | null;
+  usedPrecomputed: boolean;
+  tokensBefore: number | null;
+  handoffFile: string | null;
+  message: string;
+}
+
+const MAX_PRECOMPUTE_AGE_MS = 5 * 60 * 1000;
+const MAX_PRECOMPUTE_TOKEN_DRIFT = 80_000;
+const MAX_HANDOFF_FILES_PER_PANE = 20;
+
+export function isPaneIdleReady(pane: HerdrPane): boolean {
+  const status = pane.agent_status;
+  if (status !== "idle" && status !== "done") return false;
+  if ((pane as { launch_pending?: boolean }).launch_pending === true) return false;
+  return true;
+}
+
+function resolveDefaultBridge(deps: CompactionDeps): HerdrBridge {
+  return deps.bridge ?? createHerdrBridge({ mode: "hc-cli" });
+}
+
+function pruneOldHandoffs(handoffDir: string, safePane: string, nowMs: number): void {
+  try {
+    const entries = readdirSync(handoffDir);
+    const genPrefix = `${safePane}-gen-`;
+    const genFiles = entries
+      .filter((f) => f.startsWith(genPrefix) && f.endsWith(".md"))
+      .sort();
+    if (genFiles.length > MAX_HANDOFF_FILES_PER_PANE) {
+      for (const stale of genFiles.slice(0, genFiles.length - MAX_HANDOFF_FILES_PER_PANE)) {
+        rmSync(join(handoffDir, stale), { force: true });
+      }
+    }
+    const inSessionPrefix = `${safePane}-insession-`;
+    const inSessionFiles = entries
+      .filter((f) => f.startsWith(inSessionPrefix) && f.endsWith(".md"))
+      .sort();
+    for (const stale of inSessionFiles) {
+      const fullPath = join(handoffDir, stale);
+      try {
+        const ageMs = nowMs - statSync(fullPath).mtimeMs;
+        if (ageMs > 5 * 60 * 1000) {
+          rmSync(fullPath, { force: true });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export async function requestInSessionCachedSummary(params: {
+  paneId: string;
+  summaryFile: string;
+  timeoutMs: number;
+  sendLine: (paneId: string, line: string) => Promise<void>;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+}): Promise<string | null> {
+  const { paneId, summaryFile, timeoutMs, sendLine, sleep, now } = params;
+  const tag = now().toString(36);
+  const instruction = [
+    `${COMPACT_SUMMARIZE_MARKER_PREFIX}${tag}] Context compaction requested.`,
+    `Write a dense, lossless 7-section handoff summary (## Objective, ## Requirements, ## Decisions, ## Work State with ### Completed / ### Active / ### Blocked, ## Next Move, ## Relevant Files <=15, ## Important Context)`,
+    `preserving exact file paths, symbols, commands, error strings, and git state`,
+    `to "${summaryFile}" using write_file (Overwrite=true).`,
+    `Do not modify any project files. After writing the file, reply with exactly: SUMMARY_WRITTEN`,
+  ].join(" ");
+
+  try {
+    await sendLine(paneId, instruction);
+  } catch {
+    return null;
+  }
+
+  const deadline = now() + Math.min(timeoutMs, 60_000);
+  let lastSize = -1;
+  let stableReads = 0;
+
+  while (now() < deadline) {
+    await sleep(400);
+    if (!existsSync(summaryFile)) continue;
+    try {
+      const size = statSync(summaryFile).size;
+      if (size >= 80 && size === lastSize) {
+        stableReads += 1;
+        if (stableReads >= 1) {
+          const text = readFileSync(summaryFile, "utf8").trim();
+          if (text.length >= 80) return text;
+        }
+      } else {
+        lastSize = size;
+        stableReads = 0;
+      }
+    } catch {
+      // retry
+    }
+  }
+
+  if (existsSync(summaryFile)) {
+    try {
+      const text = readFileSync(summaryFile, "utf8").trim();
+      if (text.length >= 80) return text;
+    } catch {}
+  }
+  return null;
+}
+
+export async function triggerPrecomputeForPane(
+  pane: HerdrPane,
+  deps: CompactionDeps = {},
+): Promise<PrecomputedHandoff | null> {
+  if (pane.agent !== "agy") return null;
+
+  const store = deps.store ?? getAgyFixpackState();
+  const rt = store.getPane(pane.pane_id);
+  if (!rt?.transcriptPath || !rt.sessionId) return null;
+
+  const existingPromise = store.inFlightPrecomputes.get(pane.pane_id);
+  if (existingPromise) return existingPromise;
+
+  const targetSessionId = rt.sessionId;
+  const targetTranscriptPath = rt.transcriptPath;
+  const targetGeneration = rt.generation;
+
+  rt.precompute = {
+    phase: "precomputing",
+    readyAt: rt.precompute.readyAt,
+    computedAtTokens: rt.precompute.computedAtTokens,
+    error: null,
+  };
+
+  const work = (async (): Promise<PrecomputedHandoff | null> => {
+    try {
+      const config = store.getConfig();
+      const precomputeConfig: AgyFixpackConfig =
+        config.summarizer.backend === "in-session-cached"
+          ? { ...config, summarizer: { ...config.summarizer, backend: "agy-cli" } }
+          : config;
+
+      const handoff = await generatePrecomputedHandoff({
+        sessionId: targetSessionId,
+        transcriptPath: targetTranscriptPath,
+        generation: targetGeneration,
+        cwd: pane.foreground_cwd ?? pane.cwd ?? rt.cwd,
+        promptDir: join(store.pluginDir, "prompts"),
+        config: precomputeConfig,
+        customSummarizeFn: deps.customSummarizeFn,
+      });
+
+      const latestRt = store.getPane(pane.pane_id);
+      if (!latestRt || latestRt.sessionId !== targetSessionId || latestRt.transcriptPath !== targetTranscriptPath) {
+        return null;
+      }
+      store.setPrecomputed(pane.pane_id, handoff);
+      return handoff;
+    } catch (error) {
+      const latestRt = store.getPane(pane.pane_id);
+      if (latestRt && latestRt.sessionId === targetSessionId) {
+        latestRt.precompute = {
+          phase: "error",
+          readyAt: null,
+          computedAtTokens: null,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      return null;
+    } finally {
+      store.inFlightPrecomputes.delete(pane.pane_id);
+    }
+  })();
+
+  store.inFlightPrecomputes.set(pane.pane_id, work);
+  return work;
+}
+
+export async function executeCompactionForPane(
+  pane: HerdrPane,
+  options: { manual?: boolean; deps?: CompactionDeps } = {},
+): Promise<CompactionActionResult> {
+  const deps = options.deps ?? {};
+  const store = deps.store ?? getAgyFixpackState();
+  const config = store.getConfig();
+
+  if (pane.agent !== "agy") {
+    return {
+      ok: false,
+      paneId: pane.pane_id,
+      strategy: config.strategy,
+      summarizerUsed: null,
+      usedPrecomputed: false,
+      tokensBefore: null,
+      handoffFile: null,
+      message: "Refused: compaction is strictly restricted to agy panes.",
+    };
+  }
+
+  const rt = store.ensurePane(pane.pane_id);
+  const nowFn = deps.now ?? Date.now;
+  const now = nowFn();
+
+  if (!isPaneIdleReady(pane)) {
+    return {
+      ok: false,
+      paneId: pane.pane_id,
+      strategy: config.strategy,
+      summarizerUsed: null,
+      usedPrecomputed: false,
+      tokensBefore: rt.telemetry?.usedTokens ?? null,
+      handoffFile: null,
+      message: `Refused compaction: pane is not idle (status: ${pane.agent_status ?? "unknown"}).`,
+    };
+  }
+
+  if (rt.compacting) {
+    return {
+      ok: false,
+      paneId: pane.pane_id,
+      strategy: config.strategy,
+      summarizerUsed: null,
+      usedPrecomputed: false,
+      tokensBefore: rt.telemetry?.usedTokens ?? null,
+      handoffFile: null,
+      message: "Compaction already in progress for this pane.",
+    };
+  }
+
+  if (!options.manual && rt.lastCompactedAtMs !== null && now - rt.lastCompactedAtMs < config.compactCooldownMs) {
+    return {
+      ok: false,
+      paneId: pane.pane_id,
+      strategy: config.strategy,
+      summarizerUsed: null,
+      usedPrecomputed: false,
+      tokensBefore: rt.telemetry?.usedTokens ?? null,
+      handoffFile: null,
+      message: "Cooldown active after previous compaction.",
+    };
+  }
+
+  rt.compacting = true;
+  rt.lastError = null;
+  let cachedBridge: HerdrBridge | null = deps.bridge ?? null;
+  const ensureBridge = (): HerdrBridge => {
+    cachedBridge ??= resolveDefaultBridge(deps);
+    return cachedBridge;
+  };
+  const sendLine = deps.sendLine ?? ((paneId, line) => ensureBridge().sendPrompt(paneId, line));
+  const sendCommand = deps.sendCommand ?? deps.sendLine ?? ((paneId, cmd) => ensureBridge().sendCommand(paneId, cmd));
+  const sleep = deps.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const getPaneStatus =
+    deps.getPaneStatus ??
+    (deps.sendLine || deps.sendCommand
+      ? undefined
+      : async (paneId: string): Promise<HerdrPane["agent_status"] | null> => {
+          try {
+            const panes = await ensureBridge().listPanes();
+            return panes.find((p) => p.pane_id === paneId)?.agent_status ?? null;
+          } catch {
+            return null;
+          }
+        });
+
+  let handoffFile: string | null = null;
+  let clearDispatched = false;
+
+  try {
+    const tokensBefore = rt.telemetry?.usedTokens ?? null;
+    if (config.strategy === "native-compact") {
+      await sendCommand(pane.pane_id, "/compact");
+      rt.lastCompactedAtMs = nowFn();
+      store.markDirty();
+      store.save();
+      return {
+        ok: true,
+        paneId: pane.pane_id,
+        strategy: "native-compact",
+        summarizerUsed: null,
+        usedPrecomputed: false,
+        tokensBefore,
+        handoffFile: null,
+        message: "Sent native /compact command to agy PTY.",
+      };
+    }
+
+    if (!rt.transcriptPath || !rt.sessionId || !existsSync(rt.transcriptPath)) {
+      return {
+        ok: false,
+        paneId: pane.pane_id,
+        strategy: "clear-splice",
+        summarizerUsed: null,
+        usedPrecomputed: false,
+        tokensBefore,
+        handoffFile: null,
+        message: "Refused /clear: no active agy transcript is bound yet to build a lossless handoff.",
+      };
+    }
+
+    const oldSessionId = rt.sessionId;
+    const oldTranscriptPath = rt.transcriptPath;
+    const handoffDir = join(store.pluginDir, "handoffs");
+    mkdirSync(handoffDir, { recursive: true });
+    const safePane = pane.pane_id.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const paneCwd = pane.foreground_cwd ?? pane.cwd ?? rt.cwd;
+
+    const tryReusePrecomputed = async (
+      fallbackBackendLabel: SummarizerBackend,
+      preExtractedBundle?: Awaited<ReturnType<typeof extractCompactionBundleAsync>>,
+    ): Promise<{ handoff: PrecomputedHandoff; summarizerUsed: CompactionActionResult["summarizerUsed"] } | null> => {
+      const pendingPre = store.inFlightPrecomputes.get(pane.pane_id);
+      if (pendingPre) {
+        await pendingPre.catch(() => null);
+      }
+      const cached = store.getPrecomputed(pane.pane_id);
+      const currentTokens = tokensBefore ?? 0;
+      const checkNow = nowFn();
+      const isValidPrecomputed =
+        cached !== null &&
+        cached.sessionId === oldSessionId &&
+        cached.transcriptPath === oldTranscriptPath &&
+        checkNow - cached.computedAt <= MAX_PRECOMPUTE_AGE_MS &&
+        Math.abs(currentTokens - cached.computedAtTokens) <= MAX_PRECOMPUTE_TOKEN_DRIFT;
+      if (!isValidPrecomputed || !cached) return null;
+
+      const freshBundle = preExtractedBundle ?? await extractCompactionBundleAsync({
+        transcriptPath: oldTranscriptPath,
+        cwd: paneCwd,
+        rawUserTailTokens: config.rawUserTailTokens,
+      });
+      return {
+        handoff: {
+          ...cached,
+          l0HardState: freshBundle.l0.markdown,
+          l2TailMarkdown: freshBundle.l2RawUserTail,
+          l3Pointer: freshBundle.l3Pointer,
+          lastStepIndex: freshBundle.lastStepIndex,
+          fullHandoffPrompt: assembleFourLayerHandoff({
+            generation: rt.generation,
+            summaryText: cached.summaryText,
+            bundle: freshBundle,
+          }),
+        },
+        summarizerUsed: cached.usedFallback ? "fallback" : fallbackBackendLabel,
+      };
+    };
+
+    let handoff: PrecomputedHandoff | null = null;
+    let usedPrecomputed = false;
+    let summarizerUsed: CompactionActionResult["summarizerUsed"] = null;
+
+    if (config.summarizer.backend === "in-session-cached") {
+      const prePromptBundle = await extractCompactionBundleAsync({
+        transcriptPath: oldTranscriptPath,
+        cwd: paneCwd,
+        rawUserTailTokens: config.rawUserTailTokens,
+      });
+
+      const tempSummaryFile = join(handoffDir, `${safePane}-insession-${now}.md`);
+      const inSessionSummary = await requestInSessionCachedSummary({
+        paneId: pane.pane_id,
+        summaryFile: tempSummaryFile,
+        timeoutMs: config.summarizer.timeoutMs,
+        sendLine,
+        sleep,
+        now: nowFn,
+      });
+      try { rmSync(tempSummaryFile, { force: true }); } catch {}
+
+      if (getPaneStatus) {
+        const settleDeadline = nowFn() + 6_000;
+        let liveStatus = await getPaneStatus(pane.pane_id);
+        while (liveStatus && liveStatus !== "idle" && liveStatus !== "done" && nowFn() < settleDeadline) {
+          await sleep(400);
+          liveStatus = await getPaneStatus(pane.pane_id);
+        }
+        if (liveStatus && liveStatus !== "idle" && liveStatus !== "done") {
+          return {
+            ok: false,
+            paneId: pane.pane_id,
+            strategy: "clear-splice",
+            summarizerUsed: null,
+            usedPrecomputed: false,
+            tokensBefore,
+            handoffFile: null,
+            message: `Aborted /clear: pane remained ${liveStatus} after Scheme-1 summary request (refusing to inject /clear into an active or blocked turn).`,
+          };
+        }
+      }
+
+      if (inSessionSummary) {
+        handoff = {
+          sessionId: oldSessionId,
+          transcriptPath: oldTranscriptPath,
+          computedAt: nowFn(),
+          computedAtTokens: prePromptBundle.telemetry.usedTokens,
+          lastStepIndex: prePromptBundle.lastStepIndex,
+          summaryText: inSessionSummary,
+          l0HardState: prePromptBundle.l0.markdown,
+          l2TailMarkdown: prePromptBundle.l2RawUserTail,
+          l3Pointer: prePromptBundle.l3Pointer,
+          fullHandoffPrompt: assembleFourLayerHandoff({
+            generation: rt.generation,
+            summaryText: inSessionSummary,
+            bundle: prePromptBundle,
+          }),
+          usedFallback: false,
+        };
+        summarizerUsed = "in-session-cached";
+      } else {
+        const reused = await tryReusePrecomputed("agy-cli", prePromptBundle);
+        if (reused) {
+          handoff = reused.handoff;
+          summarizerUsed = reused.summarizerUsed;
+          usedPrecomputed = true;
+        } else {
+          const fallbackConfig: AgyFixpackConfig = {
+            ...config,
+            summarizer: { ...config.summarizer, backend: "agy-cli" },
+          };
+          handoff = await generatePrecomputedHandoff({
+            sessionId: oldSessionId,
+            transcriptPath: oldTranscriptPath,
+            generation: rt.generation,
+            cwd: paneCwd,
+            promptDir: join(store.pluginDir, "prompts"),
+            config: fallbackConfig,
+            customSummarizeFn: deps.customSummarizeFn,
+          });
+          summarizerUsed = handoff.usedFallback ? "fallback" : "agy-cli";
+        }
+      }
+    } else {
+      const reused = await tryReusePrecomputed(config.summarizer.backend);
+      if (reused) {
+        handoff = reused.handoff;
+        summarizerUsed = reused.summarizerUsed;
+        usedPrecomputed = true;
+      } else {
+        handoff = await generatePrecomputedHandoff({
+          sessionId: oldSessionId,
+          transcriptPath: oldTranscriptPath,
+          generation: rt.generation,
+          cwd: paneCwd,
+          promptDir: join(store.pluginDir, "prompts"),
+          config,
+          customSummarizeFn: deps.customSummarizeFn,
+        });
+        summarizerUsed = handoff.usedFallback ? "fallback" : config.summarizer.backend;
+      }
+    }
+
+    const dispatchNow = nowFn();
+    handoffFile = join(handoffDir, `${safePane}-gen-${rt.generation + 1}-${dispatchNow}.md`);
+    writeFileSync(handoffFile, handoff.fullHandoffPrompt + "\n", "utf8");
+    pruneOldHandoffs(handoffDir, safePane, dispatchNow);
+
+    store.attachSegmentSummary(pane.pane_id, oldSessionId, handoff.summaryText, tokensBefore);
+
+    // Step 1: Send `/clear` to rotate agy's underlying conversationId cleanly
+    await sendCommand(pane.pane_id, "/clear");
+    clearDispatched = true;
+    rt.lastCompactedAtMs = nowFn();
+    rt.telemetry = null;
+    store.setPrecomputed(pane.pane_id, null);
+    store.markDirty();
+    store.save();
+
+    const resolveSess =
+      deps.resolveSession ??
+      (async (p: HerdrPane): Promise<string | null> => {
+        if (deps.resolveStore) {
+          return (await deps.resolveStore(p).catch(() => null))?.session ?? null;
+        }
+        return resolveAgyStoreFromHook(p, { stateDir: store.stateDir })?.session ?? null;
+      });
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await sleep(500);
+      const latestSess = await resolveSess(pane).catch(() => null);
+      if (latestSess && latestSess !== oldSessionId) break;
+    }
+
+    // Step 2: Inject compact single-line bootstrap instruction referencing the 4-layer handoff file
+    const bootstrapLine = `[AGY-FIXPACK HANDOFF Gen #${rt.generation + 1}] Context was compacted at ${tokensBefore?.toLocaleString() ?? "cap"} tokens. Read "${handoffFile}" immediately with read_file to restore full L0-L3 working memory and continue seamlessly.`;
+    await sendLine(pane.pane_id, bootstrapLine);
+
+    return {
+      ok: true,
+      paneId: pane.pane_id,
+      strategy: "clear-splice",
+      summarizerUsed,
+      usedPrecomputed,
+      tokensBefore,
+      handoffFile,
+      message: `Rotated agy session via /clear (${summarizerUsed}${usedPrecomputed ? ", precomputed" : ""}).`,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    rt.lastError = clearDispatched && handoffFile
+      ? `/clear succeeded, but bootstrap injection failed (${message}). Manually read ${handoffFile}`
+      : message;
+    return {
+      ok: false,
+      paneId: pane.pane_id,
+      strategy: config.strategy,
+      summarizerUsed: null,
+      usedPrecomputed: false,
+      tokensBefore: rt.telemetry?.usedTokens ?? null,
+      handoffFile,
+      message: rt.lastError,
+    };
+  } finally {
+    rt.compacting = false;
+  }
+}
+
+export async function tickAgyCompactionMonitor(
+  panes: readonly HerdrPane[],
+  deps: CompactionDeps = {},
+): Promise<void> {
+  const store = deps.store ?? getAgyFixpackState();
+  const config = store.getConfig();
+  const now = (deps.now ?? Date.now)();
+  const precomputeThreshold = Math.max(20_000, config.contextCap - config.precomputeLead);
+
+  for (const pane of panes) {
+    if (pane.agent !== "agy") continue;
+    const rt = store.getPane(pane.pane_id);
+    if (!rt?.transcriptPath || !rt.sessionId) continue;
+
+    const telemetry = readTranscriptTelemetry(rt.transcriptPath);
+    if (!telemetry) continue;
+    store.updateTelemetry(pane.pane_id, telemetry);
+
+    if (config.summarizer.backend !== "in-session-cached") {
+      const existingPrecompute = store.getPrecomputed(pane.pane_id);
+      const hasFreshPrecompute =
+        existingPrecompute !== null &&
+        existingPrecompute.sessionId === rt.sessionId &&
+        now - existingPrecompute.computedAt < MAX_PRECOMPUTE_AGE_MS &&
+        Math.abs(telemetry.usedTokens - existingPrecompute.computedAtTokens) < MAX_PRECOMPUTE_TOKEN_DRIFT;
+
+      if (
+        telemetry.usedTokens >= precomputeThreshold &&
+        !hasFreshPrecompute &&
+        !store.inFlightPrecomputes.has(pane.pane_id) &&
+        !rt.compacting
+      ) {
+        void triggerPrecomputeForPane(pane, deps);
+      }
+    }
+
+    if (config.autoCompact && isPaneIdleReady(pane) && telemetry.usedTokens >= config.contextCap && !rt.compacting) {
+      void executeCompactionForPane(pane, { manual: false, deps });
+    }
+  }
+}
