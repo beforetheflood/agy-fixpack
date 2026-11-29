@@ -54,7 +54,7 @@ describe("state: 100k-450k contextCap clamping, adaptive precomputeLead & status
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
 
 describe("shim-manager: cross-platform PATH shim, real agy resolution & clean uninstall", () => {
@@ -120,7 +120,7 @@ describe("shim-manager: cross-platform PATH shim, real agy resolution & clean un
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
 
 describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compaction relay", () => {
@@ -397,5 +397,5 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });

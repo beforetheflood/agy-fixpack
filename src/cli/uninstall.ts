@@ -148,6 +148,13 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
   console.log(
     tr(
       lang,
+      "  Note: Runtime logs & daily stats remain under `~/.local/state/agy-fixpack` (safe to delete manually if no longer needed).",
+      "  提示：运行日志与每日统计保留在 `~/.local/state/agy-fixpack`（若不再需要可手动删除）。",
+    ),
+  );
+  console.log(
+    tr(
+      lang,
       "  Non-agy harnesses (Claude Code / Codex / OpenCode / Pi) and user hooks were untouched.",
       "  其他代理工具 (Claude Code / Codex / OpenCode / Pi) 与您的自定义配置均未受影响。",
     ),

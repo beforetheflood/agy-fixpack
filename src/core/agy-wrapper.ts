@@ -461,11 +461,18 @@ function cleanEnv(env: Record<string, string | undefined>): Record<string, strin
   return out;
 }
 
+function wrapWindowsBatchCmd(cmd: string[], platform: NodeJS.Platform = process.platform): string[] {
+  if (platform === "win32" && cmd.length > 0 && /\.(?:cmd|bat)$/i.test(cmd[0]!)) {
+    return ["cmd.exe", "/d", "/c", ...cmd];
+  }
+  return cmd;
+}
+
 async function defaultSpawnInherit(
   cmd: string[],
   opts: { cwd: string; env: Record<string, string | undefined> },
 ): Promise<SpawnInheritResult> {
-  const proc = Bun.spawn(cmd, {
+  const proc = Bun.spawn(wrapWindowsBatchCmd(cmd), {
     cwd: opts.cwd,
     env: cleanEnv(opts.env),
     stdin: "inherit",
@@ -480,7 +487,7 @@ async function defaultSpawnCapture(
   cmd: string[],
   opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number },
 ): Promise<SpawnCaptureResult> {
-  const proc = Bun.spawn(cmd, {
+  const proc = Bun.spawn(wrapWindowsBatchCmd(cmd), {
     cwd: opts.cwd,
     env: cleanEnv(opts.env),
     stdin: "ignore",

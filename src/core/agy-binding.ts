@@ -13,6 +13,7 @@ export interface SessionStartBindingRecord {
   transcriptPath: string;
   paneId: string | null;
   pid: number;
+  pidSource?: "agy-env" | "agy-ancestor" | "none" | "hook-ppid";
   cwd: string | null;
   updatedAt: number;
   isoTime?: string;
@@ -76,6 +77,10 @@ function readBindingFile(filePath: string): SessionStartBindingRecord | null {
       transcriptPath: raw.transcriptPath,
       paneId: typeof raw.paneId === "string" ? raw.paneId : null,
       pid: typeof raw.pid === "number" ? raw.pid : 0,
+      pidSource:
+        raw.pidSource === "agy-env" || raw.pidSource === "agy-ancestor" || raw.pidSource === "none" || raw.pidSource === "hook-ppid"
+          ? raw.pidSource
+          : undefined,
       cwd: typeof raw.cwd === "string" ? raw.cwd : null,
       updatedAt: raw.updatedAt,
       isoTime: raw.isoTime,
@@ -105,7 +110,10 @@ export function resolveAgyStoreFromHook(
   if (!record) return null;
   if (Date.now() - record.updatedAt > maxAgeMs) return null;
   if (!existsSync(record.transcriptPath)) return null;
-  if (record.pid > 1 && !isProcessAlive(record.pid)) return null;
+  // Only check PID liveness when the recorded PID is known to be agy itself (not a short-lived cmd.exe/sh hook runner).
+  if (record.pid > 1 && (record.pidSource === "agy-env" || record.pidSource === "agy-ancestor") && !isProcessAlive(record.pid)) {
+    return null;
+  }
 
   try {
     getAgyFixpackState(options?.stateDir).observePaneSession(
@@ -530,6 +538,15 @@ export function clearSettingsRawBackup(stateDir: string | undefined): void {
   const bp = rawBackupPath(stateDir, "settings");
   if (bp && existsSync(bp)) {
     try { rmSync(bp, { force: true }); } catch {}
+  }
+}
+
+export function clearAllRawBackups(stateDir: string | undefined): void {
+  for (const kind of ["hooks", "settings"] as const) {
+    const bp = rawBackupPath(stateDir, kind);
+    if (bp && existsSync(bp)) {
+      try { rmSync(bp, { force: true }); } catch {}
+    }
   }
 }
 

@@ -391,16 +391,25 @@ export async function executeCompactionForPane(
         rawUserTailTokens: config.rawUserTailTokens,
       });
 
-      const tempSummaryFile = join(handoffDir, `${safePane}-insession-${now}.md`);
-      const inSessionSummary = await requestInSessionCachedSummary({
-        paneId: pane.pane_id,
-        summaryFile: tempSummaryFile,
-        timeoutMs: config.summarizer.timeoutMs,
-        sendLine,
-        sleep,
-        now: nowFn,
-      });
-      try { rmSync(tempSummaryFile, { force: true }); } catch {}
+      // Write the temporary in-session summary INSIDE the active workspace when available so agy's
+      // native out-of-workspace write confirmation never blocks unattended compaction, then delete immediately.
+      const useWorkspaceTmp = Boolean(paneCwd && existsSync(paneCwd));
+      const tempSummaryFile = useWorkspaceTmp
+        ? join(paneCwd!, `.agy-fixpack-summary-${now}.tmp.md`)
+        : join(handoffDir, `${safePane}-insession-${now}.md`);
+      let inSessionSummary: string | null = null;
+      try {
+        inSessionSummary = await requestInSessionCachedSummary({
+          paneId: pane.pane_id,
+          summaryFile: tempSummaryFile,
+          timeoutMs: config.summarizer.timeoutMs,
+          sendLine,
+          sleep,
+          now: nowFn,
+        });
+      } finally {
+        try { rmSync(tempSummaryFile, { force: true }); } catch {}
+      }
 
       if (getPaneStatus) {
         const settleDeadline = nowFn() + 6_000;
@@ -504,13 +513,16 @@ export async function executeCompactionForPane(
     const resolveSess =
       deps.resolveSession ??
       (async (p: HerdrPane): Promise<string | null> => {
-        if (deps.resolveStore) {
-          return (await deps.resolveStore(p).catch(() => null))?.session ?? null;
+        const resolved = deps.resolveStore
+          ? await deps.resolveStore(p).catch(() => null)
+          : resolveAgyStoreFromHook(p, { stateDir: store.stateDir });
+        if (resolved && resolved.session !== oldSessionId) {
+          store.observePaneSession(p.pane_id, resolved.session, resolved.path, p.foreground_cwd ?? p.cwd ?? rt.cwd);
         }
-        return resolveAgyStoreFromHook(p, { stateDir: store.stateDir })?.session ?? null;
+        return resolved?.session ?? null;
       });
     let rotatedSessionId: string | null = null;
-    for (let attempt = 0; attempt < 6; attempt += 1) {
+    for (let attempt = 0; attempt < 12; attempt += 1) {
       await sleep(500);
       const latestSess = await resolveSess(pane).catch(() => null);
       if (latestSess && latestSess !== oldSessionId) {
@@ -520,7 +532,13 @@ export async function executeCompactionForPane(
     }
 
     if (!rotatedSessionId) {
+      // Detach the stale pre-/clear transcript so future ticks NEVER re-read the old capped
+      // transcript and repeatedly /clear the user's fresh session in a cooldown loop.
+      rt.sessionId = null;
+      rt.transcriptPath = null;
       rt.lastError = `/clear was sent, but session did not rotate away from ${oldSessionId} within confirmation window. Handoff preserved at ${handoffFile}.`;
+      store.markDirty();
+      store.save();
       return {
         ok: false,
         paneId: pane.pane_id,

@@ -6,7 +6,7 @@
 // - Optionally emits non-destructive 3-strike failure-ledger advisory for main sessions.
 
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -170,7 +170,18 @@ function warnMarkerPath(conversationId) {
 }
 
 function resolvePluginDir(stateDir) {
-  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  let clean = String(stateDir).replace(/[\\/]+$/, "");
+  try {
+    if (existsSync(clean)) {
+      clean = (typeof realpathSync.native === "function" ? realpathSync.native(clean) : realpathSync(clean)).replace(/[\\/]+$/, "");
+    } else {
+      const parent = dirname(clean);
+      if (parent && parent !== clean && existsSync(parent)) {
+        const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+        clean = join(realParent, basename(clean));
+      }
+    }
+  } catch {}
   return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 

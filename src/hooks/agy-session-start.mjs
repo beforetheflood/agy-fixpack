@@ -5,7 +5,7 @@
 // - Stdout: {}
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -44,7 +44,18 @@ function readStdin() {
 }
 
 function resolvePluginDir(stateDir) {
-  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  let clean = String(stateDir).replace(/[\\/]+$/, "");
+  try {
+    if (existsSync(clean)) {
+      clean = (typeof realpathSync.native === "function" ? realpathSync.native(clean) : realpathSync(clean)).replace(/[\\/]+$/, "");
+    } else {
+      const parent = dirname(clean);
+      if (parent && parent !== clean && existsSync(parent)) {
+        const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+        clean = join(realParent, basename(clean));
+      }
+    }
+  } catch {}
   return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 
@@ -105,19 +116,22 @@ export function buildBindingRecord(payload, env = process.env) {
     (Array.isArray(payload?.workspacePaths) && typeof payload.workspacePaths[0] === "string" ? payload.workspacePaths[0] : null) ||
     process.cwd();
 
+  // Never record `process.ppid` as the agy PID: agy runs hooks inside a short-lived
+  // `cmd.exe /c` (Windows) or `sh -c` (POSIX) wrapper that exits immediately after the hook finishes.
   const rawAgyPid = typeof env.AGY_PID === "string" ? env.AGY_PID.trim() : "";
   const parsedAgyPid = rawAgyPid ? Number(rawAgyPid) : NaN;
-  const pid = Number.isSafeInteger(parsedAgyPid) && parsedAgyPid > 1
-    ? parsedAgyPid
-    : (process.ppid > 1 ? process.ppid : process.pid);
+  const hasExplicitAgyPid = Number.isSafeInteger(parsedAgyPid) && parsedAgyPid > 1;
+  const pid = hasExplicitAgyPid ? parsedAgyPid : 0;
+  const pidSource = hasExplicitAgyPid ? "agy-env" : "none";
 
   return {
-    version: 1,
+    version: 2,
     sessionId,
     root: appDataDir,
     transcriptPath,
     paneId,
     pid,
+    pidSource,
     cwd,
     updatedAt: Date.now(),
     isoTime: new Date().toISOString(),

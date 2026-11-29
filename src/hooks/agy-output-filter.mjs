@@ -2,7 +2,7 @@
 // Zero-dependency PreToolUse (`overwrite` <= 7,900 B -> <= 8,800 B inline) + PostToolUse audit hook
 // for agy-fixpack. Zero MCP tools, zero Turn-0 schema bloat, zero SQLite dependency.
 
-import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -147,7 +147,18 @@ export function appendAuditEntry(payload, stateDir = STATE_DIR) {
   if (!stateDir) return;
   if (!payload?.error && !payload?.toolCall?.name) return;
   try {
-    const clean = String(stateDir).replace(/[\\/]+$/, "");
+    let clean = String(stateDir).replace(/[\\/]+$/, "");
+    try {
+      if (existsSync(clean)) {
+        clean = (typeof realpathSync.native === "function" ? realpathSync.native(clean) : realpathSync(clean)).replace(/[\\/]+$/, "");
+      } else {
+        const parent = dirname(clean);
+        if (parent && parent !== clean && existsSync(parent)) {
+          const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+          clean = join(realParent, basename(clean));
+        }
+      }
+    } catch {}
     const logDir = basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
     mkdirSync(logDir, { recursive: true });
     const auditFile = join(logDir, "tool-audit.jsonl");

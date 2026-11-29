@@ -20,6 +20,7 @@ import {
 import {
   agyHooksFilePath,
   agySettingsFilePath,
+  clearAllRawBackups,
   clearSettingsRawBackup,
   getCurrentStatusLineEntry,
   getHookInstallStatus,
@@ -769,6 +770,9 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
       home,
       shimDir: opts.shimDir ?? manifest?.shimDir ?? undefined,
     });
+
+    // Always clear stale raw backups after full uninstall so a later install snapshots the fresh current file bytes/EOL
+    clearAllRawBackups(stateDir);
 
     let removedManifest = false;
     for (const mPath of [manifestFilePath(stateDir), legacyManifestFilePath(stateDir)]) {

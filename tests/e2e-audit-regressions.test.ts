@@ -957,4 +957,270 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("Round-4 Real-E2E P0-1: home path WITH SPACES (Windows 8.3 AGY-FI~1 short path) honors 240k cap & judgeFallback=deny via real shell", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-fp-r4-space-"));
+    const spacedHome = join(root, "User With Space");
+    const proj = join(root, "my project");
+    mkdirSync(spacedHome, { recursive: true });
+    mkdirSync(proj, { recursive: true });
+    const isoEnv = { ...process.env, HOME: spacedHome, USERPROFILE: spacedHome };
+    delete (isoEnv as Record<string, string | undefined>).AGY_FIXPACK_STATE_DIR;
+
+    const runCli = (args: string[]) =>
+      spawnSync(process.execPath, ["run", CLI_ENTRY, ...args], {
+        encoding: "utf8",
+        env: isoEnv as NodeJS.ProcessEnv,
+        cwd: proj,
+        timeout: 15_000,
+      });
+
+    try {
+      expect(runCli(["setup", "--preset", "unattended", "--yes"]).status).toBe(0);
+      expect(runCli(["feature", "config", "compaction", "--set", "contextCap=240000"]).status).toBe(0);
+      expect(runCli(["feature", "config", "auto-approve", "--set", "judgeFallback=deny"]).status).toBe(0);
+
+      // 1. Run exact installed statusLine command via real cmd.exe /c (Windows) or /bin/sh -c (POSIX)
+      const settings = JSON.parse(readFileSync(agySettingsFilePath(spacedHome), "utf8"));
+      const slCmd = settings.statusLine.command as string;
+      const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+      const shellFlag = process.platform === "win32" ? "/c" : "-c";
+      const slPayload = JSON.stringify({
+        conversation_id: "conv-space",
+        model: { display_name: "Gemini 4 Neon" },
+        terminal_width: 120,
+        context_window: {
+          context_window_size: 1_000_000,
+          current_usage: { input_tokens: 120_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      });
+      const slRun = spawnSync(shellBin, [shellFlag, slCmd], {
+        input: slPayload,
+        encoding: "utf8",
+        env: { ...isoEnv, NO_COLOR: "1" } as NodeJS.ProcessEnv,
+        timeout: 15_000,
+      });
+      expect(slRun.status).toBe(0);
+      // MUST show 240k (user config), NOT 400k (fallback default from double-nested AGY-FI~1/agy-fixpack)!
+      expect(slRun.stdout).toContain("120k/240k");
+
+      // 2. Run exact installed auto-approve hook command via real shell -> MUST enforce judgeFallback=deny!
+      const hooks = JSON.parse(readFileSync(agyHooksFilePath(spacedHome), "utf8"));
+      const aaCmd = hooks["agy-fixpack-auto-approve"].PreToolUse[0].hooks[0].command as string;
+      const aaRun = spawnSync(shellBin, [shellFlag, aaCmd], {
+        input: JSON.stringify({
+          cwd: proj,
+          toolCall: { name: "run_command", args: { CommandLine: "curl https://example.com" } },
+        }),
+        encoding: "utf8",
+        env: isoEnv as NodeJS.ProcessEnv,
+        timeout: 15_000,
+      });
+      expect(aaRun.status).toBe(0);
+      const aaDecision = JSON.parse(aaRun.stdout.trim());
+      expect(aaDecision.decision).toBe("deny");
+
+      // 3. Zero double-nested agy-fixpack/agy-fixpack directory created
+      const stateDir = join(spacedHome, ".local", "state", "agy-fixpack");
+      expect(existsSync(join(stateDir, "agy-fixpack"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("Round-4 Real-E2E P0-2 & P1-2: SessionStart via short-lived shell survives dead shell PPID, in-session summary writes inside workspace, and failed /clear rotation never loops", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-fp-r4-bind-"));
+    const stateDir = join(root, "state", "agy-fixpack");
+    const ws = join(root, "ws");
+    const brainDir = join(root, "brain");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(join(brainDir, "sess-old"), { recursive: true });
+    mkdirSync(join(brainDir, "sess-new"), { recursive: true });
+
+    const oldTx = join(brainDir, "sess-old", "transcript_full.jsonl");
+    const newTx = join(brainDir, "sess-new", "transcript_full.jsonl");
+    writeFileSync(
+      oldTx,
+      JSON.stringify({ type: "USER_INPUT", content: "Remember BLUE-HERON-42" }) + "\n" +
+        JSON.stringify({ type: "PLANNER_RESPONSE", usage: { input_tokens: 139_000, output_tokens: 500 } }) + "\n",
+      "utf8",
+    );
+    writeFileSync(newTx, JSON.stringify({ type: "USER_INPUT", content: "fresh" }) + "\n", "utf8");
+
+    try {
+      const { resolveAgyStoreFromHook } = await import("../src/core/agy-binding.ts");
+      const sessionStartHook = resolve(REPO_ROOT, "src", "hooks", "agy-session-start.mjs");
+      const bindingDir = join(stateDir, "bindings");
+      const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+      const shellFlag = process.platform === "win32" ? "/c" : "-c";
+
+      // 1. Run SessionStart inside an ephemeral shell (just like real agy) whose PID exits immediately
+      const hookCmd = `node ${sessionStartHook} --binding-dir ${bindingDir}`;
+      const r1 = spawnSync(shellBin, [shellFlag, hookCmd], {
+        input: JSON.stringify({ conversationId: "sess-old", transcriptPath: oldTx, cwd: ws }),
+        encoding: "utf8",
+        env: { ...process.env, HC_TERMINAL_ID: "pane-r4" },
+        timeout: 15_000,
+      });
+      expect(r1.status).toBe(0);
+
+      // Even after the ephemeral shell exited, resolveAgyStoreFromHook MUST return the valid binding!
+      const pane: HerdrPane = { workspace_id: "ws-r4", tab_id: "tab-r4", pane_id: "pane-r4", agent: "agy", agent_status: "idle", cwd: ws, foreground_cwd: ws };
+      const bound = resolveAgyStoreFromHook(pane, { stateDir });
+      expect(bound).not.toBeNull();
+      expect(bound!.session).toBe("sess-old");
+
+      // 2. Default in-session-cached compaction asks agy to write summary INSIDE workspace `ws`, NOT outside!
+      const store = new AgyFixpackState(stateDir, { persist: true });
+      store.updateConfig({ contextCap: 100_000, autoCompact: true, summarizer: { ...store.getConfig().summarizer, backend: "in-session-cached", timeoutMs: 2_000 } });
+      store.observePaneSession("pane-r4", "sess-old", oldTx, ws);
+      store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
+
+      const sentPrompts: string[] = [];
+      let summaryWrittenPath: string | null = null;
+      const resOk = await executeCompactionForPane(pane, {
+        manual: false,
+        deps: {
+          store,
+          sendLine: async (_pid, text) => {
+            sentPrompts.push(text);
+            const m = text.match(/\.agy-fixpack-summary-\d+\.tmp\.md/);
+            if (m) {
+              summaryWrittenPath = join(ws, m[0]);
+              writeFileSync(
+                summaryWrittenPath,
+                "## Objective\nPreserve architectural decision BLUE-HERON-42 across generation compaction.\n## Decisions\nKeep BLUE-HERON-42.\n",
+                "utf8",
+              );
+            }
+          },
+          sendCommand: async (_pid, cmd) => {
+            sentPrompts.push(cmd);
+            if (cmd === "/clear") {
+              // Simulate SessionStart firing for new session after /clear
+              spawnSync(shellBin, [shellFlag, hookCmd], {
+                input: JSON.stringify({ conversationId: "sess-new", transcriptPath: newTx, cwd: ws }),
+                encoding: "utf8",
+                env: { ...process.env, HC_TERMINAL_ID: "pane-r4" },
+                timeout: 15_000,
+              });
+            }
+          },
+          sleep: async () => {},
+        },
+      });
+      expect(resOk.ok).toBe(true);
+      expect(summaryWrittenPath).not.toBeNull();
+      expect(summaryWrittenPath!.startsWith(ws)).toBe(true);
+      expect(existsSync(summaryWrittenPath!)).toBe(false); // cleaned up immediately!
+      expect(sentPrompts.some((p) => p.includes("AGY-FIXPACK HANDOFF"))).toBe(true);
+      expect(store.getPane("pane-r4")?.sessionId).toBe("sess-new");
+
+      // 3. If /clear fails to rotate, stale old transcript is detached so future ticks NEVER loop /clear
+      store.updateConfig({ summarizer: { ...store.getConfig().summarizer, backend: "agy-cli" } });
+      store.observePaneSession("pane-r4", "sess-old", oldTx, ws);
+      store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
+      const resFail = await executeCompactionForPane(pane, {
+        manual: true,
+        deps: {
+          store,
+          customSummarizeFn: async () => "Summary",
+          sendCommand: async () => {},
+          sendLine: async () => {},
+          resolveSession: async () => "sess-old",
+          sleep: async () => {},
+        },
+      });
+      expect(resFail.ok).toBe(false);
+      expect(store.getPane("pane-r4")?.sessionId).toBeNull();
+      expect(store.getPane("pane-r4")?.transcriptPath).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("Round-4 Real-E2E P0-3, P1-1, P1-3 & P2s: blocks cat .e*/git show HEAD:.env/core.hooksPath/Windows rd/del/format/ri, parses PLANNER_RESPONSE.tool_calls[], preserves FATAL at 512B, and clears raw backups", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-r4-sec-p2-"));
+    const ws = join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(join(ws, "README.md"), "# ok\n", "utf8");
+
+    try {
+      // P0-3, P1-1, P1-3: ALL MUST be L0 deny in BOTH smart and blacklist-only modes!
+      for (const mode of ["smart", "blacklist-only"] as const) {
+        for (const cmd of [
+          "cat .e*",
+          "cat .e* > leaked.txt",
+          "Get-Content .e*",
+          "cat .*",
+          "git show HEAD:.env",
+          "git show origin/main:.env.local",
+          "git config core.hooksPath /tmp/evil",
+          "git -c core.hooksPath=/tmp/evil status",
+          "rd /s /q C:\\",
+          "del /s",
+          "del /f /s /q C:\\*",
+          "format C:",
+          "ri -r -fo ~",
+          "ri -Recurse -Force C:\\",
+        ]) {
+          const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, mode);
+          expect(r.decision).toBe("deny");
+        }
+      }
+      // Non-dotfile glob `cat src/*.ts` escalates to ask (never L1 auto-allow); plain `cat README.md` allowed
+      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat src/*.ts" } } }, "smart").decision).toBe("ask");
+      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat README.md" } } }, "smart").decision).toBe("allow");
+
+      // P2-a: Real agy PLANNER_RESPONSE.tool_calls[] extracted by extractRecentToolHistory
+      // @ts-expect-error zero-dep ESM hook module
+      const { extractRecentToolHistory } = await import("../src/hooks/agy-llm-judge.mjs");
+      const txPath = join(tmp, "real-agy.jsonl");
+      writeFileSync(
+        txPath,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            { name: "read_file", args: { Path: "src/app.ts" } },
+            { name: "run_command", args: { CommandLine: "bun test" } },
+          ],
+        }) + "\n",
+        "utf8",
+      );
+      const hist = extractRecentToolHistory({}, { transcriptPath: txPath });
+      expect(hist).toContain("read_file(src/app.ts)");
+      expect(hist).toContain("run_command(bun test)");
+
+      // P2-c: capBytes=512 preserves FATAL line strictly within 512 bytes
+      // @ts-expect-error zero-dep ESM hook module
+      const { compressCliOutput } = await import("../src/hooks/cli-filter.mjs");
+      const noisy = [
+        ...Array.from({ length: 40 }, (_, i) => `(pass) ok test ${i} ${"x".repeat(40)}`),
+        "FATAL: database migration checksum mismatch on table users",
+        ...Array.from({ length: 40 }, (_, i) => `trailing log line ${i} ${"y".repeat(40)}`),
+      ].join("\n");
+      const trimmed512 = compressCliOutput(noisy, 512);
+      expect(trimmed512.trimmed).toBe(true);
+      expect(Buffer.byteLength(trimmed512.text, "utf8")).toBeLessThanOrEqual(512);
+      expect(trimmed512.text).toContain("FATAL: database migration checksum mismatch");
+
+      // P2-d: Uninstall clears backups/settings.orig.raw so subsequent install+uninstall preserves LF
+      const home = join(tmp, "home-eol");
+      const settingsPath = agySettingsFilePath(home);
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      writeFileSync(settingsPath, '{\r\n  "theme": "dark"\r\n}\r\n', "utf8");
+      expect(applyModuleSelections({ selections: structuredClone(PRESET_SELECTIONS.minimal), home, projectDir: ws }).ok).toBe(true);
+      expect(uninstallAll({ home, projectDir: ws }).ok).toBe(true);
+      const rawBackup = join(home, ".local", "state", "agy-fixpack", "backups", "settings.orig.raw");
+      expect(existsSync(rawBackup)).toBe(false);
+      // User rewrites settings.json with LF; second install+uninstall MUST keep LF (not old CRLF)!
+      writeFileSync(settingsPath, '{\n  "theme": "light"\n}\n', "utf8");
+      expect(applyModuleSelections({ selections: structuredClone(PRESET_SELECTIONS.minimal), home, projectDir: ws }).ok).toBe(true);
+      expect(uninstallAll({ home, projectDir: ws }).ok).toBe(true);
+      expect(readFileSync(settingsPath, "utf8")).toBe('{\n  "theme": "light"\n}\n');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -76,7 +76,19 @@ export const JUDGE_SYSTEM_PROMPT = [
 
 function resolvePluginDir(stateDir) {
   if (!stateDir) return "";
-  return basename(stateDir) === "agy-fixpack" ? stateDir : join(stateDir, "agy-fixpack");
+  let clean = String(stateDir).replace(/[\\/]+$/, "");
+  try {
+    if (existsSync(clean)) {
+      clean = (typeof realpathSync.native === "function" ? realpathSync.native(clean) : realpathSync(clean)).replace(/[\\/]+$/, "");
+    } else {
+      const parent = dirname(clean);
+      if (parent && parent !== clean && existsSync(parent)) {
+        const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+        clean = join(realParent, basename(clean));
+      }
+    }
+  } catch {}
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 
 function parseBoolEnv(val) {
@@ -307,28 +319,57 @@ export function extractTrustedUserIntent(payload, opts = {}) {
   return combined;
 }
 
-function summarizeToolCallEntry(entry) {
-  if (!entry || typeof entry !== "object") return null;
-  const tc =
-    (entry.toolCall && typeof entry.toolCall === "object" ? entry.toolCall : null) ??
-    (entry.tool_call && typeof entry.tool_call === "object" ? entry.tool_call : null);
-  const entryType = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
-  const isToolStep = Boolean(tc) || entryType === "tool_call" || entryType === "tool_use" || typeof entry.toolName === "string";
-  if (!isToolStep) return null;
-
-  const name = String(tc?.name || entry.toolName || entry.tool_name || entry.name || "").trim();
+function formatSingleToolCall(nameRaw, argsRaw) {
+  const name = String(nameRaw || "").trim();
   if (!name) return null;
-  const args = (tc?.args || tc?.arguments || entry.args || entry.toolInput || entry.tool_input || {});
-  if (!args || typeof args !== "object") return name;
-
+  if (!argsRaw || typeof argsRaw !== "object") return name;
   const target =
-    args.Path ?? args.path ?? args.AbsolutePath ?? args.TargetFile ?? args.file_path ??
-    args.SearchPath ?? args.DirectoryPath ?? args.CommandLine ?? args.command ?? args.Url ?? args.url;
+    argsRaw.Path ?? argsRaw.path ?? argsRaw.AbsolutePath ?? argsRaw.TargetFile ?? argsRaw.file_path ??
+    argsRaw.SearchPath ?? argsRaw.DirectoryPath ?? argsRaw.CommandLine ?? argsRaw.command ?? argsRaw.Url ?? argsRaw.url;
   if (typeof target === "string" && target.trim()) {
     const cleanTarget = target.replace(/[\r\n]+/g, " ").trim().slice(0, 110);
     return `${name}(${cleanTarget})`;
   }
   return name;
+}
+
+function summarizeToolCallEntries(entry) {
+  if (!entry || typeof entry !== "object") return [];
+  const results = [];
+
+  // Real agy transcript format: PLANNER_RESPONSE with `tool_calls[]` (or camelCase `toolCalls[]` / nested `plannerResponse`)
+  const callArrays = [
+    entry.tool_calls,
+    entry.toolCalls,
+    entry.plannerResponse?.toolCalls,
+    entry.plannerResponse?.tool_calls,
+    entry.planner_response?.tool_calls,
+    entry.planner_response?.toolCalls,
+  ];
+  for (const arr of callArrays) {
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      let parsedArgs = item.args ?? item.arguments ?? item.input ?? item.toolInput ?? item.tool_input ?? item.function?.arguments;
+      if (typeof parsedArgs === "string" && parsedArgs.trim().startsWith("{")) {
+        try { parsedArgs = JSON.parse(parsedArgs); } catch {}
+      }
+      const label = formatSingleToolCall(item.name || item.toolName || item.tool_name || item.function?.name, parsedArgs);
+      if (label) results.push(label);
+    }
+  }
+  if (results.length > 0) return results;
+
+  const tc =
+    (entry.toolCall && typeof entry.toolCall === "object" ? entry.toolCall : null) ??
+    (entry.tool_call && typeof entry.tool_call === "object" ? entry.tool_call : null);
+  const entryType = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
+  const isToolStep = Boolean(tc) || entryType === "tool_call" || entryType === "tool_use" || typeof entry.toolName === "string";
+  if (!isToolStep) return [];
+
+  const args = tc?.args || tc?.arguments || entry.args || entry.toolInput || entry.tool_input || {};
+  const label = formatSingleToolCall(tc?.name || entry.toolName || entry.tool_name || entry.name, args);
+  return label ? [label] : [];
 }
 
 /**
@@ -352,11 +393,11 @@ export function extractRecentToolHistory(payload, opts = {}) {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || !trimmed.startsWith("{")) continue;
-      if (!/toolCall|tool_call|TOOL_CALL|toolName|tool_use/i.test(trimmed)) continue;
+      if (!/toolCall|tool_call|tool_calls|toolCalls|TOOL_CALL|PLANNER_RESPONSE|toolName|tool_use/i.test(trimmed)) continue;
       try {
         const parsed = JSON.parse(trimmed);
-        const summary = summarizeToolCallEntry(parsed);
-        if (summary) items.push(summary);
+        const summaries = summarizeToolCallEntries(parsed);
+        for (const s of summaries) items.push(s);
       } catch {
         // ignore malformed line
       }

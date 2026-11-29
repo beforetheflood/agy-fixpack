@@ -4,7 +4,7 @@
 // Always exits 0 so it never disrupts the TUI.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -39,7 +39,18 @@ function parseArg(flag, fallback = "") {
 
 function resolvePluginDir(stateDir) {
   if (!stateDir) return "";
-  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  let clean = String(stateDir).replace(/[\\/]+$/, "");
+  try {
+    if (existsSync(clean)) {
+      clean = (typeof realpathSync.native === "function" ? realpathSync.native(clean) : realpathSync(clean)).replace(/[\\/]+$/, "");
+    } else {
+      const parent = dirname(clean);
+      if (parent && parent !== clean && existsSync(parent)) {
+        const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+        clean = join(realParent, basename(clean));
+      }
+    }
+  } catch {}
   return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 

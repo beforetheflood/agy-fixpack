@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   clampContextCap,
   DEFAULT_AGY_FIXPACK_CONFIG,
@@ -72,8 +72,24 @@ export function defaultAgyFixpackStateDir(home: string = homedir()): string {
   return join(home, ".local", "state", "agy-fixpack");
 }
 
+function expandShortPathSafe(p: string): string {
+  try {
+    if (existsSync(p)) {
+      return (typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p)).replace(/[\\/]+$/, "");
+    }
+    const parent = dirname(p);
+    if (parent && parent !== p && existsSync(parent)) {
+      const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+      return join(realParent, basename(p));
+    }
+  } catch {
+    // fallback to original path
+  }
+  return p;
+}
+
 export function resolveAgyFixpackPluginDir(stateDir: string): string {
-  const clean = stateDir.replace(/[\\/]+$/, "");
+  const clean = expandShortPathSafe(stateDir.replace(/[\\/]+$/, ""));
   return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 

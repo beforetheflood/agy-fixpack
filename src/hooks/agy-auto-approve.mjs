@@ -61,13 +61,18 @@ const SENSITIVE_PATH_PATTERNS = [
 ];
 
 const SENSITIVE_COMMAND_ARG_RE =
-  /(?:^|[\s"'=\\/])(?:\.ssh(?:[\\/]|$)|\.aws(?:[\\/]|$)|\.gnupg(?:[\\/]|$)|id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|\.env(?:\.(?!example|sample|template)[a-z0-9_-]+)?(?=$|[\s"'./\\]))/i;
+  /(?:^|[\s"'=\\/:])(?:\.ssh(?:[\\/]|$)|\.aws(?:[\\/]|$)|\.gnupg(?:[\\/]|$)|id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|\.env(?:\.(?!example|sample|template)[a-z0-9_-]+)?(?=$|[\s"'./\\:?*]))/i;
 
 const HARD_DENY_COMMAND_PATTERNS = [
   // rm with -r/-R/--recursive and -f/--force in any order against root/home/parent (including /* and quoted "$HOME")
   /\brm\b(?=[^\n]*(?:-[a-z]*[rR]|--recursive))(?=[^\n]*(?:-[a-z]*f|--force))[^\n]*\s+["']?(?:\/(?:\*|\s|$|["'])|~(?:[\\/]|$|\s|["'])|\$HOME(?:[\\/]|$|\s|["'])|\$\{HOME\}(?:[\\/]|$|\s|["'])|[a-z]:[\\/](?:\*|\s|$|["'])|\.\.(?:[\\/]|$|\s|["']))/i,
-  // PowerShell Remove-Item -Recurse -Force in any order against drive root/home/parent (NOT workspace relative paths like .\dist)
-  /\bRemove-Item\b(?=[^\n]*-Recurse)(?=[^\n]*-Force)[^\n]*\s+["']?(?:[a-z]:[\\/](?:\*|\s|$|["'])|[\\/](?:\*|\s|$|["'])|~(?:[\\/]|$|\s|["'])|\$HOME(?:[\\/]|$|\s|["'])|\$env:USERPROFILE(?:[\\/]|$|\s|["'])|\.\.(?:[\\/]|$|\s|["']))/i,
+  // PowerShell Remove-Item and aliases (ri/rm/del/erase/rd/rmdir) with -r/-Recurse and -fo/-Force against drive root/home/parent (NOT .\dist)
+  /\b(?:Remove-Item|ri|rm|del|erase|rd|rmdir)\b(?=[^\n]*-(?:r|rec|recurse)\b)(?=[^\n]*-(?:fo|force)\b)[^\n]*\s+["']?(?:[a-z]:[\\/](?:\*|\s|$|["'])|[\\/](?:\*|\s|$|["'])|~(?:[\\/]|$|\s|["'])|\$HOME(?:[\\/]|$|\s|["'])|\$env:USERPROFILE(?:[\\/]|$|\s|["'])|\.\.(?:[\\/]|$|\s|["']))/i,
+  // Windows cmd recursive deletion: `rd /s ...` / `rmdir /s ...` targeting drive root/home/parent, and `del /s` / `erase /s`
+  /\b(?:rd|rmdir)\b(?=[^\n]*\/s\b)[^\n]*\s+["']?(?:[a-z]:[\\/](?:\*|\s|$|["'])|[\\/](?:\*|\s|$|["'])|~(?:[\\/]|$|\s|["'])|%USERPROFILE%(?:[\\/]|$|\s|["'])|%HOMEDRIVE%(?:[\\/]|$|\s|["'])|\.\.(?:[\\/]|$|\s|["']))/i,
+  /\b(?:del|erase)\b[^\n]*\/s(?=$|\s)/i,
+  // Disk formatting (`format C:` — note no trailing \b after colon!)
+  /\bformat\s+[a-z]:(?=$|[\s"'/\\])/i,
   // PowerShell privilege / execution-policy bypass / encoded command / registry / scheduled task tampering
   /\b(?:pwsh|powershell(?:\.exe)?)\b[^\n]*-(?:ExecutionPolicy|ep)\s+(?:Bypass|Unrestricted)\b/i,
   /\b(?:pwsh|powershell(?:\.exe)?)\b[^\n]*-(?:EncodedCommand|enc)\b/i,
@@ -77,17 +82,21 @@ const HARD_DENY_COMMAND_PATTERNS = [
   /\b(?:reg\s+delete|schtasks\s+\/create)\b/i,
   // Dangerous environment injection (LD_PRELOAD, NODE_OPTIONS, GIT_SSH_COMMAND, $env:NODE_OPTIONS=, etc.)
   /(?:^|[\s;&|:]|\$env:)(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH|NODE_OPTIONS|PYTHONPATH|PYTHONSTARTUP|RUBYOPT|PERL5OPT|GIT_SSH_COMMAND|GIT_EXEC_PATH|BASH_ENV|ENV|PROMPT_COMMAND|ZDOTDIR)\s*=/i,
+  // Hidden dotfile wildcard reads (`cat .e*`, `Get-Content .e*`, `cat .*`) that bypass literal .env checks
+  /\b(?:cat|head|tail|more|less|type|Get-Content|gc)\b[^\n]*(?:^|[\s"'=\\/])\.(?:e|s|a|g|n|c|\*|\?|\[)[^\s"']*[*?[\]]/i,
+  // git hook/command hijacking (`git config core.hooksPath`, `git -c core.hooksPath=...`, `core.fsmonitor`, `core.sshCommand`)
+  /\bgit\b[^\n]*(?:\bconfig\b|\s-c\s+)[^\n]*\bcore\.(?:hooksPath|fsmonitor|sshCommand)\b/i,
   // git push --force / -f / +refspec even with global flags like `git -C . --no-pager push -f`
   /\bgit\b[^\n]*\bpush\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b|\s\+[^\s]+)/i,
   /\bgit\b[^\n]*\breset\s+--hard\b/i,
   /\b(?:DROP\s+DATABASE|DROP\s+SCHEMA|TRUNCATE\s+TABLE)\b/i,
-  /\b(?:mkfs|dd\s+if=|format\s+[a-z]:|diskpart|bcdedit|shutdown|reboot)\b/i,
+  /\b(?:mkfs|dd\s+if=|diskpart|bcdedit|shutdown|reboot)\b/i,
   /\bcurl\b[^\n]*\|\s*(?:sh|bash|pwsh|powershell|iex)\b/i,
   /\birm\b[^\n]*\|\s*iex\b/i,
 ];
 
 const SELF_PROTECTED_COMMAND_RE =
-  /(?:^|[\s"'=\\/])(?:\.gemini[\\/]config[\\/]hooks\.json|(?:\.agents|\.agent|_agents|_agent)[\\/]hooks\.json|\.git[\\/](?:config|hooks(?:[\\/]|$)))/i;
+  /(?:^|[\s"'=\\/:])(?:\.gemini[\\/]config[\\/]hooks\.json|(?:\.agents|\.agent|_agents|_agent)[\\/]hooks\.json|\.git[\\/](?:config|hooks(?:[\\/]|$)))/i;
 
 const SSRF_BLOCKED_URL_RE =
   /https?:\/\/(?:[^/\s]*@)?(?:\[?fd00:ec2::254\]?|169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal|metadata\.goog)(?:[:/]|$)/i;
@@ -209,6 +218,10 @@ function expandLeadingHome(rawPath, home = homedir()) {
   return s;
 }
 
+function realpathNative(p) {
+  return typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
+}
+
 /**
  * Walks up ancestor directories until an existing path (or dangling symlink) is found,
  * resolves its realpath (defeating new-file creation through a workspace symlink pointing
@@ -218,7 +231,7 @@ function normalizeCandidatePath(rawPath, cwd, depth = 0, home = homedir()) {
   const cleaned = stripWindowsTrailingDotsSpaces(expandLeadingHome(rawPath, home));
   const abs = resolve(cwd, cleaned);
   if (existsSync(abs)) {
-    try { return realpathSync(abs); } catch {}
+    try { return realpathNative(abs); } catch {}
     return abs;
   }
   const missingTail = [];
@@ -229,7 +242,7 @@ function normalizeCandidatePath(rawPath, cwd, depth = 0, home = homedir()) {
         const st = lstatSync(cursor);
         if (st.isSymbolicLink()) {
           const linkTarget = resolve(dirname(cursor), readlinkSync(cursor));
-          const resolvedTarget = normalizeCandidatePath(linkTarget, dirname(cursor), depth + 1);
+          const resolvedTarget = normalizeCandidatePath(linkTarget, dirname(cursor), depth + 1, home);
           return missingTail.length > 0 ? join(resolvedTarget, ...missingTail) : resolvedTarget;
         }
       } catch {
@@ -242,7 +255,7 @@ function normalizeCandidatePath(rawPath, cwd, depth = 0, home = homedir()) {
     cursor = parent;
     if (existsSync(cursor)) {
       try {
-        return join(realpathSync(cursor), ...missingTail);
+        return join(realpathNative(cursor), ...missingTail);
       } catch {
         break;
       }
@@ -275,7 +288,7 @@ function isInsideAnyWorkspace(targetPath, workspaceRoots) {
   if (!targetPath || workspaceRoots.length === 0) return false;
   for (const root of workspaceRoots) {
     try {
-      const realRoot = existsSync(root) ? realpathSync(resolve(root)) : resolve(root);
+      const realRoot = existsSync(root) ? realpathNative(resolve(root)) : resolve(root);
       const absTarget = normalizeCandidatePath(targetPath, realRoot);
       const rel = process.platform === "win32"
         ? relative(realRoot.toLowerCase(), absTarget.toLowerCase())
@@ -412,6 +425,25 @@ const PATH_BOUNDED_READ_COMMANDS = new Set([
 const SEARCH_READ_COMMANDS = new Set(["rg", "ripgrep", "select-string"]);
 const NUMERIC_FLAG_TAKES_VALUE = new Set(["-n", "-c", "--lines", "--bytes", "-totalcount", "-tail", "-first", "-last", "-head", "-readcount"]);
 
+const CONTENT_READ_COMMANDS = new Set(["cat", "head", "tail", "wc", "get-content", "type"]);
+const GLOB_CHAR_RE = /[*?[\]]/;
+const DOTFILE_GLOB_RE = /(?:^|[\\/])\.(?:e|s|a|g|n|c|\*|\?|\[)/i;
+
+function checkContentReadGlob(lowerHead, rawTok) {
+  if (!CONTENT_READ_COMMANDS.has(lowerHead)) return null;
+  if (!GLOB_CHAR_RE.test(rawTok)) return null;
+  if (DOTFILE_GLOB_RE.test(rawTok)) {
+    return {
+      decision: "deny",
+      reason: `Blocked wildcard read matching hidden/sensitive dotfiles (${rawTok}) by agy-fixpack L0 policy.`,
+    };
+  }
+  return {
+    decision: "ask",
+    reason: `Wildcard/glob file read (${rawTok}) requires review.`,
+  };
+}
+
 function checkReadCommandPathArgs(head, tokens, workspaceRoots, primaryCwd, home) {
   const lowerHead = head.toLowerCase();
   const isBounded = PATH_BOUNDED_READ_COMMANDS.has(lowerHead);
@@ -433,6 +465,8 @@ function checkReadCommandPathArgs(head, tokens, workspaceRoots, primaryCwd, home
         const val = tokens[i + 1];
         if (val) {
           i += 1;
+          const globCheck = checkContentReadGlob(lowerHead, val);
+          if (globCheck) return globCheck;
           const expanded = expandLeadingHome(val, home);
           if (isSensitivePath(expanded, primaryCwd)) {
             return { decision: "deny", reason: `Blocked access to sensitive path (${val}) by agy-fixpack L0 policy.` };
@@ -456,6 +490,8 @@ function checkReadCommandPathArgs(head, tokens, workspaceRoots, primaryCwd, home
         const flagName = tok.slice(0, eqIdx).toLowerCase();
         const flagVal = tok.slice(eqIdx + 1);
         if (flagName === "--path" || flagName === "-path" || flagName === "--file" || flagName === "-f") {
+          const globCheck = checkContentReadGlob(lowerHead, flagVal);
+          if (globCheck) return globCheck;
           const expanded = expandLeadingHome(flagVal, home);
           if (isSensitivePath(expanded, primaryCwd)) {
             return { decision: "deny", reason: `Blocked access to sensitive path (${flagVal}) by agy-fixpack L0 policy.` };
@@ -473,6 +509,9 @@ function checkReadCommandPathArgs(head, tokens, workspaceRoots, primaryCwd, home
       searchPatternSeen = true;
       continue;
     }
+
+    const globCheck = checkContentReadGlob(lowerHead, tok);
+    if (globCheck) return globCheck;
 
     const expanded = expandLeadingHome(tok, home);
     if (isSensitivePath(expanded, primaryCwd)) {
@@ -677,17 +716,28 @@ function collectPathCandidates(input) {
 function canonicalDir(dirPath) {
   const abs = resolve(dirPath);
   if (existsSync(abs)) {
-    try { return realpathSync(abs); } catch {}
+    try { return realpathNative(abs); } catch {}
   }
   const parent = dirname(abs);
   if (parent !== abs && existsSync(parent)) {
-    try { return join(realpathSync(parent), basename(abs)); } catch {}
+    try { return join(realpathNative(parent), basename(abs)); } catch {}
   }
   return abs;
 }
 
 function resolvePluginDir(stateDir) {
-  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  let clean = String(stateDir).replace(/[\\/]+$/, "");
+  try {
+    if (existsSync(clean)) {
+      clean = (typeof realpathSync.native === "function" ? realpathSync.native(clean) : realpathSync(clean)).replace(/[\\/]+$/, "");
+    } else {
+      const parent = dirname(clean);
+      if (parent && parent !== clean && existsSync(parent)) {
+        const realParent = typeof realpathSync.native === "function" ? realpathSync.native(parent) : realpathSync(parent);
+        clean = join(realParent, basename(clean));
+      }
+    }
+  } catch {}
   return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 

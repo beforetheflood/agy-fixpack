@@ -104,9 +104,10 @@ function isRealFailureLine(line) {
   return FAILURE_LINE_RE.test(scrubbed);
 }
 
-function extractFailureDigest(cleanText) {
+function extractFailureDigest(cleanText, maxBytes = MAX_FILTERED_OUTPUT_BYTES) {
   const lines = cleanText.split("\n");
   const important = [];
+  const failureOnly = [];
   let failCount = 0;
   let suppressedPass = 0;
   let lastAdded = -1;
@@ -114,6 +115,7 @@ function extractFailureDigest(cleanText) {
   for (let i = 0; i < lines.length; i += 1) {
     if (isRealFailureLine(lines[i])) {
       failCount += 1;
+      failureOnly.push(`${i + 1}: ${lines[i]}`);
       const start = Math.max(lastAdded + 1, i - 1);
       const end = Math.min(lines.length - 1, i + 3);
       if (start > lastAdded + 1 && important.length > 0) important.push("---");
@@ -127,6 +129,12 @@ function extractFailureDigest(cleanText) {
   }
 
   if (failCount === 0) return null;
+  // Tight caps (e.g. capBytes=512..1024): prioritize the exact failure lines first so FATAL/ERROR lines are never sliced out
+  if (maxBytes <= 1024) {
+    const shortHeader = `[agy-fixpack: ${lines.length}L, ${failCount} fail]`;
+    const tailCompact = lines.slice(-3).join("\n");
+    return `${shortHeader}\n${failureOnly.slice(0, 12).join("\n")}\n[tail]\n${tailCompact}`;
+  }
   const tail = lines.slice(-20).join("\n");
   const header = `[agy-fixpack filtered: ${lines.length} lines, ${failCount} failure match(es), ${suppressedPass} pass line(s) collapsed]`;
   return `${header}\n${important.slice(0, 120).join("\n")}\n[tail]\n${tail}`;
@@ -134,7 +142,7 @@ function extractFailureDigest(cleanText) {
 
 /**
  * Normalizes ANSI/CR spinners, extracts failure digests when present, and folds oversized
- * payloads with newline-aligned 38% head / 62% tail UTF-8 slicing strictly `<= maxBytes`.
+ * payloads with newline-aligned head/tail UTF-8 slicing strictly `<= maxBytes`.
  */
 export function compressCliOutput(rawText, maxBytes = MAX_FILTERED_OUTPUT_BYTES) {
   if (typeof rawText !== "string") return { trimmed: false, text: "" };
@@ -142,7 +150,7 @@ export function compressCliOutput(rawText, maxBytes = MAX_FILTERED_OUTPUT_BYTES)
   const byteLen = Buffer.byteLength(clean, "utf8");
   if (byteLen <= maxBytes) return { trimmed: false, text: clean };
 
-  const digest = extractFailureDigest(clean);
+  const digest = extractFailureDigest(clean, maxBytes);
   let candidate = digest ?? clean;
   if (Buffer.byteLength(candidate, "utf8") > maxBytes) {
     const banner = `\n... [agy-fixpack trimmed ${byteLen - maxBytes}B; cap ${maxBytes}B] ...\n`;
@@ -151,7 +159,9 @@ export function compressCliOutput(rawText, maxBytes = MAX_FILTERED_OUTPUT_BYTES)
     if (avail === 0) {
       candidate = sliceUtf8Head(candidate, maxBytes);
     } else {
-      const headBudget = Math.floor(avail * 0.38);
+      // Failure digests keep their failure lines at the top, so favor head (65%) when a failure digest overflows a tight cap
+      const headRatio = digest ? 0.65 : 0.38;
+      const headBudget = Math.floor(avail * headRatio);
       const tailBudget = avail - headBudget;
       const head = snapHeadToNewline(sliceUtf8Head(candidate, headBudget), headBudget);
       const tail = snapTailToNewline(sliceUtf8Tail(candidate, tailBudget), tailBudget);
