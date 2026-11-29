@@ -314,6 +314,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     moduleB: normalizedSelections.moduleB,
     outputCapBytes,
     moduleD: normalizedSelections.moduleD,
+    llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
     stopGuard: normalizedSelections.moduleE.stopTestGate,
     warnTokens: currentCfg.subagent.warnTokens,
     hardLimitTokens: currentCfg.subagent.hardLimitTokens,
@@ -733,9 +734,19 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 1,
       enabled: selections.moduleD !== "unchanged",
       installed: selections.moduleD === "unchanged" ? false : hooks.autoApproveInstalled,
-      summaryEn: `Unattended PreToolUse permission gate (mode=${selections.moduleD})`,
-      summaryZh: `无人值守工具权限审批守卫 (模式=${selections.moduleD})`,
-      config: { mode: selections.moduleD },
+      summaryEn: `Unattended PreToolUse permission gate (mode=${selections.moduleD}, llmJudge=${cfg.autoApproveJudge.enabled ? cfg.autoApproveJudge.model : "off"})`,
+      summaryZh: `无人值守工具权限审批守卫 (模式=${selections.moduleD}, 灰区LLM裁判=${cfg.autoApproveJudge.enabled ? cfg.autoApproveJudge.model : "关"})`,
+      config: {
+        mode: selections.moduleD,
+        llmJudge: cfg.autoApproveJudge.enabled,
+        judgeBaseUrl: cfg.autoApproveJudge.baseUrl,
+        judgeModel: cfg.autoApproveJudge.model,
+        judgeApiKeyEnv: cfg.autoApproveJudge.apiKeyEnv,
+        judgeReasoningEffort: cfg.autoApproveJudge.reasoningEffort,
+        judgeFallback: cfg.autoApproveJudge.fallback,
+        judgeTimeoutMs: cfg.autoApproveJudge.timeoutMs,
+        judgeCacheTtlSec: cfg.autoApproveJudge.cacheTtlSec,
+      },
     },
     {
       id: "rules",
@@ -1054,10 +1065,39 @@ export function configureFeature(
         break;
       }
       case "auto-approve": {
+        const judgeCur = cfgPatch.autoApproveJudge ?? ctx.cfg.autoApproveJudge;
         if (k === "mode") {
           const val = String(rawVal);
           if (!VALID_MODULE_D.has(val as ModuleDChoice)) errors.push(`Invalid auto-approve mode '${val}'`);
           else next.moduleD = val as ModuleDChoice;
+        } else if (k === "llmJudge" || k === "judgeEnabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else cfgPatch.autoApproveJudge = { ...judgeCur, enabled: b };
+        } else if (k === "judgeBaseUrl") {
+          const val = String(rawVal).trim();
+          if (val && !/^https?:\/\//i.test(val)) errors.push("judgeBaseUrl must start with http:// or https://");
+          else cfgPatch.autoApproveJudge = { ...judgeCur, baseUrl: val };
+        } else if (k === "judgeModel") {
+          const val = String(rawVal).trim();
+          if (!val) errors.push("judgeModel cannot be empty");
+          else cfgPatch.autoApproveJudge = { ...judgeCur, model: val };
+        } else if (k === "judgeApiKeyEnv") {
+          cfgPatch.autoApproveJudge = { ...judgeCur, apiKeyEnv: String(rawVal).trim() };
+        } else if (k === "judgeReasoningEffort") {
+          cfgPatch.autoApproveJudge = { ...judgeCur, reasoningEffort: String(rawVal).trim() };
+        } else if (k === "judgeFallback") {
+          const val = String(rawVal).trim().toLowerCase();
+          if (val !== "ask" && val !== "deny") errors.push("judgeFallback must be 'ask' or 'deny'");
+          else cfgPatch.autoApproveJudge = { ...judgeCur, fallback: val };
+        } else if (k === "judgeTimeoutMs") {
+          const n = parsePositiveInt(rawVal);
+          if (!n || n < 1_000 || n > 30_000) errors.push("judgeTimeoutMs must be between 1000 and 30000");
+          else cfgPatch.autoApproveJudge = { ...judgeCur, timeoutMs: n };
+        } else if (k === "judgeCacheTtlSec") {
+          const n = Number(String(rawVal).trim());
+          if (!Number.isFinite(n) || n < 0 || n > 86_400) errors.push("judgeCacheTtlSec must be between 0 and 86400");
+          else cfgPatch.autoApproveJudge = { ...judgeCur, cacheTtlSec: Math.floor(n) };
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }

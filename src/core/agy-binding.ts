@@ -230,6 +230,7 @@ export interface InstallHooksOptions {
   moduleB?: ModuleBChoice;
   outputCapBytes?: number;
   moduleD?: ModuleDChoice;
+  llmJudgeEnabled?: boolean;
   stopGuard?: boolean;
   warnTokens?: number;
   hardLimitTokens?: number;
@@ -311,7 +312,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
             {
               type: "command",
               command: `node ${quoteShellArg(script)} --mode ${mode} --state-dir ${quoteShellArg(stateDir)}`,
-              timeout: 5,
+              timeout: opts.llmJudgeEnabled ? 12 : 5,
             },
           ],
         },

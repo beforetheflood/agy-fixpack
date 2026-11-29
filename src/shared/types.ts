@@ -76,6 +76,26 @@ export interface AgyFixpackStatusLineConfig {
   showTier2Status: boolean;
 }
 
+export type AutoApproveJudgeFallback = "ask" | "deny";
+
+export interface AgyFixpackAutoApproveJudgeConfig {
+  enabled: boolean;
+  /** OpenAI-compatible API base URL (e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1). */
+  baseUrl: string;
+  /** Environment variable holding the bearer API key (optional for local gateways/Ollama). */
+  apiKeyEnv: string;
+  /** Lightweight fast model ID used for grey-zone permission auditing. */
+  model: string;
+  /** Optional reasoning_effort hint (e.g. "none" for non-thinking low-latency classification). */
+  reasoningEffort: string;
+  /** Fail-closed fallback on ask/medium/timeout/error: "ask" (prompt user) or "deny" (strict unattended). */
+  fallback: AutoApproveJudgeFallback;
+  /** Per-request network timeout in ms; default 8_000. */
+  timeoutMs: number;
+  /** Session-scoped cache TTL for approved low-risk grey-zone verdicts (seconds); default 600. */
+  cacheTtlSec: number;
+}
+
 export interface AgyFixpackConfig {
   /** Customizable context cap in tokens (100k-450k); default 400_000. */
   contextCap: number;
@@ -92,6 +112,7 @@ export interface AgyFixpackConfig {
   keepalive: AgyFixpackKeepaliveConfig;
   subagent: AgyFixpackSubagentConfig;
   statusline: AgyFixpackStatusLineConfig;
+  autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
 }
 
 export interface PaneSegment {
@@ -342,6 +363,17 @@ export const DEFAULT_STATUSLINE_CONFIG: AgyFixpackStatusLineConfig = {
   showTier2Status: true,
 };
 
+export const DEFAULT_AUTO_APPROVE_JUDGE_CONFIG: AgyFixpackAutoApproveJudgeConfig = {
+  enabled: false,
+  baseUrl: "",
+  apiKeyEnv: "OPENAI_API_KEY",
+  model: "gpt-4o-mini",
+  reasoningEffort: "none",
+  fallback: "ask",
+  timeoutMs: 8_000,
+  cacheTtlSec: 600,
+};
+
 export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   contextCap: CONTEXT_CAP_DEFAULT_TOKENS,
   precomputeLead: 60_000,
@@ -370,6 +402,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
     hardLimitTokens: CONTEXT_CAP_DEFAULT_TOKENS,
   },
   statusline: { ...DEFAULT_STATUSLINE_CONFIG },
+  autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },
 };
 
 export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {

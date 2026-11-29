@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import {
   clampContextCap,
   DEFAULT_AGY_FIXPACK_CONFIG,
+  DEFAULT_AUTO_APPROVE_JUDGE_CONFIG,
   DEFAULT_STATUSLINE_CONFIG,
   type AgyFixpackConfig,
   type AgyFixpackPaneRuntime,
@@ -190,6 +191,44 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
       showDailyStats: typeof sl?.showDailyStats === "boolean" ? sl.showDailyStats : DEFAULT_STATUSLINE_CONFIG.showDailyStats,
       showQuota: typeof sl?.showQuota === "boolean" ? sl.showQuota : DEFAULT_STATUSLINE_CONFIG.showQuota,
       showTier2Status: typeof sl?.showTier2Status === "boolean" ? sl.showTier2Status : DEFAULT_STATUSLINE_CONFIG.showTier2Status,
+    },
+    autoApproveJudge: {
+      enabled:
+        typeof partial.autoApproveJudge?.enabled === "boolean"
+          ? partial.autoApproveJudge.enabled
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.enabled,
+      baseUrl:
+        typeof partial.autoApproveJudge?.baseUrl === "string"
+          ? partial.autoApproveJudge.baseUrl.trim()
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.baseUrl,
+      apiKeyEnv:
+        typeof partial.autoApproveJudge?.apiKeyEnv === "string"
+          ? partial.autoApproveJudge.apiKeyEnv.trim()
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.apiKeyEnv,
+      model:
+        typeof partial.autoApproveJudge?.model === "string" && partial.autoApproveJudge.model.trim()
+          ? partial.autoApproveJudge.model.trim()
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.model,
+      reasoningEffort:
+        typeof partial.autoApproveJudge?.reasoningEffort === "string"
+          ? partial.autoApproveJudge.reasoningEffort.trim()
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.reasoningEffort,
+      fallback:
+        partial.autoApproveJudge?.fallback === "deny"
+          ? "deny"
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.fallback,
+      timeoutMs:
+        typeof partial.autoApproveJudge?.timeoutMs === "number" &&
+        Number.isFinite(partial.autoApproveJudge.timeoutMs) &&
+        partial.autoApproveJudge.timeoutMs >= 1_000
+          ? Math.min(30_000, Math.floor(partial.autoApproveJudge.timeoutMs))
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.timeoutMs,
+      cacheTtlSec:
+        typeof partial.autoApproveJudge?.cacheTtlSec === "number" &&
+        Number.isFinite(partial.autoApproveJudge.cacheTtlSec) &&
+        partial.autoApproveJudge.cacheTtlSec >= 0
+          ? Math.min(86_400, Math.floor(partial.autoApproveJudge.cacheTtlSec))
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.cacheTtlSec,
     },
   };
 }

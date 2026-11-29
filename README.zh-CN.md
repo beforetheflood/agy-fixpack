@@ -99,7 +99,7 @@ G4 Hydrogen (M) · ███░░░ 184k/400k (46%) · 88% cache · 5h 78%
 
 ### 1. Tier 1 — 纯官方扩展点（零后台守护进程）
 - **7.9 KB 透明输出精简**：通过前置 Hook 透明包裹高噪命令行，自动去除 ANSI / 进度条刷屏、保留报错上下文与原始退出码，在日志超过 10 KB 落盘之前直接内联返回，且首轮 **0 额外工具 Schema 占用**。
-- **三层智能审批门禁**：每次工具调用都经过毫秒级本地判定——**第 1 层**硬性拦截敏感凭据（`.env`、`~/.ssh`）、软链接/挂载点逃逸、云元数据地址与破坏性命令；**第 2 层**自动放行工作区安全读写与测试验证命令；**第 3 层**将灰区操作交还给 `agy` 原生审批弹窗。
+- **三层智能审批门禁（+ 可选 Layer 2.5 灰区 LLM 裁判）**：每次工具调用都经过毫秒级本地判定——**第 1 层**硬性拦截敏感凭据（`.env`、`~/.ssh`）、软链接/挂载点逃逸、云元数据地址与破坏性命令（不可被模型推翻）；**第 2 层**自动放行工作区安全读写与测试验证命令；**第 2.5 层（可选，默认关闭）**对落入灰区的调用启用**屏蔽推理与工具输出**的轻量 LLM 安全裁判（参考 Claude Code Auto Mode 思路：仅传入真实用户意图 + 工作区信息 + 待审调用，带会话缓存，任何中高风险或超时一律 Fail-Closed 退回 `ask` 或 `deny`）；**第 3 层**将剩余灰区操作交还给 `agy` 原生审批弹窗。
 - **自适应状态栏**：接入 `agy` 官方 `statusLine` 机制，每 ~300 ms 接收实时状态与额度 JSON，在本地按会话单调增量累计今日用量与 TPS（不重复计数），并随终端列宽自动折叠。
 - **护栏与工程规则**：在独立规则文件中加入极简 1 行阶段播报（保持工具默认折叠不刷屏），同时通过生命周期 Hook 对子代理执行 `340k` 提醒 / `400k` 熔断，并在收尾无进展时自动打破死循环。
 
@@ -197,7 +197,7 @@ agy-fixpack feature uninstall <功能ID>
 | :--- | :---: | :---: | :--- |
 | `statusline` | T1 | 开启 | `preset=compact\|balanced\|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status` |
 | `output-filter` | T1 | 开启 | `mode=builtin-output-cap\|agy-fast\|agy-dart\|none`、`capBytes=7900`（`1024–65536`） |
-| `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged` |
+| `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`，可选灰区裁判：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec` |
 | `rules` | T1 | 开启 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`subagentIsolation`、`narrateProgress` |
 | `subagent-guard` | T1 | 开启 | `enabled=true\|false`、`warnTokens=340000`、`hardLimitTokens=400000`（`<=450000`） |
 | `stop-guard` | T1 | 可选 | `enabled=true\|false`（最多 3 次重试 + 无代码进展自动放行） |

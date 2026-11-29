@@ -99,7 +99,7 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 
 ### 1. Tier 1 — Official Extension Points Only (Zero Daemon)
 - **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook wraps noisy shell commands on the fly, strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code intact, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0.
-- **3-Layer Permission Gate**: Every tool call passes through a fast local check: **Layer 1** hard-denies sensitive credentials (`.env`, `~/.ssh`), symlink/junction escapes, cloud metadata URLs, and destructive commands; **Layer 2** auto-approves safe workspace reads and verification commands; **Layer 3** defers grey-zone actions to Antigravity's native prompt.
+- **3-Layer Permission Gate (+ Optional Layer 2.5 LLM Judge)**: Every tool call passes through a fast local check: **Layer 1** hard-denies sensitive credentials (`.env`, `~/.ssh`), symlink/junction escapes, cloud metadata URLs, and destructive commands (un-overridable); **Layer 2** auto-approves safe workspace reads and verification commands; **Layer 2.5 (optional, off by default)** evaluates grey-zone actions with a fast, **reasoning-blind & output-blind** LLM classifier (modeled on Claude Code Auto Mode: fed only genuine user prompts + workspace metadata + the single pending call, cached per session, strictly fail-closed to `ask` or `deny`); **Layer 3** defers remaining grey-zone actions to Antigravity's native prompt.
 - **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token/quota JSON every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
 - **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while lifecycle hooks warn subagents at `340k`, halt them at `400k`, and break infinite completion retries.
 
@@ -198,7 +198,7 @@ agy-fixpack feature uninstall <featureId>
 | :--- | :---: | :---: | :--- |
 | `statusline` | T1 | Enabled | `preset=compact\|balanced\|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status` |
 | `output-filter` | T1 | Enabled | `mode=builtin-output-cap\|agy-fast\|agy-dart\|none`, `capBytes=7900` (`1024–65536`) |
-| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged` |
+| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional Layer-2.5 judge: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec` |
 | `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `subagentIsolation`, `narrateProgress` |
 | `subagent-guard` | T1 | Enabled | `enabled=true\|false`, `warnTokens=340000`, `hardLimitTokens=400000` (`<=450000`) |
 | `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |

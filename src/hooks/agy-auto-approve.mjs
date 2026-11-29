@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { decodeBase64UrlCommand } from "./cli-filter.mjs";
+import { evaluateGreyZoneWithLlm, loadJudgeConfig } from "./agy-llm-judge.mjs";
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -679,6 +680,34 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
   return { decision: "ask", reason: "Grey-zone tool use deferred to user/default policy" };
 }
 
+/**
+ * Full 3.5-layer evaluation:
+ * - Layer 1 (hard-deny) and Layer 2 (safe-allow) always execute synchronously in 0ms.
+ * - Layer 2.5 (optional reasoning-blind LLM judge) runs ONLY when Layer 1/2 return `ask`
+ *   AND `autoApproveJudge.enabled` is true. Layer 1 deny can NEVER be overridden by the LLM.
+ */
+export async function evaluateToolUseWithJudge(payload, mode = DEFAULT_MODE, opts = {}) {
+  const syncResult = evaluateToolUse(payload, mode, opts);
+  if (syncResult.decision !== "ask") {
+    return syncResult;
+  }
+  const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
+  const judgeConfig = opts.judgeConfig ?? loadJudgeConfig(stateDir, opts.env ?? process.env);
+  if (!judgeConfig?.enabled) {
+    return syncResult;
+  }
+  const judged = await evaluateGreyZoneWithLlm(payload, judgeConfig, {
+    stateDir,
+    home: opts.home,
+    env: opts.env,
+    fetchImpl: opts.fetchImpl,
+    transcriptPath: opts.transcriptPath,
+    platform: opts.platform,
+    now: opts.now,
+  });
+  return { decision: judged.decision, reason: judged.reason };
+}
+
 function isMainModule() {
   if (!process.argv[1]) return false;
   const target = pathToFileURL(resolve(process.argv[1])).href;
@@ -704,7 +733,7 @@ async function main() {
   } catch {
     // ignore
   }
-  const result = evaluateToolUse(payload);
+  const result = await evaluateToolUseWithJudge(payload);
   process.stdout.write(JSON.stringify(result) + "\n");
 }
 
