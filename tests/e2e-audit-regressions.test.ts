@@ -625,4 +625,121 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it("Release-readiness regressions (U1/F1/F2/S3): --help is read-only, corrupt settings.json aborts preflight atomically, output-filter/summarizer CLI args match docs, and judge cache/timeout scale cleanly", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "agy-fp-rel-"));
+    const tmpProj = join(tmpHome, "proj");
+    mkdirSync(tmpProj, { recursive: true });
+    try {
+      const isoEnv: Record<string, string | undefined> = {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        AGY_FIXPACK_STATE_DIR: undefined,
+        OVIS_STATE_DIR: undefined,
+      };
+      const runCli = (args: string[]) =>
+        spawnSync(process.execPath, ["run", CLI_ENTRY, ...args], {
+          encoding: "utf8",
+          env: isoEnv as NodeJS.ProcessEnv,
+          timeout: 15_000,
+        });
+
+      // U1: setup --help and non-TTY bare setup MUST NOT install anything!
+      const helpSetup = runCli(["setup", "--help"]);
+      expect(helpSetup.status).toBe(0);
+      expect(existsSync(agyHooksFilePath(tmpHome))).toBe(false);
+
+      const bareNonTty = runCli(["setup", "--cwd", tmpProj]);
+      expect(bareNonTty.status).toBe(1);
+      expect(existsSync(agyHooksFilePath(tmpHome))).toBe(false);
+
+      const unknownFlag = runCli(["setup", "--bogus"]);
+      expect(unknownFlag.status).toBe(1);
+      expect(existsSync(agyHooksFilePath(tmpHome))).toBe(false);
+
+      // F1: Corrupt settings.json MUST fail preflight BEFORE writing hooks.json or rules!
+      const settingsPath = agySettingsFilePath(tmpHome);
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      writeFileSync(settingsPath, "{ broken settings json", "utf8");
+      const failedSetup = runCli(["setup", "--preset", "unattended", "--yes", "--cwd", tmpProj]);
+      expect(failedSetup.status).toBe(1);
+      expect(existsSync(agyHooksFilePath(tmpHome))).toBe(false);
+      expect(existsSync(join(tmpHome, ".gemini", "config", "rules", "agy-fixpack.md"))).toBe(false);
+
+      // Fix settings.json -> install cleanly -> uninstall --help MUST NOT uninstall!
+      writeFileSync(settingsPath, "{}\n", "utf8");
+      expect(runCli(["setup", "--preset", "unattended", "--yes", "--cwd", tmpProj]).status).toBe(0);
+      expect(existsSync(agyHooksFilePath(tmpHome))).toBe(true);
+
+      const helpUninstall = runCli(["uninstall", "--help"]);
+      expect(helpUninstall.status).toBe(0);
+      expect(existsSync(agyHooksFilePath(tmpHome))).toBe(true);
+
+      // F2: output-filter accepts `enabled` & `capBytes=512`, compaction accepts openai-compatible API keys
+      expect(runCli(["feature", "config", "output-filter", "--set", "enabled=true", "--set", "capBytes=512"]).status).toBe(0);
+      expect(
+        runCli([
+          "feature",
+          "config",
+          "compaction",
+          "--set",
+          "summarizerMode=openai-compatible",
+          "--set",
+          "summarizerApiBaseUrl=http://127.0.0.1:8000/v1",
+          "--set",
+          "summarizerApiModel=fast-sum",
+          "--set",
+          "summarizerApiKeyEnv=SUM_KEY",
+        ]).status,
+      ).toBe(0);
+
+      // S3: judgeTimeoutMs=20000 scales hooks.json timeout to 24s
+      expect(runCli(["feature", "config", "auto-approve", "--set", "llmJudge=true", "--set", "judgeTimeoutMs=20000"]).status).toBe(0);
+      const hooksNow = JSON.parse(readFileSync(agyHooksFilePath(tmpHome), "utf8"));
+      expect(hooksNow["agy-fixpack-auto-approve"].PreToolUse[0].hooks[0].timeout).toBe(24);
+
+      const defaultStateDir = defaultAgyFixpackStateDir(tmpHome);
+      const cfg = JSON.parse(readFileSync(join(defaultStateDir, "config.json"), "utf8"));
+      expect(cfg.summarizer.backend).toBe("openai-compatible");
+      expect(cfg.summarizer.apiBaseUrl).toBe("http://127.0.0.1:8000/v1");
+      expect(cfg.summarizer.apiModel).toBe("fast-sum");
+      expect(cfg.summarizer.apiKeyEnv).toBe("SUM_KEY");
+
+      // S3: Cache key hashes FULL un-truncated args (differing past 2000 chars MUST NOT collide)
+      let calls = 0;
+      const padding = "x".repeat(2100);
+      const judgeCfg = {
+        enabled: true,
+        baseUrl: "http://127.0.0.1:9999/v1",
+        model: "m",
+        apiKeyEnv: "",
+        reasoningEffort: "none",
+        timeoutMs: 3000,
+        fallback: "ask" as const,
+        cacheTtlSec: 600,
+      };
+      const fakeFetch = async () => {
+        calls += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ message: { content: '{"decision":"allow","risk":"low","reason":"ok"}' } }] }),
+        };
+      };
+      await evaluateGreyZoneWithLlm(
+        { conversationId: "c-big", cwd: tmpProj, toolCall: { name: "run_command", args: { CommandLine: `echo ${padding} A` } } },
+        judgeCfg,
+        { stateDir: defaultStateDir, fetchImpl: fakeFetch },
+      );
+      await evaluateGreyZoneWithLlm(
+        { conversationId: "c-big", cwd: tmpProj, toolCall: { name: "run_command", args: { CommandLine: `echo ${padding} B` } } },
+        judgeCfg,
+        { stateDir: defaultStateDir, fetchImpl: fakeFetch },
+      );
+      expect(calls).toBe(2);
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

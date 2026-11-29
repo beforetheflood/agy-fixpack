@@ -13,8 +13,72 @@ function parseArg(argv: readonly string[], flag: string): string | undefined {
   return argv[idx + 1];
 }
 
+function printHelp(lang: "en" | "zh"): void {
+  console.log(
+    tr(
+      lang,
+      `Usage: agy-fixpack uninstall [options]
+
+Cleanly removes agy-fixpack hooks, managed rules, statusLine, PATH shim, and stops the background daemon.
+
+Options:
+  --feature <id>     Uninstall/disable a single feature instead of full uninstall
+  --home <dir>       Target home directory (default: OS home)
+  --cwd, --project   Target project directory (for project rules / AGENTS.md)
+  --state-dir <dir>  Target state directory
+  --shim-dir <dir>   Custom agy PATH shim directory
+  --lang <en|zh>     CLI language
+  --json             JSON output
+  --help, -h         Show this help and exit without modifying any files`,
+      `用法: agy-fixpack uninstall [选项]
+
+干净移除 agy-fixpack 的 Hook、受管规则、状态栏、PATH 包装器并停止后台守护进程。
+
+选项:
+  --feature <ID>     仅停用/卸载指定功能，而非完整卸载
+  --home <目录>      指定 Home 目录（默认系统 Home）
+  --cwd, --project   指定项目目录（用于清理项目规则 / AGENTS.md）
+  --state-dir <目录> 指定状态目录
+  --shim-dir <目录>  指定 agy PATH 包装器目录
+  --lang <en|zh>     界面语言
+  --json             输出 JSON
+  --help, -h         仅显示帮助信息，绝不修改任何文件`,
+    ),
+  );
+}
+
+const UNINSTALL_VALUE_FLAGS = new Set(["--feature", "--home", "--cwd", "--project", "--state-dir", "--shim-dir", "--lang"]);
+const UNINSTALL_BOOL_FLAGS = new Set(["--json", "--yes", "-y", "--help", "-h"]);
+
+function validateUninstallArgs(argv: readonly string[], lang: "en" | "zh"): string | null {
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (UNINSTALL_BOOL_FLAGS.has(a)) continue;
+    if (UNINSTALL_VALUE_FLAGS.has(a)) {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        return tr(lang, `Missing value for option "${a}".`, `选项 "${a}" 缺少参数值。`);
+      }
+      i += 1;
+      continue;
+    }
+    return tr(lang, `Unknown option "${a}". Run \`agy-fixpack uninstall --help\`.`, `未知参数 "${a}"，请运行 \`agy-fixpack uninstall --help\` 查看用法。`);
+  }
+  return null;
+}
+
 export async function runUninstallCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const lang = detectCliLang(argv);
+  if (argv.includes("--help") || argv.includes("-h")) {
+    printHelp(lang);
+    return 0;
+  }
+  const argErr = validateUninstallArgs(argv, lang);
+  if (argErr) {
+    console.error(argErr);
+    return 1;
+  }
+
   const jsonMode = argv.includes("--json");
   const featureId = parseArg(argv, "--feature");
   const home = parseArg(argv, "--home");

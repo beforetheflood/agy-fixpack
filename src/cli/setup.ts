@@ -16,6 +16,60 @@ function parseArg(argv: readonly string[], flag: string): string | undefined {
   return argv[idx + 1];
 }
 
+function printHelp(lang: CliLang): void {
+  console.log(
+    tr(
+      lang,
+      `Usage: agy-fixpack setup [options]
+
+Interactive GUI-like TUI configurator (when run in a TTY) or non-interactive preset install.
+
+Options:
+  --preset <name>    Non-interactive preset: unattended | tier1-only | minimal
+  --yes, -y          Confirm non-interactive install (defaults to preset "unattended")
+  --home <dir>       Target home directory (default: OS home)
+  --cwd, --project   Target project directory (default: current working directory)
+  --state-dir <dir>  Target state directory (default: ~/.local/state/agy-fixpack)
+  --shim-dir <dir>   Custom directory for optional agy PATH shim
+  --lang <en|zh>     CLI language
+  --help, -h         Show this help and exit without modifying any files`,
+      `用法: agy-fixpack setup [选项]
+
+在交互式终端中启动全屏类 GUI 配置面板；或在非交互模式下按指定预设安装。
+
+选项:
+  --preset <名称>    非交互预设: unattended | tier1-only | minimal
+  --yes, -y          确认非交互安装（未指定 --preset 时默认使用 unattended）
+  --home <目录>      指定 Home 目录（默认系统 Home）
+  --cwd, --project   指定项目目录（默认当前工作目录）
+  --state-dir <目录> 指定状态目录（默认 ~/.local/state/agy-fixpack）
+  --shim-dir <目录>  指定可选 agy PATH 包装器安装目录
+  --lang <en|zh>     界面语言
+  --help, -h         仅显示帮助信息，绝不修改任何文件`,
+    ),
+  );
+}
+
+const SETUP_VALUE_FLAGS = new Set(["--preset", "--home", "--cwd", "--project", "--state-dir", "--shim-dir", "--lang"]);
+const SETUP_BOOL_FLAGS = new Set(["--yes", "-y", "--help", "-h"]);
+
+function validateSetupArgs(argv: readonly string[], lang: CliLang): string | null {
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (SETUP_BOOL_FLAGS.has(a)) continue;
+    if (SETUP_VALUE_FLAGS.has(a)) {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        return tr(lang, `Missing value for option "${a}".`, `选项 "${a}" 缺少参数值。`);
+      }
+      i += 1;
+      continue;
+    }
+    return tr(lang, `Unknown option "${a}". Run \`agy-fixpack setup --help\`.`, `未知参数 "${a}"，请运行 \`agy-fixpack setup --help\` 查看用法。`);
+  }
+  return null;
+}
+
 function printTierOverview(lang: CliLang): void {
   console.log(tr(lang, "  2-Tier Decoupled Architecture:", "  双层解耦架构:"));
   console.log(
@@ -54,6 +108,17 @@ function buildPresetSelections(presetName: "minimal" | "unattended" | "tier1-onl
 
 export async function runSetupCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const lang = detectCliLang(argv);
+  if (argv.includes("--help") || argv.includes("-h")) {
+    printHelp(lang);
+    return 0;
+  }
+
+  const argErr = validateSetupArgs(argv, lang);
+  if (argErr) {
+    console.error(argErr);
+    return 1;
+  }
+
   const presetArg = parseArg(argv, "--preset");
   const yes = argv.includes("--yes") || argv.includes("-y");
   const home = parseArg(argv, "--home");
@@ -77,8 +142,8 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
     return 1;
   }
 
-  // Non-interactive mode (--yes or --preset, or non-TTY pipe)
-  if (yes || presetArg !== undefined || !input.isTTY || !output.isTTY) {
+  // Non-interactive mode requires explicit --yes or --preset (never silently install on accidental piped stdin)
+  if (yes || presetArg !== undefined) {
     const presetName =
       presetArg === "minimal" || presetArg === "tier1-only" ? presetArg : "unattended";
     const { selections, manifestPreset } = buildPresetSelections(presetName);
@@ -108,6 +173,17 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
     for (const hint of result.externalHints) console.log(`  ${tr(lang, "Hint", "提示")}       : ${hint}`);
     printTierOverview(lang);
     return 0;
+  }
+
+  if (!input.isTTY || !output.isTTY) {
+    console.error(
+      tr(
+        lang,
+        "Interactive setup requires a TTY. Pass `--preset unattended|tier1-only|minimal` or `--yes` for non-interactive install.",
+        "交互式配置面板需要 TTY 终端。非交互安装请显式传入 `--preset unattended|tier1-only|minimal` 或 `--yes`。",
+      ),
+    );
+    return 1;
   }
 
   // Interactive TTY: launch full-screen GUI-like ANSI TUI Studio Configurator

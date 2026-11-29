@@ -16,6 +16,14 @@
   "bin": {
     "agy-fixpack": "./bin/agy-fixpack.ts"
   },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
   "scripts": {
     "setup": "bun run src/cli/setup.ts",
     "uninstall": "bun run src/cli/uninstall.ts",

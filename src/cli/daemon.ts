@@ -158,7 +158,7 @@ export function acquireDaemonLock(lockFile: string): { release: () => void } {
     try {
       const fd = openSync(lockFile, "wx");
       try {
-        writeSync(fd, `${process.pid}\n`);
+        writeSync(fd, `${process.pid} agy-fixpack-daemon\n`);
       } finally {
         closeSync(fd);
       }

@@ -728,6 +728,59 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     },
   },
   {
+    id: "compaction.summarizerApiBaseUrl",
+    tab: "tier2",
+    groupEn: "4-Layer Context Compaction",
+    groupZh: "四层无损上下文压缩",
+    labelEn: "OpenAI Summarizer Base URL",
+    labelZh: "外部摘要 OpenAI 接口地址",
+    descEn: "Used when Summarizer Backend is `openai-compatible` (e.g. http://127.0.0.1:8000/v1 or https://api.openai.com/v1).",
+    descZh: "当摘要后端设为 `openai-compatible` 时使用的接口地址（如 http://127.0.0.1:8000/v1）。",
+    kind: "text",
+    placeholder: "https://api.openai.com/v1",
+    getValue: (s) => s.config.summarizer.apiBaseUrl,
+    setValue: (s, v) => {
+      const str = String(v).trim();
+      if (str && !/^https?:\/\//i.test(str)) return "Must start with http:// or https://";
+      s.config.summarizer.apiBaseUrl = str;
+      return null;
+    },
+  },
+  {
+    id: "compaction.summarizerApiModel",
+    tab: "tier2",
+    groupEn: "4-Layer Context Compaction",
+    groupZh: "四层无损上下文压缩",
+    labelEn: "OpenAI Summarizer Model",
+    labelZh: "外部摘要模型名称",
+    descEn: "Model ID used by the `openai-compatible` compaction summarizer (e.g. gpt-4.1-mini).",
+    descZh: "外部 `openai-compatible` 摘要器调用的模型名称（如 gpt-4.1-mini）。",
+    kind: "text",
+    placeholder: "gpt-4.1-mini",
+    getValue: (s) => s.config.summarizer.apiModel,
+    setValue: (s, v) => {
+      s.config.summarizer.apiModel = String(v).trim();
+      return null;
+    },
+  },
+  {
+    id: "compaction.summarizerApiKeyEnv",
+    tab: "tier2",
+    groupEn: "4-Layer Context Compaction",
+    groupZh: "四层无损上下文压缩",
+    labelEn: "OpenAI Summarizer Key Env",
+    labelZh: "外部摘要 Key 环境变量名",
+    descEn: "Env var holding the API key for `openai-compatible` summarizer (leave empty for unauthenticated local gateways).",
+    descZh: "存放外部摘要器 API Key 的环境变量名（本地免鉴权网关可留空）。",
+    kind: "text",
+    placeholder: "OPENAI_API_KEY",
+    getValue: (s) => s.config.summarizer.apiKeyEnv,
+    setValue: (s, v) => {
+      s.config.summarizer.apiKeyEnv = String(v).trim();
+      return null;
+    },
+  },
+  {
     id: "keepalive.enabled",
     tab: "tier2",
     groupEn: "Closed-Loop Cache Keepalive",

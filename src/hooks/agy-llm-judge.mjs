@@ -394,16 +394,17 @@ function normalizeToolCallForJudge(payload, cwd = process.cwd()) {
     args.command = unwrapCommandIfFiltered(args.command, cwd);
   }
 
-  let serialized;
+  let rawSerialized;
   try {
-    serialized = JSON.stringify(args, null, 2);
+    rawSerialized = JSON.stringify(args, null, 2);
   } catch {
-    serialized = String(args);
+    rawSerialized = String(args);
   }
-  if (serialized.length > MAX_TOOL_ARGS_CHARS) {
-    serialized = serialized.slice(0, MAX_TOOL_ARGS_CHARS) + "\n... [truncated]";
-  }
-  return { toolName, args, serialized };
+  const serialized =
+    rawSerialized.length > MAX_TOOL_ARGS_CHARS
+      ? rawSerialized.slice(0, MAX_TOOL_ARGS_CHARS) + "\n... [truncated]"
+      : rawSerialized;
+  return { toolName, args, serialized, rawSerialized };
 }
 
 export function buildJudgeMessages({
@@ -597,7 +598,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     }
   }
   const cwd = workspaceRoots[0] || process.cwd();
-  const { toolName, serialized } = normalizeToolCallForJudge(payload, cwd);
+  const { toolName, serialized, rawSerialized } = normalizeToolCallForJudge(payload, cwd);
   const stateDir = opts.stateDir || "";
   const nowMs = typeof opts.now === "function" ? opts.now() : Date.now();
   const cacheFile = judgeCachePath(stateDir);
@@ -605,7 +606,8 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     home: opts.home,
     transcriptPath: opts.transcriptPath,
   });
-  const cacheKey = computeCacheKey(payload, cwd, toolName, serialized, userIntent);
+  // Hash full un-truncated args so large calls differing past MAX_TOOL_ARGS_CHARS never collide in cache
+  const cacheKey = computeCacheKey(payload, cwd, toolName, rawSerialized, userIntent);
 
   const cached = readJudgeCache(cacheFile, cacheKey, judgeConfig.cacheTtlSec ?? 600, nowMs);
   if (cached) {
@@ -646,11 +648,19 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     : baseBody;
 
   let response;
+  const deadlineMs = Date.now() + timeoutMs;
   try {
     response = await callOpenAiCompatibleJudge(url, bodyWithEffort, apiKey, timeoutMs, fetchImpl);
-    // Graceful retry once without reasoning_effort if a third-party OpenAI-compatible gateway rejects the field
-    if (!response.ok && response.status === 400 && judgeConfig.reasoningEffort && /reasoning_effort/i.test(response.text)) {
-      response = await callOpenAiCompatibleJudge(url, baseBody, apiKey, timeoutMs, fetchImpl);
+    // Graceful retry once without reasoning_effort within the SAME total timeout budget
+    const remainingMs = deadlineMs - Date.now();
+    if (
+      !response.ok &&
+      response.status === 400 &&
+      judgeConfig.reasoningEffort &&
+      /reasoning_effort/i.test(response.text) &&
+      remainingMs >= 250
+    ) {
+      response = await callOpenAiCompatibleJudge(url, baseBody, apiKey, remainingMs, fetchImpl);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

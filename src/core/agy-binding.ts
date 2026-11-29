@@ -287,6 +287,7 @@ export interface InstallHooksOptions {
   outputCapBytes?: number;
   moduleD?: ModuleDChoice;
   llmJudgeEnabled?: boolean;
+  llmJudgeTimeoutMs?: number;
   stopGuard?: boolean;
   warnTokens?: number;
   hardLimitTokens?: number;
@@ -397,6 +398,9 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
   if (hasAutoApprove) {
     const script = join(hooksDir, "agy-auto-approve.mjs");
     const mode = opts.moduleD === "herdr-skip-perms-blacklist" ? "blacklist-only" : "smart";
+    const judgeTimeoutSec = opts.llmJudgeEnabled
+      ? Math.min(35, Math.max(12, Math.ceil((opts.llmJudgeTimeoutMs ?? 8000) / 1000) + 4))
+      : 5;
     config["agy-fixpack-auto-approve"] = {
       PreToolUse: [
         {
@@ -405,7 +409,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
             {
               type: "command",
               command: `node ${quoteShellArg(script)} --mode ${mode} --state-dir ${quoteShellArg(stateDir)}`,
-              timeout: opts.llmJudgeEnabled ? 12 : 5,
+              timeout: judgeTimeoutSec,
             },
           ],
         },

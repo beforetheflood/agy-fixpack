@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,6 +18,8 @@ import {
   type StatusLinePreset,
 } from "../shared/types.ts";
 import {
+  agyHooksFilePath,
+  agySettingsFilePath,
   getHookInstallStatus,
   getStatusLineInstallStatus,
   installAgyFixpackHooks,
@@ -289,6 +292,21 @@ export interface ApplyModulesResult {
   externalHints: string[];
 }
 
+function preflightJsonObjectFile(filePath: string): string | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = readFileSync(filePath, "utf8").trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return `Refusing to modify ${filePath}: expected a top-level JSON object.`;
+    }
+    return null;
+  } catch (err) {
+    return `Refusing to modify unparseable JSON file ${filePath}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
 export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesResult {
   const errors = validateModuleSelections(opts.selections);
   if (errors.length > 0) {
@@ -301,11 +319,21 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
   const prev = readInstalledManifest(stateDir);
   const currentCfg = store.getConfig();
 
+  // Preflight: validate BOTH hooks.json and settings.json before mutating any file on disk
+  // so a corrupt settings.json never leaves half-installed hooks/rules behind.
+  const preflightErrors = [
+    preflightJsonObjectFile(agyHooksFilePath(home)),
+    preflightJsonObjectFile(agySettingsFilePath(home)),
+  ].filter((e): e is string => e !== null);
+  if (preflightErrors.length > 0) {
+    return { ok: false, errors: preflightErrors, manifest: null, externalHints: [] };
+  }
+
   const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
   const outputCapBytes = opts.outputCapBytes ?? prev?.outputCapBytes ?? 7900;
   const normalizedSelections = normalizeModuleSelections(opts.selections);
 
-  // 1. Install hooks first (fails cleanly without clobbering existing rules if hooks.json is corrupt)
+  // 1. Install hooks
   const hookStatus = installAgyFixpackHooks({
     home,
     stateDir,
@@ -316,6 +344,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     outputCapBytes,
     moduleD: normalizedSelections.moduleD,
     llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
+    llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
     stopGuard: normalizedSelections.moduleE.stopTestGate,
     warnTokens: currentCfg.subagent.warnTokens,
     hardLimitTokens: currentCfg.subagent.hardLimitTokens,
@@ -482,37 +511,100 @@ export interface UninstallResult {
   removedManifest: boolean;
 }
 
+function isPidAliveNow(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: string } | null)?.code === "EPERM";
+  }
+}
+
+function readProcessCommandLine(pid: number): string | null {
+  try {
+    if (process.platform === "win32") {
+      const r = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
+        { encoding: "utf8", timeout: 2500, windowsHide: true },
+      );
+      if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+      return null;
+    }
+    const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8", timeout: 1500 });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  } catch {
+    // non-fatal
+  }
+  return null;
+}
+
+function isVerifiedDaemonProcess(pid: number, hasDaemonTag: boolean): boolean {
+  const cmdLine = readProcessCommandLine(pid);
+  if (!cmdLine) {
+    // If OS inspection is unavailable, only trust tagged daemon pidfiles
+    return hasDaemonTag;
+  }
+  const lower = cmdLine.toLowerCase();
+  if (hasDaemonTag) {
+    return lower.includes("agy-fixpack") && lower.includes("daemon");
+  }
+  // Legacy numeric-only pidfile: allow stopping bun/node/agy-fixpack process only, never unrelated recycled OS binaries
+  return lower.includes("agy-fixpack") || lower.includes("bun") || lower.includes("node");
+}
+
 function stopRunningDaemonIfAny(stateDir: string): number | null {
   const pluginDir = resolveAgyFixpackPluginDir(stateDir);
   const pidFile = join(pluginDir, "daemon.pid");
   if (!existsSync(pidFile)) return null;
+  let raw = "";
   let pid = 0;
   try {
-    pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    raw = readFileSync(pidFile, "utf8").trim();
+    pid = Number.parseInt(raw, 10);
   } catch {
     pid = 0;
   }
-  let stoppedPid: number | null = null;
-  if (Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid) {
+  const hasDaemonTag = raw.includes("agy-fixpack-daemon");
+
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
+    try { rmSync(pidFile, { force: true }); } catch {}
+    return null;
+  }
+  if (!isPidAliveNow(pid)) {
+    try { rmSync(pidFile, { force: true }); } catch {}
+    return null;
+  }
+
+  // Verify PID identity before sending a signal so recycled OS PIDs are never killed
+  if (!isVerifiedDaemonProcess(pid, hasDaemonTag)) {
+    return null;
+  }
+
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
     try {
-      process.kill(pid, 0);
-      try {
-        process.kill(pid, "SIGTERM");
-        stoppedPid = pid;
-      } catch {
-        try {
-          process.kill(pid);
-          stoppedPid = pid;
-        } catch {
-          // already exited or permission denied
-        }
-      }
+      process.kill(pid);
     } catch {
-      // stale pidfile
+      return null;
     }
   }
+
+  // Wait briefly (up to 600ms) to confirm the process actually exited before deleting daemon.pid
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 600;
+  while (Date.now() < deadline && isPidAliveNow(pid)) {
+    Atomics.wait(waitBuf, 0, 0, 50);
+  }
+
+  if (isPidAliveNow(pid)) {
+    // Still alive — keep pidfile intact and do not falsely report stopped
+    return null;
+  }
+
   try { rmSync(pidFile, { force: true }); } catch {}
-  return stoppedPid;
+  return pid;
 }
 
 export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
@@ -1102,13 +1194,17 @@ export function configureFeature(
         break;
       }
       case "output-filter": {
-        if (k === "mode") {
+        if (k === "enabled") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else next.moduleB = b ? "builtin-output-cap" : "none";
+        } else if (k === "mode") {
           const val = String(rawVal) === "context-mode" ? "builtin-output-cap" : String(rawVal);
           if (!VALID_MODULE_B.has(val as ModuleBChoice)) errors.push(`Invalid output-filter mode '${val}'`);
           else next.moduleB = val as ModuleBChoice;
         } else if (k === "capBytes" || k === "cap_bytes" || k === "outputCapBytes") {
           const n = parsePositiveInt(rawVal);
-          if (!n || n < 1024 || n > 65_536) errors.push("capBytes must be between 1024 and 65536");
+          if (!n || n < 512 || n > 65_536) errors.push("capBytes must be between 512 and 65536");
           else nextOutputCapBytes = n;
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
@@ -1222,6 +1318,16 @@ export function configureFeature(
           const val = String(rawVal).trim();
           if (!val) errors.push("summarizerModel cannot be empty");
           else next.moduleA.summarizerModel = val;
+        } else if (k === "summarizerApiBaseUrl" || k === "apiBaseUrl") {
+          const val = String(rawVal).trim();
+          if (val && !/^https?:\/\//i.test(val)) errors.push("summarizerApiBaseUrl must start with http:// or https://");
+          else cfgPatch.summarizer = { ...(cfgPatch.summarizer ?? ctx.cfg.summarizer), apiBaseUrl: val };
+        } else if (k === "summarizerApiModel" || k === "apiModel") {
+          const val = String(rawVal).trim();
+          if (!val) errors.push("summarizerApiModel cannot be empty");
+          else cfgPatch.summarizer = { ...(cfgPatch.summarizer ?? ctx.cfg.summarizer), apiModel: val };
+        } else if (k === "summarizerApiKeyEnv" || k === "apiKeyEnv") {
+          cfgPatch.summarizer = { ...(cfgPatch.summarizer ?? ctx.cfg.summarizer), apiKeyEnv: String(rawVal).trim() };
         } else if (k === "contextCap") {
           const n = parsePositiveInt(rawVal);
           if (!n || n < CONTEXT_CAP_MIN_TOKENS || n > CONTEXT_CAP_MAX_TOKENS) {
