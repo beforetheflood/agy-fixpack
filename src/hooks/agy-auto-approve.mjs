@@ -127,6 +127,22 @@ const READ_ONLY_TOOLS = new Set([
   "search",
 ]);
 
+// Built-in Antigravity UI / metadata / public-search tools with zero local filesystem or shell side effects.
+const META_SAFE_TOOLS = new Set([
+  "update_focus",
+  "update_steps",
+  "search_web",
+  "search_marketplace",
+  "list_plugin_accounts",
+  "read_board",
+  "swarm_wait",
+  "ask_question",
+  "read_terminal",
+  "command_status",
+  "list_resources",
+  "read_resource",
+]);
+
 const WRITE_TOOLS = new Set([
   "edit_file",
   "write_file",
@@ -135,7 +151,7 @@ const WRITE_TOOLS = new Set([
   "multi_replace_file_content",
 ]);
 
-// Strictly read-only / non-destructive commands for L1 safe whitelist allow
+// Strictly read-only / non-destructive commands (no arbitrary code execution primitives) for L1 safe whitelist allow
 const SAFE_READ_COMMANDS = new Set([
   "ls",
   "dir",
@@ -149,12 +165,43 @@ const SAFE_READ_COMMANDS = new Set([
   "where",
   "rg",
   "ripgrep",
+  "grep",
+  "egrep",
+  "fgrep",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "jq",
+  "stat",
+  "file",
+  "uname",
+  "hostname",
+  "whoami",
+  "id",
+  "date",
+  "ps",
+  "df",
+  "du",
+  "ss",
+  "netstat",
   "tsc",
   "vitest",
   "jest",
   "Get-ChildItem",
   "Get-Content",
   "Select-String",
+  "Select-Object",
+  "Where-Object",
+  "Sort-Object",
+  "Measure-Object",
+  "Format-Table",
+  "Format-List",
+  "Test-Path",
+  "Get-Process",
+  "Get-Command",
+  "Get-Date",
+  "Write-Host",
 ]);
 
 const SAFE_GIT_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "branch", "rev-parse", "ls-files", "describe", "tag"]);
@@ -417,12 +464,16 @@ const PATH_BOUNDED_READ_COMMANDS = new Set([
   "wc",
   "ls",
   "dir",
+  "stat",
+  "file",
+  "du",
   "get-childitem",
   "get-content",
+  "test-path",
   "type",
 ]);
 
-const SEARCH_READ_COMMANDS = new Set(["rg", "ripgrep", "select-string"]);
+const SEARCH_READ_COMMANDS = new Set(["rg", "ripgrep", "grep", "egrep", "fgrep", "select-string"]);
 const NUMERIC_FLAG_TAKES_VALUE = new Set(["-n", "-c", "--lines", "--bytes", "-totalcount", "-tail", "-first", "-last", "-head", "-readcount"]);
 
 const CONTENT_READ_COMMANDS = new Set(["cat", "head", "tail", "wc", "get-content", "type"]);
@@ -557,12 +608,15 @@ function checkCommandSafety(command, depth = 0, workspaceRoots = [process.cwd()]
     }
   }
 
+  // Strip benign stderr-only / null redirects (`2>&1`, `2>/dev/null`, `2>$null`) for L1 syntax check only
+  const l1SanitizedCommand = command.replace(/(?:^|\s)2>(?:&1|\/dev\/null|\$null)(?=\s|$|[;&|])/gi, " ");
+
   // Reject newlines, subshells, env expansion, or redirections in L1 fast allow
-  if (/[\r\n`$<>()]|%[^%\s]+%/.test(command)) {
+  if (/[\r\n`$<>()]|%[^%\s]+%/.test(l1SanitizedCommand)) {
     return { decision: "ask", reason: "Multiline command, shell expansion, subshell, or redirection requires review." };
   }
 
-  const segments = splitShellSegments(command);
+  const segments = splitShellSegments(l1SanitizedCommand);
   if (!segments || segments.length === 0) {
     return { decision: "ask", reason: "Complex or unbalanced shell syntax requires review." };
   }
@@ -848,6 +902,17 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
 
   if (mode === "blacklist-only") {
     return { decision: "allow", reason: "Allowed (blacklist-only mode)" };
+  }
+
+  // L1: Built-in UI / metadata / public-search tools (0ms fast-allow, never touch L2)
+  if (META_SAFE_TOOLS.has(toolName)) {
+    return { decision: "allow", reason: "Built-in read-only/meta tool fast-allowed" };
+  }
+  if (toolName === "manage_task" || toolName === "manage_subagents") {
+    const action = String(input?.Action ?? input?.action ?? "").toLowerCase();
+    if (action === "list" || action === "status") {
+      return { decision: "allow", reason: `Read-only ${toolName}(${action}) fast-allowed` };
+    }
   }
 
   // L1: Deterministic safe whitelist for workspace reads/writes, managed handoffs, and agy transcripts
