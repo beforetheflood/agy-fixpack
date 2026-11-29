@@ -218,11 +218,23 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
   it("agy-output-filter handles PreToolUse overwrite, --default-decision ask/allow, PostToolUse audit, and internal summarizer env", () => {
     expect(shouldWrapCommand("bun test tests/hooks.test.ts")).toBe(true);
     expect(shouldWrapCommand("npm run build")).toBe(true);
-    expect(shouldWrapCommand("node noise.cjs")).toBe(true);
-    expect(shouldWrapCommand("python scripts/check.py")).toBe(true);
+    expect(shouldWrapCommand("pytest tests/test_app.py")).toBe(true);
+    expect(shouldWrapCommand("python -m pytest tests/")).toBe(true);
     expect(shouldWrapCommand("make test")).toBe(true);
-    expect(shouldWrapCommand("git diff --stat")).toBe(true);
+    expect(shouldWrapCommand("git log -n 20")).toBe(true);
+    expect(shouldWrapCommand("cargo test")).toBe(true);
+    // Long-running servers, watchers, streaming logs, bare run commands, and verbatim diff/show MUST NOT be wrapped
     expect(shouldWrapCommand("bun test --watch")).toBe(false);
+    expect(shouldWrapCommand("npm run dev")).toBe(false);
+    expect(shouldWrapCommand("bun run dev")).toBe(false);
+    expect(shouldWrapCommand("node server.js")).toBe(false);
+    expect(shouldWrapCommand("docker compose up")).toBe(false);
+    expect(shouldWrapCommand("kubectl logs -f pod/api")).toBe(false);
+    expect(shouldWrapCommand("python manage.py runserver")).toBe(false);
+    expect(shouldWrapCommand("cargo run")).toBe(false);
+    expect(shouldWrapCommand("npx prisma migrate dev")).toBe(false);
+    expect(shouldWrapCommand("git diff --stat")).toBe(false);
+    expect(shouldWrapCommand("git show HEAD")).toBe(false);
     expect(shouldWrapCommand("bun test && rm -rf /")).toBe(false);
     expect(shouldWrapCommand("echo hi > out.txt")).toBe(false);
     expect(shouldWrapCommand("node cli-filter.mjs --b64 b:abc")).toBe(false);

@@ -20,10 +20,13 @@ import {
 import {
   agyHooksFilePath,
   agySettingsFilePath,
+  clearSettingsRawBackup,
+  getCurrentStatusLineEntry,
   getHookInstallStatus,
   getStatusLineInstallStatus,
   installAgyFixpackHooks,
   installAgyFixpackStatusLine,
+  readJsonObjectFile,
   uninstallAgyFixpackHooks,
   uninstallAgyFixpackStatusLine,
 } from "../core/agy-binding.ts";
@@ -283,6 +286,7 @@ export interface ApplyModulesOptions {
   sessionBinding?: boolean;
   outputCapBytes?: number;
   shimDir?: string;
+  configPatch?: Partial<AgyFixpackConfig>;
 }
 
 export interface ApplyModulesResult {
@@ -292,18 +296,27 @@ export interface ApplyModulesResult {
   externalHints: string[];
 }
 
+function resolveEffectiveStateDir(opts: {
+  home?: string;
+  stateDir?: string;
+  store?: AgyFixpackState;
+}): { home: string; store: AgyFixpackState; stateDir: string } {
+  const home = opts.home ?? homedir();
+  const explicitStateDir =
+    opts.stateDir ??
+    opts.store?.stateDir ??
+    (opts.home ? join(opts.home, ".local", "state", "agy-fixpack") : undefined);
+  const store = opts.store ?? getAgyFixpackState(explicitStateDir);
+  const stateDir = explicitStateDir ?? store.stateDir;
+  return { home, store, stateDir };
+}
+
 function preflightJsonObjectFile(filePath: string): string | null {
-  if (!existsSync(filePath)) return null;
   try {
-    const raw = readFileSync(filePath, "utf8").trim();
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return `Refusing to modify ${filePath}: expected a top-level JSON object.`;
-    }
+    readJsonObjectFile(filePath);
     return null;
   } catch (err) {
-    return `Refusing to modify unparseable JSON file ${filePath}: ${err instanceof Error ? err.message : String(err)}`;
+    return err instanceof Error ? err.message : String(err);
   }
 }
 
@@ -313,14 +326,10 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     return { ok: false, errors, manifest: null, externalHints: [] };
   }
 
-  const home = opts.home ?? homedir();
-  const store = opts.store ?? getAgyFixpackState(opts.stateDir);
-  const stateDir = opts.stateDir ?? store.stateDir;
-  const prev = readInstalledManifest(stateDir);
-  const currentCfg = store.getConfig();
+  const { home, store, stateDir } = resolveEffectiveStateDir(opts);
 
-  // Preflight: validate BOTH hooks.json and settings.json before mutating any file on disk
-  // so a corrupt settings.json never leaves half-installed hooks/rules behind.
+  // Preflight: validate BOTH hooks.json and settings.json with the exact same parser
+  // before mutating any file on disk so corrupt JSON never leaves half-installed state behind.
   const preflightErrors = [
     preflightJsonObjectFile(agyHooksFilePath(home)),
     preflightJsonObjectFile(agySettingsFilePath(home)),
@@ -329,168 +338,207 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     return { ok: false, errors: preflightErrors, manifest: null, externalHints: [] };
   }
 
-  const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
-  const outputCapBytes = opts.outputCapBytes ?? prev?.outputCapBytes ?? 7900;
-  const normalizedSelections = normalizeModuleSelections(opts.selections);
+  try {
+    const prev = readInstalledManifest(stateDir);
+    const baseCfg = store.getConfig();
+    const cfgPatch = opts.configPatch ?? {};
+    const currentCfg: AgyFixpackConfig = {
+      ...baseCfg,
+      ...cfgPatch,
+      summarizer: { ...baseCfg.summarizer, ...(cfgPatch.summarizer ?? {}) },
+      keepalive: { ...baseCfg.keepalive, ...(cfgPatch.keepalive ?? {}) },
+      subagent: { ...baseCfg.subagent, ...(cfgPatch.subagent ?? {}) },
+      statusline: { ...baseCfg.statusline, ...(cfgPatch.statusline ?? {}) },
+      autoApproveJudge: { ...baseCfg.autoApproveJudge, ...(cfgPatch.autoApproveJudge ?? {}) },
+    };
 
-  // 1. Install hooks
-  const hookStatus = installAgyFixpackHooks({
-    home,
-    stateDir,
-    sessionStart: sessionBinding,
-    subagentGuard: normalizedSelections.moduleA.subagentBudgetGuard,
-    headlessCompaction: normalizedSelections.moduleA.contextCompaction400k,
-    moduleB: normalizedSelections.moduleB,
-    outputCapBytes,
-    moduleD: normalizedSelections.moduleD,
-    llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
-    llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
-    stopGuard: normalizedSelections.moduleE.stopTestGate,
-    warnTokens: currentCfg.subagent.warnTokens,
-    hardLimitTokens: currentCfg.subagent.hardLimitTokens,
-  });
+    const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
+    const outputCapBytes = opts.outputCapBytes ?? prev?.outputCapBytes ?? 7900;
+    const normalizedSelections = normalizeModuleSelections(opts.selections);
 
-  // 2. Write new Module C rules
-  const rulesBody = renderManagedRulesContent(normalizedSelections.moduleC);
-  let rulesFilePath: string | null = null;
-  let rulesMode: RulesTargetChoice | null = null;
-  let rulesChecksum: string | null = null;
-  let rulesCreatedFile = false;
-
-  if (rulesBody.trim().length > 0) {
-    rulesMode = normalizedSelections.moduleC.target;
-    rulesFilePath = resolveRulesPath(rulesMode, home, opts.projectDir);
-    const existedBefore = existsSync(rulesFilePath);
-    if (rulesMode === "fenced-agents-md") {
-      const existing = existedBefore ? readFileSync(rulesFilePath, "utf8") : "";
-      const merged = upsertFencedBlock(existing, rulesBody);
-      writeAtomic(rulesFilePath, merged);
-      rulesCreatedFile = !existedBefore || (prev?.rulesFilePath === rulesFilePath && prev.rulesCreatedFile === true);
-    } else {
-      writeAtomic(rulesFilePath, rulesBody);
-      rulesCreatedFile = true;
-    }
-    rulesChecksum = checksumText(rulesBody);
-  }
-
-  // 3. Clean up previous rules target and any legacy agy-next rules files AFTER new hooks & rules succeeded
-  if (prev?.rulesFilePath && prev.rulesMode && prev.rulesFilePath !== rulesFilePath) {
-    cleanupManagedRules(prev.rulesFilePath, prev.rulesMode, prev.rulesCreatedFile === true);
-  } else if (prev?.rulesFilePath && prev.rulesMode && rulesFilePath === null) {
-    cleanupManagedRules(prev.rulesFilePath, prev.rulesMode, prev.rulesCreatedFile === true);
-  }
-  cleanupLegacyRuleFiles(home, opts.projectDir);
-
-  // 4. Sync official Antigravity CLI statusLine in settings.json (never touches verbosity / showThinking!)
-  const slSel = normalizedSelections.statusline ?? {
-    enabled: currentCfg.statusline.enabled,
-    preset: currentCfg.statusline.preset,
-    stackWithDefault: currentCfg.statusline.stackWithDefault,
-  };
-  let statusLineInstalled = false;
-  let statusLineHadPrevious = prev?.statusLineHadPrevious;
-  let statusLineBackup = prev?.statusLineBackup;
-
-  if (slSel.enabled) {
-    const slRes = installAgyFixpackStatusLine({
+    // 1. Install hooks
+    const hookStatus = installAgyFixpackHooks({
       home,
       stateDir,
-      stackWithDefault: slSel.stackWithDefault,
+      sessionStart: sessionBinding,
+      subagentGuard: normalizedSelections.moduleA.subagentBudgetGuard,
+      headlessCompaction: normalizedSelections.moduleA.contextCompaction400k,
+      moduleB: normalizedSelections.moduleB,
+      outputCapBytes,
+      moduleD: normalizedSelections.moduleD,
+      llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
+      llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
+      stopGuard: normalizedSelections.moduleE.stopTestGate,
+      warnTokens: currentCfg.subagent.warnTokens,
+      hardLimitTokens: currentCfg.subagent.hardLimitTokens,
     });
-    statusLineInstalled = slRes.status.installed;
-    if (!prev?.statusLineInstalled) {
-      statusLineHadPrevious = slRes.hadPrevious;
-      statusLineBackup = slRes.previousValue;
+
+    // 2. Write new Module C rules
+    const rulesBody = renderManagedRulesContent(normalizedSelections.moduleC);
+    let rulesFilePath: string | null = null;
+    let rulesMode: RulesTargetChoice | null = null;
+    let rulesChecksum: string | null = null;
+    let rulesCreatedFile = false;
+
+    if (rulesBody.trim().length > 0) {
+      rulesMode = normalizedSelections.moduleC.target;
+      rulesFilePath = resolveRulesPath(rulesMode, home, opts.projectDir);
+      const existedBefore = existsSync(rulesFilePath);
+      if (rulesMode === "fenced-agents-md") {
+        const existing = existedBefore ? readFileSync(rulesFilePath, "utf8") : "";
+        const merged = upsertFencedBlock(existing, rulesBody);
+        writeAtomic(rulesFilePath, merged);
+        rulesCreatedFile = !existedBefore || (prev?.rulesFilePath === rulesFilePath && prev.rulesCreatedFile === true);
+      } else {
+        writeAtomic(rulesFilePath, rulesBody);
+        rulesCreatedFile = true;
+      }
+      rulesChecksum = checksumText(rulesBody);
     }
-  } else if (prev?.statusLineInstalled || getStatusLineInstallStatus(home).installed) {
-    uninstallAgyFixpackStatusLine({
-      home,
-      stateDir,
-      hadPrevious: prev?.statusLineHadPrevious,
-      previousValue: prev?.statusLineBackup,
+
+    // 3. Clean up previous rules target and any legacy agy-next rules files AFTER new hooks & rules succeeded
+    if (prev?.rulesFilePath && prev.rulesMode && prev.rulesFilePath !== rulesFilePath) {
+      cleanupManagedRules(prev.rulesFilePath, prev.rulesMode, prev.rulesCreatedFile === true);
+    } else if (prev?.rulesFilePath && prev.rulesMode && rulesFilePath === null) {
+      cleanupManagedRules(prev.rulesFilePath, prev.rulesMode, prev.rulesCreatedFile === true);
+    }
+    cleanupLegacyRuleFiles(home, opts.projectDir);
+
+    // 4. Sync official Antigravity CLI statusLine in settings.json (never touches verbosity / showThinking!)
+    const slSel = normalizedSelections.statusline ?? {
+      enabled: currentCfg.statusline.enabled,
+      preset: currentCfg.statusline.preset,
+      stackWithDefault: currentCfg.statusline.stackWithDefault,
+    };
+    let statusLineInstalled = false;
+    let statusLineHadPrevious = prev?.statusLineHadPrevious;
+    let statusLineBackup = prev?.statusLineBackup;
+    let effectiveStatusLineEnabled = slSel.enabled;
+    const externalHints: string[] = [];
+
+    const curSl = getCurrentStatusLineEntry(home);
+    const userTookOverStatusLine = prev?.statusLineInstalled === true && curSl.exists && !curSl.managed;
+
+    if (userTookOverStatusLine) {
+      // User replaced our managed statusLine with their own custom command after installation:
+      // preserve their custom statusLine, relinquish management, and clear stale backup.
+      statusLineInstalled = false;
+      statusLineHadPrevious = false;
+      statusLineBackup = undefined;
+      effectiveStatusLineEnabled = false;
+      normalizedSelections.statusline = { ...slSel, enabled: false };
+      clearSettingsRawBackup(stateDir);
+      externalHints.push(
+        "Detected user-customized statusLine in settings.json; skipped overwriting it and cleared old pre-install backup.",
+      );
+    } else if (slSel.enabled) {
+      const slRes = installAgyFixpackStatusLine({
+        home,
+        stateDir,
+        stackWithDefault: slSel.stackWithDefault,
+      });
+      statusLineInstalled = slRes.status.installed;
+      if (!prev?.statusLineInstalled) {
+        statusLineHadPrevious = slRes.hadPrevious;
+        statusLineBackup = slRes.previousValue;
+      }
+    } else if (prev?.statusLineInstalled || getStatusLineInstallStatus(home).installed) {
+      uninstallAgyFixpackStatusLine({
+        home,
+        stateDir,
+        hadPrevious: prev?.statusLineHadPrevious,
+        previousValue: prev?.statusLineBackup,
+      });
+      statusLineInstalled = false;
+      statusLineHadPrevious = false;
+      statusLineBackup = undefined;
+    }
+
+    // 5. Sync optional Tier-2 agy PATH shim
+    let shimDir: string | null = prev?.shimDir ?? null;
+    if (normalizedSelections.agyShim === true) {
+      const shimRes = installAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined });
+      shimDir = shimRes.shimDir;
+    } else if (prev?.selections?.agyShim || getAgyShimStatus({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined }).installed) {
+      uninstallAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined });
+      shimDir = null;
+    }
+
+    // 6. Sync runtime config (ONLY after hooks, rules, statusLine, and shim all succeeded!)
+    store.updateConfig({
+      ...cfgPatch,
+      autoCompact: normalizedSelections.moduleA.contextCompaction400k,
+      summarizer: {
+        ...currentCfg.summarizer,
+        backend: normalizedSelections.moduleA.summarizerMode ?? currentCfg.summarizer.backend,
+        agyModel: normalizedSelections.moduleA.summarizerModel?.trim() || currentCfg.summarizer.agyModel,
+      },
+      keepalive: {
+        ...currentCfg.keepalive,
+        enabled: normalizedSelections.moduleA.keepaliveCacheWarm,
+      },
+      subagent: {
+        ...currentCfg.subagent,
+        enabled: normalizedSelections.moduleA.subagentBudgetGuard,
+      },
+      statusline: {
+        ...currentCfg.statusline,
+        enabled: effectiveStatusLineEnabled,
+        preset: slSel.preset,
+        stackWithDefault: slSel.stackWithDefault,
+      },
     });
-    statusLineInstalled = false;
-    statusLineHadPrevious = false;
-    statusLineBackup = undefined;
+
+    const externalIntegrations: string[] = [];
+    if (normalizedSelections.moduleB === "agy-fast") {
+      externalIntegrations.push("INK-Q/agy-fast");
+      externalHints.push("Selected external MCP: INK-Q/agy-fast (builtin output-filter hook disabled to prevent overlap).");
+    } else if (normalizedSelections.moduleB === "agy-dart") {
+      externalIntegrations.push("zou172866/Antigravity-agy-dart");
+      externalHints.push("Selected external plugin: zou172866/Antigravity-agy-dart (builtin output-filter hook disabled to prevent overlap).");
+    }
+    if (normalizedSelections.moduleD === "herdr-skip-perms-blacklist") {
+      externalHints.push("Launch agy with `--dangerously-skip-permissions`; L0 catastrophic sensitive-path/destructive-command blacklist PreToolUse hook is active.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const manifest: ExtendedManifest = {
+      schemaVersion: 1,
+      pluginVersion: "1.0.0",
+      installedAt: prev?.installedAt ?? nowIso,
+      updatedAt: nowIso,
+      preset: opts.preset ?? "custom",
+      selections: normalizedSelections,
+      hooksFilePath: hookStatus.hooksFilePath,
+      installedHookKeys: hookStatus.installedKeys,
+      rulesFilePath,
+      rulesMode,
+      rulesChecksum,
+      rulesCreatedFile,
+      statusLineInstalled,
+      statusLineHadPrevious,
+      statusLineBackup,
+      shimDir,
+      externalIntegrations,
+      sessionBindingEnabled: sessionBinding,
+      outputCapBytes,
+    };
+
+    writeAtomic(manifestFilePath(stateDir), JSON.stringify(manifest, null, 2) + "\n");
+    const legacyMPath = legacyManifestFilePath(stateDir);
+    if (existsSync(legacyMPath)) {
+      try { rmSync(legacyMPath, { force: true }); } catch {}
+    }
+
+    return { ok: true, errors: [], manifest, externalHints };
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+      manifest: null,
+      externalHints: [],
+    };
   }
-
-  // 5. Sync optional Tier-2 agy PATH shim
-  let shimDir: string | null = prev?.shimDir ?? null;
-  if (normalizedSelections.agyShim === true) {
-    const shimRes = installAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined });
-    shimDir = shimRes.shimDir;
-  } else if (prev?.selections?.agyShim || getAgyShimStatus({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined }).installed) {
-    uninstallAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined });
-    shimDir = null;
-  }
-
-  // 6. Sync runtime config
-  store.updateConfig({
-    autoCompact: normalizedSelections.moduleA.contextCompaction400k,
-    summarizer: {
-      ...currentCfg.summarizer,
-      backend: normalizedSelections.moduleA.summarizerMode ?? currentCfg.summarizer.backend,
-      agyModel: normalizedSelections.moduleA.summarizerModel?.trim() || currentCfg.summarizer.agyModel,
-    },
-    keepalive: {
-      ...currentCfg.keepalive,
-      enabled: normalizedSelections.moduleA.keepaliveCacheWarm,
-    },
-    subagent: {
-      ...currentCfg.subagent,
-      enabled: normalizedSelections.moduleA.subagentBudgetGuard,
-    },
-    statusline: {
-      ...currentCfg.statusline,
-      enabled: slSel.enabled,
-      preset: slSel.preset,
-      stackWithDefault: slSel.stackWithDefault,
-    },
-  });
-
-  const externalIntegrations: string[] = [];
-  const externalHints: string[] = [];
-  if (normalizedSelections.moduleB === "agy-fast") {
-    externalIntegrations.push("INK-Q/agy-fast");
-    externalHints.push("Selected external MCP: INK-Q/agy-fast (builtin output-filter hook disabled to prevent overlap).");
-  } else if (normalizedSelections.moduleB === "agy-dart") {
-    externalIntegrations.push("zou172866/Antigravity-agy-dart");
-    externalHints.push("Selected external plugin: zou172866/Antigravity-agy-dart (builtin output-filter hook disabled to prevent overlap).");
-  }
-  if (normalizedSelections.moduleD === "herdr-skip-perms-blacklist") {
-    externalHints.push("Launch agy with `--dangerously-skip-permissions`; L0 catastrophic sensitive-path/destructive-command blacklist PreToolUse hook is active.");
-  }
-
-  const nowIso = new Date().toISOString();
-  const manifest: ExtendedManifest = {
-    schemaVersion: 1,
-    pluginVersion: "1.0.0",
-    installedAt: prev?.installedAt ?? nowIso,
-    updatedAt: nowIso,
-    preset: opts.preset ?? "custom",
-    selections: normalizedSelections,
-    hooksFilePath: hookStatus.hooksFilePath,
-    installedHookKeys: hookStatus.installedKeys,
-    rulesFilePath,
-    rulesMode,
-    rulesChecksum,
-    rulesCreatedFile,
-    statusLineInstalled,
-    statusLineHadPrevious,
-    statusLineBackup,
-    shimDir,
-    externalIntegrations,
-    sessionBindingEnabled: sessionBinding,
-    outputCapBytes,
-  };
-
-  writeAtomic(manifestFilePath(stateDir), JSON.stringify(manifest, null, 2) + "\n");
-  const legacyMPath = legacyManifestFilePath(stateDir);
-  if (existsSync(legacyMPath)) {
-    try { rmSync(legacyMPath, { force: true }); } catch {}
-  }
-
-  return { ok: true, errors: [], manifest, externalHints };
 }
 
 export interface UninstallOptions {
@@ -502,12 +550,15 @@ export interface UninstallOptions {
 }
 
 export interface UninstallResult {
+  ok: boolean;
+  errors: string[];
   removedHooks: string[];
   cleanedRulesPath: string | null;
   statusLineRestored: boolean;
   statusLineRemoved: boolean;
   shimRemoved: boolean;
   stoppedDaemonPid: number | null;
+  stillRunningDaemonPid: number | null;
   removedManifest: boolean;
 }
 
@@ -553,10 +604,10 @@ function isVerifiedDaemonProcess(pid: number, hasDaemonTag: boolean): boolean {
   return lower.includes("agy-fixpack") || lower.includes("bun") || lower.includes("node");
 }
 
-function stopRunningDaemonIfAny(stateDir: string): number | null {
+function stopRunningDaemonIfAny(stateDir: string): { stoppedPid: number | null; stillRunningPid: number | null } {
   const pluginDir = resolveAgyFixpackPluginDir(stateDir);
   const pidFile = join(pluginDir, "daemon.pid");
-  if (!existsSync(pidFile)) return null;
+  if (!existsSync(pidFile)) return { stoppedPid: null, stillRunningPid: null };
   let raw = "";
   let pid = 0;
   try {
@@ -569,16 +620,16 @@ function stopRunningDaemonIfAny(stateDir: string): number | null {
 
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
     try { rmSync(pidFile, { force: true }); } catch {}
-    return null;
+    return { stoppedPid: null, stillRunningPid: null };
   }
   if (!isPidAliveNow(pid)) {
     try { rmSync(pidFile, { force: true }); } catch {}
-    return null;
+    return { stoppedPid: null, stillRunningPid: null };
   }
 
   // Verify PID identity before sending a signal so recycled OS PIDs are never killed
   if (!isVerifiedDaemonProcess(pid, hasDaemonTag)) {
-    return null;
+    return { stoppedPid: null, stillRunningPid: null };
   }
 
   try {
@@ -587,7 +638,7 @@ function stopRunningDaemonIfAny(stateDir: string): number | null {
     try {
       process.kill(pid);
     } catch {
-      return null;
+      return { stoppedPid: null, stillRunningPid: isPidAliveNow(pid) ? pid : null };
     }
   }
 
@@ -599,101 +650,138 @@ function stopRunningDaemonIfAny(stateDir: string): number | null {
   }
 
   if (isPidAliveNow(pid)) {
-    // Still alive — keep pidfile intact and do not falsely report stopped
-    return null;
+    // Still alive — keep pidfile intact and report stillRunningPid honestly
+    return { stoppedPid: null, stillRunningPid: pid };
   }
 
   try { rmSync(pidFile, { force: true }); } catch {}
-  return pid;
+  return { stoppedPid: pid, stillRunningPid: null };
 }
 
 export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
-  const home = opts.home ?? homedir();
-  const store = opts.store ?? getAgyFixpackState(opts.stateDir);
-  const stateDir = opts.stateDir ?? store.stateDir;
-  const manifest = readInstalledManifest(stateDir);
+  const { home, store, stateDir } = resolveEffectiveStateDir(opts);
 
-  const stoppedDaemonPid = stopRunningDaemonIfAny(stateDir);
+  // Preflight: validate BOTH hooks.json and settings.json before stopping daemon or mutating any file
+  // so corrupt JSON never leaves half-uninstalled state behind.
+  const preflightErrors = [
+    preflightJsonObjectFile(agyHooksFilePath(home)),
+    preflightJsonObjectFile(agySettingsFilePath(home)),
+  ].filter((e): e is string => e !== null);
+  if (preflightErrors.length > 0) {
+    return {
+      ok: false,
+      errors: preflightErrors,
+      removedHooks: [],
+      cleanedRulesPath: null,
+      statusLineRestored: false,
+      statusLineRemoved: false,
+      shimRemoved: false,
+      stoppedDaemonPid: null,
+      stillRunningDaemonPid: null,
+      removedManifest: false,
+    };
+  }
 
-  // Disable Tier-2 background runtime flags in config.json so any leftover or restarted loop stays quiescent
   try {
-    const currentCfg = store.getConfig();
-    store.updateConfig({
-      autoCompact: false,
-      keepalive: { ...currentCfg.keepalive, enabled: false },
-      statusline: { ...currentCfg.statusline, enabled: false },
+    const manifest = readInstalledManifest(stateDir);
+    const daemonStop = stopRunningDaemonIfAny(stateDir);
+
+    // Disable Tier-2 background runtime flags in config.json so any leftover or restarted loop stays quiescent
+    try {
+      const currentCfg = store.getConfig();
+      store.updateConfig({
+        autoCompact: false,
+        keepalive: { ...currentCfg.keepalive, enabled: false },
+        statusline: { ...currentCfg.statusline, enabled: false },
+      });
+    } catch {
+      // non-fatal if state dir is read-only
+    }
+
+    const { removedKeys } = uninstallAgyFixpackHooks(home, stateDir);
+
+    let cleanedRulesPath: string | null = null;
+    if (manifest?.rulesFilePath && manifest.rulesMode) {
+      cleanupManagedRules(manifest.rulesFilePath, manifest.rulesMode, manifest.rulesCreatedFile === true);
+      cleanedRulesPath = manifest.rulesFilePath;
+    }
+    for (const candidate of [
+      join(home, ".gemini", "config", "rules", "agy-fixpack.md"),
+      join(home, ".gemini", "config", "rules", "agy-next.md"),
+      ...(opts.projectDir
+        ? [
+            join(opts.projectDir, ".agents", "rules", "agy-fixpack.md"),
+            join(opts.projectDir, ".agents", "rules", "agy-next.md"),
+          ]
+        : []),
+    ]) {
+      if (existsSync(candidate)) {
+        try {
+          rmSync(candidate, { force: true });
+          cleanedRulesPath ??= candidate;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (opts.projectDir) {
+      const projAgents = join(opts.projectDir, "AGENTS.md");
+      if (existsSync(projAgents)) {
+        const before = readFileSync(projAgents, "utf8");
+        const after = removeFencedBlock(before);
+        if (after !== before) {
+          writeAtomic(projAgents, after);
+          cleanedRulesPath ??= projAgents;
+        }
+      }
+    }
+
+    const slRes = uninstallAgyFixpackStatusLine({
+      home,
+      stateDir,
+      hadPrevious: manifest?.statusLineHadPrevious,
+      previousValue: manifest?.statusLineBackup,
     });
-  } catch {
-    // non-fatal if state dir is read-only
-  }
 
-  const { removedKeys } = uninstallAgyFixpackHooks(home, stateDir);
+    const shimRes = uninstallAgyShim({
+      home,
+      shimDir: opts.shimDir ?? manifest?.shimDir ?? undefined,
+    });
 
-  let cleanedRulesPath: string | null = null;
-  if (manifest?.rulesFilePath && manifest.rulesMode) {
-    cleanupManagedRules(manifest.rulesFilePath, manifest.rulesMode, manifest.rulesCreatedFile === true);
-    cleanedRulesPath = manifest.rulesFilePath;
-  }
-  for (const candidate of [
-    join(home, ".gemini", "config", "rules", "agy-fixpack.md"),
-    join(home, ".gemini", "config", "rules", "agy-next.md"),
-    ...(opts.projectDir
-      ? [
-          join(opts.projectDir, ".agents", "rules", "agy-fixpack.md"),
-          join(opts.projectDir, ".agents", "rules", "agy-next.md"),
-        ]
-      : []),
-  ]) {
-    if (existsSync(candidate)) {
-      try {
-        rmSync(candidate, { force: true });
-        cleanedRulesPath ??= candidate;
-      } catch {
-        // ignore
+    let removedManifest = false;
+    for (const mPath of [manifestFilePath(stateDir), legacyManifestFilePath(stateDir)]) {
+      if (existsSync(mPath)) {
+        rmSync(mPath, { force: true });
+        removedManifest = true;
       }
     }
+
+    return {
+      ok: true,
+      errors: [],
+      removedHooks: removedKeys,
+      cleanedRulesPath,
+      statusLineRestored: slRes.restored,
+      statusLineRemoved: slRes.removed,
+      shimRemoved: shimRes.removed,
+      stoppedDaemonPid: daemonStop.stoppedPid,
+      stillRunningDaemonPid: daemonStop.stillRunningPid,
+      removedManifest,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+      removedHooks: [],
+      cleanedRulesPath: null,
+      statusLineRestored: false,
+      statusLineRemoved: false,
+      shimRemoved: false,
+      stoppedDaemonPid: null,
+      stillRunningDaemonPid: null,
+      removedManifest: false,
+    };
   }
-  if (opts.projectDir) {
-    const projAgents = join(opts.projectDir, "AGENTS.md");
-    if (existsSync(projAgents)) {
-      const before = readFileSync(projAgents, "utf8");
-      const after = removeFencedBlock(before);
-      if (after !== before) {
-        writeAtomic(projAgents, after);
-        cleanedRulesPath ??= projAgents;
-      }
-    }
-  }
-
-  const slRes = uninstallAgyFixpackStatusLine({
-    home,
-    stateDir,
-    hadPrevious: manifest?.statusLineHadPrevious,
-    previousValue: manifest?.statusLineBackup,
-  });
-
-  const shimRes = uninstallAgyShim({
-    home,
-    shimDir: opts.shimDir ?? manifest?.shimDir ?? undefined,
-  });
-
-  let removedManifest = false;
-  for (const mPath of [manifestFilePath(stateDir), legacyManifestFilePath(stateDir)]) {
-    if (existsSync(mPath)) {
-      rmSync(mPath, { force: true });
-      removedManifest = true;
-    }
-  }
-
-  return {
-    removedHooks: removedKeys,
-    cleanedRulesPath,
-    statusLineRestored: slRes.restored,
-    statusLineRemoved: slRes.removed,
-    shimRemoved: shimRes.removed,
-    stoppedDaemonPid,
-    removedManifest,
-  };
 }
 
 export const uninstallAgyFixpackSuite = uninstallAll;
@@ -824,9 +912,7 @@ function loadFeatureStateContext(opts: FeatureOpOptions): {
   outputCapBytes: number;
   shimDir?: string;
 } {
-  const home = opts.home ?? homedir();
-  const store = opts.store ?? getAgyFixpackState(opts.stateDir);
-  const stateDir = opts.stateDir ?? store.stateDir;
+  const { home, store, stateDir } = resolveEffectiveStateDir(opts);
   const manifest = readInstalledManifest(stateDir);
   const selections = manifest ? normalizeModuleSelections(manifest.selections) : buildNeutralBaseSelections();
   const cfg = store.getConfig();
@@ -1269,17 +1355,8 @@ export function configureFeature(
           const b = parseBool(rawVal);
           if (b === null) errors.push(`Invalid boolean for ${k}`);
           else next.moduleA.subagentBudgetGuard = b;
-        } else if (k === "warnTokens") {
-          const n = parsePositiveInt(rawVal);
-          if (!n || n < 50_000) errors.push("warnTokens must be >= 50000");
-          else cfgPatch.subagent = { ...(cfgPatch.subagent ?? ctx.cfg.subagent), warnTokens: n };
-        } else if (k === "hardLimitTokens") {
-          const n = parsePositiveInt(rawVal);
-          if (!n || n < 60_000 || n > CONTEXT_CAP_MAX_TOKENS) {
-            errors.push(`hardLimitTokens must be between 60,000 and ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()}`);
-          } else {
-            cfgPatch.subagent = { ...(cfgPatch.subagent ?? ctx.cfg.subagent), hardLimitTokens: n };
-          }
+        } else if (k === "warnTokens" || k === "hardLimitTokens") {
+          errors.push(`Key '${k}' for subagent-guard is retired: subagent context and compaction are 100% natively managed by agy.`);
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }
@@ -1405,10 +1482,6 @@ export function configureFeature(
     };
   }
 
-  if (Object.keys(cfgPatch).length > 0) {
-    ctx.store.updateConfig(cfgPatch);
-  }
-
   const res = applyModuleSelections({
     selections: next,
     preset: "custom",
@@ -1419,6 +1492,7 @@ export function configureFeature(
     sessionBinding: nextSessionBinding,
     outputCapBytes: nextOutputCapBytes,
     shimDir: ctx.shimDir,
+    configPatch: Object.keys(cfgPatch).length > 0 ? cfgPatch : undefined,
   });
   const hooks = getHookInstallStatus(ctx.home);
   const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;

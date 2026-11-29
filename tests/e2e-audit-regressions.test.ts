@@ -99,7 +99,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       expect(kaOffRes.status).toBe(0);
 
       // 3. Verify fresh subprocess sees persisted 180k & keepalive OFF (no double-nested agy-fixpack/agy-fixpack!)
-      const defaultStateDir = defaultAgyFixpackStateDir(tmpHome);
+      const defaultStateDir = join(tmpHome, ".local", "state", "agy-fixpack");
       expect(existsSync(join(defaultStateDir, "config.json"))).toBe(true);
       expect(existsSync(join(defaultStateDir, "agy-fixpack", "config.json"))).toBe(false);
 
@@ -699,7 +699,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       const hooksNow = JSON.parse(readFileSync(agyHooksFilePath(tmpHome), "utf8"));
       expect(hooksNow["agy-fixpack-auto-approve"].PreToolUse[0].hooks[0].timeout).toBe(24);
 
-      const defaultStateDir = defaultAgyFixpackStateDir(tmpHome);
+      const defaultStateDir = join(tmpHome, ".local", "state", "agy-fixpack");
       const cfg = JSON.parse(readFileSync(join(defaultStateDir, "config.json"), "utf8"));
       expect(cfg.summarizer.backend).toBe("openai-compatible");
       expect(cfg.summarizer.apiBaseUrl).toBe("http://127.0.0.1:8000/v1");
@@ -740,6 +740,221 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       expect(calls).toBe(2);
     } finally {
       rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("Round-3 Audit P1-1..P1-4: custom statusLine survives re-apply+uninstall, BOM/empty JSON works, corrupt uninstall aborts cleanly, and --home isolates stateDir", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-fp-r3-p1-14-"));
+    const homeH1 = join(root, "H1");
+    const homeH2 = join(root, "H2");
+    const proj = join(root, "proj");
+    mkdirSync(homeH1, { recursive: true });
+    mkdirSync(homeH2, { recursive: true });
+    mkdirSync(proj, { recursive: true });
+    const isoEnv = { ...process.env, HOME: homeH1, USERPROFILE: homeH1 };
+    delete (isoEnv as Record<string, string | undefined>).AGY_FIXPACK_STATE_DIR;
+    const runCli = (args: string[], env = isoEnv) =>
+      spawnSync(process.execPath, ["run", CLI_ENTRY, ...args], {
+        encoding: "utf8",
+        env: env as NodeJS.ProcessEnv,
+        cwd: proj,
+        timeout: 15_000,
+      });
+
+    try {
+      // P1-1: Pre-existing statusLine -> install -> user replaces with USER_NEW -> feature config -> uninstall MUST preserve USER_NEW!
+      const h1Settings = agySettingsFilePath(homeH1);
+      mkdirSync(dirname(h1Settings), { recursive: true });
+      writeFileSync(h1Settings, JSON.stringify({ statusLine: { type: "command", command: "echo ORIGINAL", enabled: true } }), "utf8");
+
+      expect(runCli(["setup", "--preset", "minimal", "--yes"]).status).toBe(0);
+      writeFileSync(h1Settings, JSON.stringify({ statusLine: { type: "command", command: "echo USER_NEW", enabled: true } }), "utf8");
+
+      const cfgRes = runCli(["feature", "config", "compaction", "--set", "contextCap=240000"]);
+      expect(cfgRes.status).toBe(0);
+      expect(JSON.parse(readFileSync(h1Settings, "utf8")).statusLine.command).toBe("echo USER_NEW");
+
+      const unRes = runCli(["uninstall"]);
+      expect(unRes.status).toBe(0);
+      expect(JSON.parse(readFileSync(h1Settings, "utf8")).statusLine.command).toBe("echo USER_NEW");
+
+      // P1-2a: 0-byte settings.json & UTF-8 BOM settings.json both install cleanly without crashing
+      writeFileSync(h1Settings, "", "utf8");
+      expect(runCli(["setup", "--preset", "unattended", "--yes"]).status).toBe(0);
+      expect(runCli(["uninstall"]).status).toBe(0);
+
+      writeFileSync(h1Settings, `\uFEFF${JSON.stringify({ theme: "dark" })}`, "utf8");
+      expect(runCli(["setup", "--preset", "unattended", "--yes"]).status).toBe(0);
+      expect(JSON.parse(readFileSync(h1Settings, "utf8")).theme).toBe("dark");
+
+      // P1-2b: Corrupt settings.json aborts feature config with ZERO config.json mutation
+      const h1ConfigPath = join(homeH1, ".local", "state", "agy-fixpack", "config.json");
+      const capBefore = JSON.parse(readFileSync(h1ConfigPath, "utf8")).contextCap;
+      const savedGoodSettings = readFileSync(h1Settings, "utf8");
+      writeFileSync(h1Settings, "{ broken json", "utf8");
+      const badCfg = runCli(["feature", "config", "compaction", "--set", "contextCap=150000"]);
+      expect(badCfg.status).toBe(1);
+      expect(JSON.parse(readFileSync(h1ConfigPath, "utf8")).contextCap).toBe(capBefore);
+      writeFileSync(h1Settings, savedGoodSettings, "utf8");
+
+      // P1-3: Corrupt hooks.json aborts uninstall with zero writes & no raw stack trace
+      const h1Hooks = agyHooksFilePath(homeH1);
+      const savedGoodHooks = readFileSync(h1Hooks, "utf8");
+      const rulesPath = join(homeH1, ".gemini", "config", "rules", "agy-fixpack.md");
+      expect(existsSync(rulesPath)).toBe(true);
+      writeFileSync(h1Hooks, "{ corrupt hooks", "utf8");
+      const badUn = runCli(["uninstall"]);
+      expect(badUn.status).toBe(1);
+      expect(badUn.stderr).not.toContain("at readJsonObjectFile");
+      expect(JSON.parse(readFileSync(h1ConfigPath, "utf8")).autoCompact).toBe(true);
+      expect(existsSync(rulesPath)).toBe(true);
+      writeFileSync(h1Hooks, savedGoodHooks, "utf8");
+
+      // P1-4: --home H2 writes H2's stateDir & manifest inside H2, never polluting H1
+      const h2Setup = runCli(["setup", "--preset", "minimal", "--yes", "--home", homeH2]);
+      expect(h2Setup.status).toBe(0);
+      const h2StateDir = join(homeH2, ".local", "state", "agy-fixpack");
+      expect(existsSync(join(h2StateDir, "installed-manifest.json"))).toBe(true);
+      const h2HooksRaw = readFileSync(agyHooksFilePath(homeH2), "utf8");
+      expect(h2HooksRaw).not.toContain(homeH1);
+      expect(runCli(["uninstall", "--home", homeH2]).status).toBe(0);
+      // H1 manifest MUST still exist untouched!
+      expect(existsSync(join(homeH1, ".local", "state", "agy-fixpack", "installed-manifest.json"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it("Round-3 Audit P1-5, P1-6 & P2-1: L0 blocks shell self-protection & rm /*/\"$HOME\", Windows Remove-Item .\\dist not mis-denied, L1 bounds cat/Get-Content & package.json", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-r3-perms-"));
+    const ws = join(tmp, "ws");
+    const fakeHome = join(tmp, "home");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini"), { recursive: true });
+    writeFileSync(join(ws, "README.md"), "# hi\n", "utf8");
+    writeFileSync(join(fakeHome, ".gemini", "oauth_creds.json"), "{}", "utf8");
+
+    try {
+      // P1-5: L0 shell self-protection + rm /* + rm "$HOME" denied in BOTH smart and blacklist-only
+      for (const mode of ["smart", "blacklist-only"] as const) {
+        for (const cmd of [
+          "cp evil.json ~/.gemini/config/hooks.json",
+          "Copy-Item x .git\\hooks\\pre-commit",
+          "echo x > ~/.gemini/config/hooks.json",
+          "rm -rf /*",
+          'rm -rf "$HOME"',
+        ]) {
+          const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, mode, { home: fakeHome });
+          expect(r.decision).toBe("deny");
+        }
+      }
+
+      // P2-1: Windows Remove-Item on workspace subdir .\dist is NOT falsely L0-denied (escalates to ask in smart mode)
+      const rmDist = evaluateToolUse(
+        { cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "Remove-Item -Recurse -Force .\\dist" } } },
+        "smart",
+        { home: fakeHome },
+      );
+      expect(rmDist.decision).toBe("ask");
+      const rmDriveRoot = evaluateToolUse(
+        { cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "Remove-Item -Recurse -Force C:\\" } } },
+        "smart",
+        { home: fakeHome },
+      );
+      expect(rmDriveRoot.decision).toBe("deny");
+
+      // P1-6: cat / Get-Content outside workspace escalated to ask; inside workspace allowed; package.json write escalated
+      for (const cmd of [
+        "cat ~/.gemini/oauth_creds.json",
+        "Get-Content ~/.gemini/oauth_creds.json",
+        "cat ../../../.npmrc",
+      ]) {
+        const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, "smart", { home: fakeHome });
+        expect(r.decision).toBe("ask");
+      }
+      const catInWs = evaluateToolUse(
+        { cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat README.md" } } },
+        "smart",
+        { home: fakeHome },
+      );
+      expect(catInWs.decision).toBe("allow");
+
+      const pkgWrite = evaluateToolUse(
+        { cwd: ws, toolCall: { name: "write_file", args: { Path: join(ws, "package.json") } } },
+        "smart",
+        { home: fakeHome },
+      );
+      expect(pkgWrite.decision).toBe("ask");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Round-3 Audit P1-8, P1-9, P2-4..P2-7: Windows agy.ps1 shim, TUI space/arrow/confirm-uninstall, and CLI flag parsing", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-r3-tui-cli-"));
+    const home = join(tmp, "home");
+    const shimDir = join(tmp, "shim");
+    mkdirSync(home, { recursive: true });
+    const isoEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete (isoEnv as Record<string, string | undefined>).AGY_FIXPACK_STATE_DIR;
+
+    try {
+      // P1-8: Windows shim installs both agy.cmd and agy.ps1 (@args), uninstall removes both
+      const { installAgyShim, uninstallAgyShim } = await import("../src/core/shim-manager.ts");
+      installAgyShim({ home, shimDir, platform: "win32" });
+      expect(existsSync(join(shimDir, "agy.cmd"))).toBe(true);
+      expect(existsSync(join(shimDir, "agy.ps1"))).toBe(true);
+      const ps1 = readFileSync(join(shimDir, "agy.ps1"), "utf8");
+      expect(ps1).toContain("@args");
+      expect(ps1).toContain("AGY_FIXPACK_SHIM_MARKER");
+      uninstallAgyShim({ home, shimDir, platform: "win32" });
+      expect(existsSync(join(shimDir, "agy.cmd"))).toBe(false);
+      expect(existsSync(join(shimDir, "agy.ps1"))).toBe(false);
+
+      // P1-9 & P2-7: TUI edit mode turns "space" into " " and ignores arrows/tab; confirm-uninstall ignores Enter
+      const tuiState = createTuiState("en", { home, projectDir: tmp, stateDir: join(tmp, "state") });
+      tuiState.tab = "tier2";
+      tuiState.mode = "edit";
+      tuiState.editBuffer = "";
+      for (const k of ["G", "4", "space", "left", "right", "up", "down", "tab"]) {
+        applyTuiKey(tuiState, k);
+      }
+      expect(tuiState.editBuffer).toBe("G4 ");
+
+      tuiState.mode = "confirm-uninstall";
+      applyTuiKey(tuiState, "enter");
+      expect(String(tuiState.mode)).toBe("browse");
+      expect(tuiState.toast?.text).toContain("cancelled");
+
+      // P2-4, P2-5, P2-6: --lang=zh, doctor --help, leading --state-dir before subcommand, feature unknown flag, retired subagent-guard key
+      const runCli = (args: string[]) =>
+        spawnSync(process.execPath, ["run", CLI_ENTRY, ...args], {
+          encoding: "utf8",
+          env: isoEnv as NodeJS.ProcessEnv,
+          cwd: tmp,
+          timeout: 15_000,
+        });
+
+      const rLangEq = runCli(["setup", "--lang=zh", "--help"]);
+      expect(rLangEq.status).toBe(0);
+      expect(rLangEq.stdout).toContain("用法");
+
+      const rDocHelp = runCli(["doctor", "--help"]);
+      expect(rDocHelp.status).toBe(0);
+      expect(rDocHelp.stdout).toContain("Usage: agy-fixpack doctor");
+
+      const rLeadingFlag = runCli(["--state-dir", join(tmp, "s"), "setup", "--help"]);
+      expect(rLeadingFlag.status).toBe(0);
+      expect(rLeadingFlag.stdout).toContain("Usage: agy-fixpack setup");
+
+      const rFeatTypo = runCli(["feature", "list", "--unknown-typo"]);
+      expect(rFeatTypo.status).toBe(1);
+
+      const rRetired = runCli(["feature", "config", "subagent-guard", "--set", "warnTokens=100000"]);
+      expect(rRetired.status).toBe(1);
+      expect(rRetired.stderr + rRetired.stdout).toContain("retired");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
 });

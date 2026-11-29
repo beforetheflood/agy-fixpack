@@ -151,14 +151,17 @@ export interface AgyNamedHookSpec {
 type HooksFileMap = Record<string, AgyNamedHookSpec | unknown>;
 
 /**
- * Strictly distinguishes `ENOENT` (starts clean `{}`) from corrupt/unparseable `hooks.json`
- * (throws an error rather than silently overwriting all existing user hooks).
+ * Strictly distinguishes `ENOENT` or empty/whitespace-only files (starts clean `{}`),
+ * strips a leading UTF-8 BOM (common on Windows PowerShell 5.1), and throws on corrupt
+ * JSON or non-object top-level values rather than silently overwriting user config.
  */
-function readHooksJsonStrict(filePath: string): HooksFileMap {
+export function readJsonObjectFile(filePath: string): Record<string, unknown> {
   if (!existsSync(filePath)) return {};
+  const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").trim();
+  if (!raw) return {};
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    parsed = JSON.parse(raw);
   } catch (err) {
     throw new Error(
       `Refusing to modify unparseable ${filePath}: ${err instanceof Error ? err.message : String(err)}. Fix the JSON syntax first.`,
@@ -167,7 +170,11 @@ function readHooksJsonStrict(filePath: string): HooksFileMap {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Refusing to modify ${filePath}: top-level value must be a JSON object.`);
   }
-  return parsed as HooksFileMap;
+  return parsed as Record<string, unknown>;
+}
+
+function readHooksJsonStrict(filePath: string): HooksFileMap {
+  return readJsonObjectFile(filePath);
 }
 
 function readHooksJsonLenient(filePath: string): HooksFileMap {
@@ -499,10 +506,31 @@ export function uninstallAgyFixpackHooks(
   return { status: getHookInstallStatus(home), removedKeys: removedKeys.sort() };
 }
 
-function isManagedStatusLineValue(val: unknown): val is Record<string, unknown> {
+export function isManagedStatusLineValue(val: unknown): val is Record<string, unknown> {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
   const cmd = (val as Record<string, unknown>).command;
   return typeof cmd === "string" && /agy-statusline\.mjs/i.test(cmd);
+}
+
+export function getCurrentStatusLineEntry(home: string = homedir()): {
+  exists: boolean;
+  managed: boolean;
+  value: unknown;
+} {
+  const settingsFilePath = agySettingsFilePath(home);
+  const settings = readJsonObjectFile(settingsFilePath);
+  const sl = settings["statusLine"];
+  if (sl === undefined || sl === null) {
+    return { exists: false, managed: false, value: undefined };
+  }
+  return { exists: true, managed: isManagedStatusLineValue(sl), value: sl };
+}
+
+export function clearSettingsRawBackup(stateDir: string | undefined): void {
+  const bp = rawBackupPath(stateDir, "settings");
+  if (bp && existsSync(bp)) {
+    try { rmSync(bp, { force: true }); } catch {}
+  }
 }
 
 /**

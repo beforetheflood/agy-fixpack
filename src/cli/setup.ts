@@ -11,9 +11,13 @@ import { applyModuleSelections, PRESET_SELECTIONS } from "./installer.ts";
 import { runSetupTui } from "./setup-tui.ts";
 
 function parseArg(argv: readonly string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx < 0) return undefined;
-  return argv[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (a === flag) return argv[i + 1];
+    if (a.startsWith(prefix)) return a.slice(prefix.length);
+  }
+  return undefined;
 }
 
 function printHelp(lang: CliLang): void {
@@ -63,6 +67,13 @@ function validateSetupArgs(argv: readonly string[], lang: CliLang): string | nul
         return tr(lang, `Missing value for option "${a}".`, `选项 "${a}" 缺少参数值。`);
       }
       i += 1;
+      continue;
+    }
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0 && SETUP_VALUE_FLAGS.has(a.slice(0, eqIdx))) {
+      if (a.slice(eqIdx + 1).length === 0) {
+        return tr(lang, `Missing value for option "${a.slice(0, eqIdx)}".`, `选项 "${a.slice(0, eqIdx)}" 缺少参数值。`);
+      }
       continue;
     }
     return tr(lang, `Unknown option "${a}". Run \`agy-fixpack setup --help\`.`, `未知参数 "${a}"，请运行 \`agy-fixpack setup --help\` 查看用法。`);

@@ -8,9 +8,13 @@ import { detectCliLang, tr } from "./i18n.ts";
 import { isValidFeatureId, uninstallAll, uninstallSingleFeature } from "./installer.ts";
 
 function parseArg(argv: readonly string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx < 0) return undefined;
-  return argv[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (a === flag) return argv[i + 1];
+    if (a.startsWith(prefix)) return a.slice(prefix.length);
+  }
+  return undefined;
 }
 
 function printHelp(lang: "en" | "zh"): void {
@@ -60,6 +64,13 @@ function validateUninstallArgs(argv: readonly string[], lang: "en" | "zh"): stri
         return tr(lang, `Missing value for option "${a}".`, `选项 "${a}" 缺少参数值。`);
       }
       i += 1;
+      continue;
+    }
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0 && UNINSTALL_VALUE_FLAGS.has(a.slice(0, eqIdx))) {
+      if (a.slice(eqIdx + 1).length === 0) {
+        return tr(lang, `Missing value for option "${a.slice(0, eqIdx)}".`, `选项 "${a.slice(0, eqIdx)}" 缺少参数值。`);
+      }
       continue;
     }
     return tr(lang, `Unknown option "${a}". Run \`agy-fixpack uninstall --help\`.`, `未知参数 "${a}"，请运行 \`agy-fixpack uninstall --help\` 查看用法。`);
@@ -114,15 +125,25 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
 
   const res = uninstallAll({ home, projectDir, stateDir, shimDir });
   if (jsonMode) {
-    console.log(JSON.stringify({ ok: true, ...res }, null, 2));
-    return 0;
+    console.log(JSON.stringify(res, null, 2));
+    return res.ok ? 0 : 1;
   }
+  if (!res.ok) {
+    console.error(`[agy-fixpack] ${tr(lang, "Uninstall aborted", "卸载已中止")}: ${res.errors.join("; ")}`);
+    return 1;
+  }
+  const daemonStatus =
+    res.stoppedDaemonPid !== null
+      ? `pid=${res.stoppedDaemonPid}`
+      : res.stillRunningDaemonPid !== null
+        ? `still running pid=${res.stillRunningDaemonPid}`
+        : "none";
   console.log(tr(lang, "[agy-fixpack] Uninstall complete.", "[agy-fixpack] 卸载完成。"));
   console.log(`  ${tr(lang, "Removed hook keys", "移除的 Hook 键")} : ${res.removedHooks.join(", ") || "none"}`);
   console.log(`  ${tr(lang, "Cleaned rules    ", "清理的规则文件")} : ${res.cleanedRulesPath ?? "none"}`);
   console.log(`  ${tr(lang, "StatusLine reset ", "状态栏恢复/移除")} : restored=${res.statusLineRestored}, removed=${res.statusLineRemoved}`);
   console.log(`  ${tr(lang, "Removed agy-shim ", "移除 agy-shim  ")} : ${res.shimRemoved}`);
-  console.log(`  ${tr(lang, "Stopped daemon   ", "停止后台守护进程")} : ${res.stoppedDaemonPid !== null ? `pid=${res.stoppedDaemonPid}` : "none"}`);
+  console.log(`  ${tr(lang, "Stopped daemon   ", "停止后台守护进程")} : ${daemonStatus}`);
   console.log(`  ${tr(lang, "Removed manifest ", "移除配置清单  ")} : ${res.removedManifest}`);
   console.log(
     tr(

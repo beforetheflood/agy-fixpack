@@ -165,6 +165,10 @@ function quotePosixSingle(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+function quotePowerShellSingle(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 function buildWindowsShimContent(bunBin: string, entryScript: string): string {
   const safeBun = bunBin.replace(/[\r\n"]/g, "");
   const safeEntry = entryScript.replace(/[\r\n"]/g, "");
@@ -180,6 +184,37 @@ function buildWindowsShimContent(bunBin: string, entryScript: string): string {
     "exit /b %ERRORLEVEL%",
     "",
   ].join("\r\n");
+}
+
+function buildWindowsPs1ShimContent(bunBin: string, entryScript: string): string {
+  const safeBun = quotePowerShellSingle(bunBin.replace(/[\r\n]/g, ""));
+  const safeEntry = quotePowerShellSingle(entryScript.replace(/[\r\n]/g, ""));
+  return [
+    `# ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+    `$bun = ${safeBun}`,
+    `$entry = ${safeEntry}`,
+    "if (Test-Path -LiteralPath $bun) {",
+    "  & $bun run $entry agy @args",
+    "} else {",
+    "  & bun run $entry agy @args",
+    "}",
+    "exit $LASTEXITCODE",
+    "",
+  ].join("\r\n");
+}
+
+function writeFileAtomicShim(targetPath: string, content: string, mode: number, chmodExec: boolean): void {
+  const tmp = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, { encoding: "utf8", mode });
+    if (chmodExec) {
+      chmodSync(tmp, 0o755);
+    }
+    renameSync(tmp, targetPath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
 }
 
 function buildPosixShimContent(bunBin: string, entryScript: string): string {
@@ -202,7 +237,10 @@ export function getAgyShimStatus(opts: ShimOptions = {}): AgyShimStatus {
   const home = opts.home ?? env["HOME"] ?? env["USERPROFILE"] ?? homedir();
   const shimDir = opts.shimDir ?? defaultShimDir(home);
   const shimPath = join(shimDir, shimFileName(platform));
-  const installed = existsSync(shimPath) && isOurShimFile(shimPath);
+  const ps1Path = join(shimDir, "agy.ps1");
+  const installed =
+    (existsSync(shimPath) && isOurShimFile(shimPath)) ||
+    (platform === "win32" && existsSync(ps1Path) && isOurShimFile(ps1Path));
   const onPath = isDirOnPath(shimDir, env, platform);
   const realAgyPath = resolveRealAgyBinary({ shimDir, home, env, platform });
 
@@ -216,8 +254,9 @@ export function getAgyShimStatus(opts: ShimOptions = {}): AgyShimStatus {
 }
 
 /**
- * Installs a cross-platform PATH shim (`agy.cmd` on Windows, `agy` 0o755 on Linux/macOS)
- * inside `shimDir` (`~/.local/bin/agy-fixpack-shim`). Never modifies the native `agy` binary.
+ * Installs a cross-platform PATH shim (`agy.ps1` + `agy.cmd` on Windows so PowerShell preserves
+ * multiline arguments verbatim via `@args`, and `agy` 0o755 on Linux/macOS) inside `shimDir`.
+ * Never modifies the native `agy` binary.
  */
 export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
   const platform = opts.platform ?? process.platform;
@@ -230,28 +269,18 @@ export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
   const shimPath = join(shimDir, shimFileName(platform));
 
   mkdirSync(shimDir, { recursive: true });
-  const content =
-    platform === "win32"
-      ? buildWindowsShimContent(bunBin, entryScript)
-      : buildPosixShimContent(bunBin, entryScript);
-
-  const tmp = `${shimPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, content, { encoding: "utf8", mode: platform === "win32" ? 0o644 : 0o755 });
-    if (platform !== "win32") {
-      chmodSync(tmp, 0o755);
-    }
-    renameSync(tmp, shimPath);
-  } catch (err) {
-    try { rmSync(tmp, { force: true }); } catch {}
-    throw err;
+  if (platform === "win32") {
+    writeFileAtomicShim(shimPath, buildWindowsShimContent(bunBin, entryScript), 0o644, false);
+    writeFileAtomicShim(join(shimDir, "agy.ps1"), buildWindowsPs1ShimContent(bunBin, entryScript), 0o644, false);
+  } else {
+    writeFileAtomicShim(shimPath, buildPosixShimContent(bunBin, entryScript), 0o755, true);
   }
 
   return getAgyShimStatus({ home, shimDir, env, platform });
 }
 
 /**
- * Cleanly removes ONLY our managed shim file (verified via `AGY_FIXPACK_SHIM_MARKER`)
+ * Cleanly removes ONLY our managed shim files (verified via `AGY_FIXPACK_SHIM_MARKER`)
  * and removes `shimDir` if empty. Never deletes unrelated user executables.
  */
 export function uninstallAgyShim(opts: ShimOptions = {}): { removed: boolean; status: AgyShimStatus } {
@@ -259,12 +288,19 @@ export function uninstallAgyShim(opts: ShimOptions = {}): { removed: boolean; st
   const env = opts.env ?? process.env;
   const home = opts.home ?? env["HOME"] ?? env["USERPROFILE"] ?? homedir();
   const shimDir = opts.shimDir ?? defaultShimDir(home);
-  const shimPath = join(shimDir, shimFileName(platform));
+  const candidates =
+    platform === "win32"
+      ? [join(shimDir, shimFileName(platform)), join(shimDir, "agy.ps1")]
+      : [join(shimDir, shimFileName(platform))];
 
   let removed = false;
-  if (existsSync(shimPath) && isOurShimFile(shimPath)) {
-    rmSync(shimPath, { force: true });
-    removed = true;
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && isOurShimFile(candidate)) {
+      rmSync(candidate, { force: true });
+      removed = true;
+    }
+  }
+  if (removed) {
     try {
       if (existsSync(shimDir) && readdirSync(shimDir).length === 0) {
         rmSync(shimDir, { recursive: true, force: true });

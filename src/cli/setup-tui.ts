@@ -807,14 +807,14 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     descEn: "Skip keepalive pings below this context size so small chats never waste requests (default 120,000).",
     descZh: "低于该上下文大小时不发保活，避免小对话浪费请求（默认 120,000）。",
     kind: "number",
-    min: 20_000,
+    min: 0,
     max: 400_000,
     step: 20_000,
     unit: "tok",
     getValue: (s) => s.config.keepalive.minTokensRoi,
     setValue: (s, v) => {
       const n = Number(v);
-      if (!Number.isFinite(n) || n < 20_000 || n > 400_000) return "Range: 20000 - 400000";
+      if (!Number.isFinite(n) || n < 0 || n > 400_000) return "Range: 0 - 400000";
       s.config.keepalive.minTokensRoi = Math.floor(n);
       return null;
     },
@@ -826,17 +826,17 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     groupZh: "闭环提示词缓存保活",
     labelEn: "Idle Ping Interval",
     labelZh: "空闲保活间隔 (秒)",
-    descEn: "Default 195s uses model-aware cadence (Gemini 4 = 195s, Claude = 270s); any custom value overrides directly (60 - 600s).",
-    descZh: "默认 195s 自动按模型适配（Gemini 4=195s，Claude=270s）；自定义值将直接生效（60 - 600s）。",
+    descEn: "Default 195s uses model-aware cadence (Gemini 4 = 195s, Claude = 270s); any custom value overrides directly (30 - 600s).",
+    descZh: "默认 195s 自动按模型适配（Gemini 4=195s，Claude=270s）；自定义值将直接生效（30 - 600s）。",
     kind: "number",
-    min: 60,
+    min: 30,
     max: 600,
     step: 15,
     unit: "s",
     getValue: (s) => s.config.keepalive.intervalsSec[0] ?? 195,
     setValue: (s, v) => {
       const n = Number(v);
-      if (!Number.isFinite(n) || n < 60 || n > 600) return "Range: 60 - 600";
+      if (!Number.isFinite(n) || n < 30 || n > 600) return "Range: 30 - 600";
       s.config.keepalive.intervalsSec = [Math.floor(n)];
       return null;
     },
@@ -907,11 +907,6 @@ export function createTuiState(lang: CliLang, ctx: TuiContext): TuiState {
   const selections = structuredClone(getEffectiveSelections(ctx.stateDir));
   const manifest = readInstalledManifest(ctx.stateDir);
 
-  // Normalize any legacy external moduleB choice cleanly to builtin-output-cap or none
-  if (selections.moduleB !== "builtin-output-cap" && selections.moduleB !== "none") {
-    selections.moduleB = "none";
-  }
-
   return {
     lang,
     tab: "tier1",
@@ -962,34 +957,7 @@ export function applyPresetToTuiState(state: TuiState, presetId: TuiPresetId): v
 export function saveTuiState(state: TuiState): { ok: boolean; message: string } {
   const store = getAgyFixpackState(state.ctx.stateDir);
 
-  // 1. Persist full config first so applyModuleSelections picks up exact warnTokens, hardLimitTokens, llmJudgeEnabled, etc.
-  store.updateConfig({
-    contextCap: state.config.contextCap,
-    precomputeLead: state.config.precomputeLead,
-    autoCompact: state.selections.moduleA.contextCompaction400k,
-    summarizer: {
-      ...state.config.summarizer,
-      backend: state.selections.moduleA.summarizerMode,
-      agyModel: state.selections.moduleA.summarizerModel || state.config.summarizer.agyModel,
-    },
-    keepalive: {
-      ...state.config.keepalive,
-      enabled: state.selections.moduleA.keepaliveCacheWarm,
-    },
-    subagent: {
-      ...state.config.subagent,
-      enabled: state.selections.moduleA.subagentBudgetGuard,
-    },
-    statusline: {
-      ...state.config.statusline,
-      enabled: state.selections.statusline?.enabled !== false,
-      preset: state.selections.statusline?.preset ?? state.config.statusline.preset,
-      stackWithDefault: Boolean(state.selections.statusline?.stackWithDefault),
-    },
-    autoApproveJudge: { ...state.config.autoApproveJudge },
-  });
-
-  // 2. Apply hooks, rules, statusLine, shim & manifest atomically
+  // Apply hooks, rules, statusLine, shim, config & manifest atomically (preflights JSON first!)
   const res = applyModuleSelections({
     selections: state.selections,
     preset: "custom",
@@ -1000,6 +968,31 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
     store,
     sessionBinding: state.sessionBinding,
     outputCapBytes: state.outputCapBytes,
+    configPatch: {
+      contextCap: state.config.contextCap,
+      precomputeLead: state.config.precomputeLead,
+      autoCompact: state.selections.moduleA.contextCompaction400k,
+      summarizer: {
+        ...state.config.summarizer,
+        backend: state.selections.moduleA.summarizerMode,
+        agyModel: state.selections.moduleA.summarizerModel || state.config.summarizer.agyModel,
+      },
+      keepalive: {
+        ...state.config.keepalive,
+        enabled: state.selections.moduleA.keepaliveCacheWarm,
+      },
+      subagent: {
+        ...state.config.subagent,
+        enabled: state.selections.moduleA.subagentBudgetGuard,
+      },
+      statusline: {
+        ...state.config.statusline,
+        enabled: state.selections.statusline?.enabled !== false,
+        preset: state.selections.statusline?.preset ?? state.config.statusline.preset,
+        stackWithDefault: Boolean(state.selections.statusline?.stackWithDefault),
+      },
+      autoApproveJudge: { ...state.config.autoApproveJudge },
+    },
   });
 
   if (!res.ok) {
@@ -1072,6 +1065,14 @@ export function applyTuiKey(state: TuiState, key: string): TuiActionResult {
       state.editError = null;
       return "continue";
     }
+    if (key === "space") {
+      state.editBuffer += " ";
+      state.editError = null;
+      return "continue";
+    }
+    if (key === "up" || key === "down" || key === "left" || key === "right" || key === "tab" || key === "shift-tab") {
+      return "continue";
+    }
     // Accept printable characters (including pasted text)
     if (key.length >= 1 && !key.startsWith("\x1b") && !/[\x00-\x1f]/.test(key)) {
       state.editBuffer += key;
@@ -1083,7 +1084,7 @@ export function applyTuiKey(state: TuiState, key: string): TuiActionResult {
   // ── Confirm uninstall modal ───────────────────────────────────────────────
   if (state.mode === "confirm-uninstall") {
     const lower = key.toLowerCase();
-    if (lower === "y" || key === "enter") {
+    if (lower === "y") {
       const res = uninstallAll({
         home: state.ctx.home,
         projectDir: state.ctx.projectDir,
@@ -1091,13 +1092,23 @@ export function applyTuiKey(state: TuiState, key: string): TuiActionResult {
         shimDir: state.ctx.shimDir,
       });
       state.mode = "browse";
+      if (!res.ok) {
+        state.toast = { kind: "err", text: res.errors.join("; ") };
+        return "continue";
+      }
       state.dirty = false;
+      const daemonNote =
+        res.stoppedDaemonPid !== null
+          ? `pid=${res.stoppedDaemonPid}`
+          : res.stillRunningDaemonPid !== null
+            ? `still running pid=${res.stillRunningDaemonPid}`
+            : tr(state.lang, "none", "无");
       state.toast = {
         kind: "ok",
         text: tr(
           state.lang,
-          `Uninstalled cleanly (${res.removedHooks.length} hooks removed, daemon=${res.stoppedDaemonPid ?? "none"}).`,
-          `已完整卸载（移除 ${res.removedHooks.length} 个 Hook，停止守护进程=${res.stoppedDaemonPid ?? "无"}）。`,
+          `Uninstalled cleanly (${res.removedHooks.length} hooks removed, daemon=${daemonNote}).`,
+          `已完整卸载（移除 ${res.removedHooks.length} 个 Hook，守护进程=${daemonNote}）。`,
         ),
       };
       return "continue";
@@ -1510,14 +1521,20 @@ export async function runSetupTui(
     };
 
     const onData = (chunk: Buffer | string) => {
-      const key = parseKeySequence(chunk);
-      const action = applyTuiKey(state, key);
-      if (action === "exit") {
+      try {
+        const key = parseKeySequence(chunk);
+        const action = applyTuiKey(state, key);
+        if (action === "exit") {
+          cleanup();
+          resolveCode(0);
+          return;
+        }
+        render();
+      } catch (err) {
         cleanup();
-        resolveCode(0);
-        return;
+        console.error(`[agy-fixpack] TUI error: ${err instanceof Error ? err.message : String(err)}`);
+        resolveCode(1);
       }
-      render();
     };
 
     output.write(enterAltScreen);

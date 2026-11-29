@@ -31,13 +31,15 @@ const PHASE = parseArg("--phase", "auto"); // "pre" | "post" | "auto"
 const DEFAULT_DECISION = parseArg("--default-decision", "allow") === "ask" ? "ask" : "allow";
 const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024;
 
-// Noisy test/build/lint/script/git/search commands whose stdout/stderr regularly exceeds agy's ~10 KB disk-spill threshold
+// Strictly finite, high-noise verification/build/search commands whose stdout/stderr regularly exceeds agy's ~10 KB disk-spill threshold.
+// Intentionally excludes long-running servers/watchers (`dev`, `start`, `serve`, `up`, `runserver`, bare `node <file>`, `cargo run`, `logs -f`)
+// and verbatim-output commands (`git diff`, `git show`) so streaming output and exact patches are never buffered or truncated.
 const WRAPPABLE_COMMAND_RE =
-  /^\s*(?:(?:bun|npm|pnpm|yarn|npx)\b|(?:node|tsx|ts-node|deno)\b|(?:python3?|pytest|uv|ruff|mypy|flake8|pylint|poetry)\b|(?:vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|vite|webpack|esbuild|turbo|nx)\b|(?:cargo|rustc|go)\b|(?:git)\s+(?:log|diff|status|show|blame|grep|shortlog)\b|(?:docker|kubectl)\s+(?:logs|ps|build|compose|describe|get)\b|(?:make|cmake|ninja|ctest|mvn|gradle|\.?[\\/]gradlew|dotnet|swift|xcodebuild|bazel)\b|(?:rg|grep|fd|tree)\b)/i;
+  /^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:test|build|lint|typecheck|check|ci|install|i|add|update|audit|outdated|run\s+(?:test(?:[:_-][^\s]+)?|build(?:[:_-][^\s]+)?|lint(?:[:_-][^\s]+)?|typecheck(?:[:_-][^\s]+)?|check(?:[:_-][^\s]+)?|fmt|format|verify|ci))\b|npx\s+(?:vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|playwright|turbo|nx|ruff|pytest)\b|(?:pytest|vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|ruff|mypy|flake8|pylint|webpack|esbuild|turbo|nx|rustc|cmake|ninja|ctest|mvn|gradle|\.?[\\/]gradlew|xcodebuild|bazel)\b|(?:cargo)\s+(?:test|build|check|clippy|fmt|doc|bench|nextest)\b|(?:go)\s+(?:test|build|vet|generate|mod)\b|(?:dotnet)\s+(?:test|build|restore|format|pack|publish)\b|(?:python3?)\s+-m\s+(?:pytest|unittest|mypy|ruff|flake8|pylint|pip\s+install)\b|(?:uv)\s+(?:run\s+(?:pytest|ruff|mypy|flake8|pylint)|pip|sync|lock)\b|(?:git)\s+(?:log|status|blame|grep|shortlog)\b|(?:docker)\s+(?:ps|images|build|inspect)\b|(?:kubectl)\s+(?:get|describe)\b|(?:make)\s+(?:test|build|check|lint|all|clean)\b|(?:rg|grep|fd|tree)\b)/i;
 
-// Never rewrite interactive commands, shell chains/redirects/pipelines/subshells/heredocs/multiline, or already-wrapped commands
+// Never rewrite interactive/streaming commands, shell chains/redirects/pipelines/subshells/heredocs/multiline, or already-wrapped commands
 const UNWRAPPABLE_RE =
-  /cli-filter\.mjs|[\r\n<>&|;`$()]|<<|(?:^|\s)(?:--watch|-w|--interactive|-it)(?=\s|$)|\b(?:vim|nano|less|more|top|htop)\b/i;
+  /cli-filter\.mjs|[\r\n<>&|;`$()]|<<|(?:^|\s)(?:--watch|-w|--follow|-f|--interactive|-it|--serve|--open)(?=\s|$)|\b(?:vim|nano|less|more|top|htop|runserver|migrate\s+dev)\b/i;
 
 function readStdinJson() {
   return new Promise((resolvePromise) => {

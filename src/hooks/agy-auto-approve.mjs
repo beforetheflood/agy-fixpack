@@ -64,10 +64,10 @@ const SENSITIVE_COMMAND_ARG_RE =
   /(?:^|[\s"'=\\/])(?:\.ssh(?:[\\/]|$)|\.aws(?:[\\/]|$)|\.gnupg(?:[\\/]|$)|id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|\.env(?:\.(?!example|sample|template)[a-z0-9_-]+)?(?=$|[\s"'./\\]))/i;
 
 const HARD_DENY_COMMAND_PATTERNS = [
-  // rm with -r/-R/--recursive and -f/--force in any order against root/home/parent
-  /\brm\b(?=[^\n]*(?:-[a-z]*[rR]|--recursive))(?=[^\n]*(?:-[a-z]*f|--force))[^\n]*(?:\s+(?:\/|~|\$HOME|C:\\|\\|\.\.)(?:[\s"'\\/]|$))/i,
-  // PowerShell Remove-Item -Recurse -Force in any order against root/home
-  /\bRemove-Item\b(?=[^\n]*-Recurse)(?=[^\n]*-Force)[^\n]*(?:C:\\|\\|~|\$HOME)/i,
+  // rm with -r/-R/--recursive and -f/--force in any order against root/home/parent (including /* and quoted "$HOME")
+  /\brm\b(?=[^\n]*(?:-[a-z]*[rR]|--recursive))(?=[^\n]*(?:-[a-z]*f|--force))[^\n]*\s+["']?(?:\/(?:\*|\s|$|["'])|~(?:[\\/]|$|\s|["'])|\$HOME(?:[\\/]|$|\s|["'])|\$\{HOME\}(?:[\\/]|$|\s|["'])|[a-z]:[\\/](?:\*|\s|$|["'])|\.\.(?:[\\/]|$|\s|["']))/i,
+  // PowerShell Remove-Item -Recurse -Force in any order against drive root/home/parent (NOT workspace relative paths like .\dist)
+  /\bRemove-Item\b(?=[^\n]*-Recurse)(?=[^\n]*-Force)[^\n]*\s+["']?(?:[a-z]:[\\/](?:\*|\s|$|["'])|[\\/](?:\*|\s|$|["'])|~(?:[\\/]|$|\s|["'])|\$HOME(?:[\\/]|$|\s|["'])|\$env:USERPROFILE(?:[\\/]|$|\s|["'])|\.\.(?:[\\/]|$|\s|["']))/i,
   // PowerShell privilege / execution-policy bypass / encoded command / registry / scheduled task tampering
   /\b(?:pwsh|powershell(?:\.exe)?)\b[^\n]*-(?:ExecutionPolicy|ep)\s+(?:Bypass|Unrestricted)\b/i,
   /\b(?:pwsh|powershell(?:\.exe)?)\b[^\n]*-(?:EncodedCommand|enc)\b/i,
@@ -86,6 +86,9 @@ const HARD_DENY_COMMAND_PATTERNS = [
   /\birm\b[^\n]*\|\s*iex\b/i,
 ];
 
+const SELF_PROTECTED_COMMAND_RE =
+  /(?:^|[\s"'=\\/])(?:\.gemini[\\/]config[\\/]hooks\.json|(?:\.agents|\.agent|_agents|_agent)[\\/]hooks\.json|\.git[\\/](?:config|hooks(?:[\\/]|$)))/i;
+
 const SSRF_BLOCKED_URL_RE =
   /https?:\/\/(?:[^/\s]*@)?(?:\[?fd00:ec2::254\]?|169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal|metadata\.goog)(?:[:/]|$)/i;
 
@@ -100,6 +103,7 @@ const SENSITIVE_WORKFLOW_WRITE_PATTERNS = [
   /(?:^|[\\/])\.husky(?:[\\/]|$)/i,
   /(?:^|[\\/])src[\\/]hooks(?:[\\/]|$)/i,
   /(?:^|[\\/])plugins[\\/](?:agy-fixpack|agy-next)[\\/]hooks(?:[\\/]|$)/i,
+  /(?:^|[\\/])package\.json$/i,
 ];
 
 const READ_ONLY_TOOLS = new Set([
@@ -198,13 +202,20 @@ function stripWindowsTrailingDotsSpaces(rawPath) {
   return prefix + trimmed;
 }
 
+function expandLeadingHome(rawPath, home = homedir()) {
+  const s = String(rawPath);
+  if (s === "~") return home;
+  if (s.startsWith("~/") || s.startsWith("~\\")) return join(home, s.slice(2));
+  return s;
+}
+
 /**
  * Walks up ancestor directories until an existing path (or dangling symlink) is found,
  * resolves its realpath (defeating new-file creation through a workspace symlink pointing
  * to `~/.ssh` or outside), and re-appends non-existent tail segments.
  */
-function normalizeCandidatePath(rawPath, cwd, depth = 0) {
-  const cleaned = stripWindowsTrailingDotsSpaces(rawPath);
+function normalizeCandidatePath(rawPath, cwd, depth = 0, home = homedir()) {
+  const cleaned = stripWindowsTrailingDotsSpaces(expandLeadingHome(rawPath, home));
   const abs = resolve(cwd, cleaned);
   if (existsSync(abs)) {
     try { return realpathSync(abs); } catch {}
@@ -386,7 +397,98 @@ function tryUnwrapCliFilterCommand(tokens, cwd = process.cwd()) {
   }
 }
 
-function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
+const PATH_BOUNDED_READ_COMMANDS = new Set([
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "ls",
+  "dir",
+  "get-childitem",
+  "get-content",
+  "type",
+]);
+
+const SEARCH_READ_COMMANDS = new Set(["rg", "ripgrep", "select-string"]);
+const NUMERIC_FLAG_TAKES_VALUE = new Set(["-n", "-c", "--lines", "--bytes", "-totalcount", "-tail", "-first", "-last", "-head", "-readcount"]);
+
+function checkReadCommandPathArgs(head, tokens, workspaceRoots, primaryCwd, home) {
+  const lowerHead = head.toLowerCase();
+  const isBounded = PATH_BOUNDED_READ_COMMANDS.has(lowerHead);
+  const isSearch = SEARCH_READ_COMMANDS.has(lowerHead);
+  if (!isBounded && !isSearch) return null;
+
+  let seenDoubleDash = false;
+  let searchPatternSeen = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    if (!seenDoubleDash && tok === "--") {
+      seenDoubleDash = true;
+      continue;
+    }
+    if (!seenDoubleDash && tok.startsWith("-")) {
+      const lowerFlag = tok.toLowerCase();
+      if (lowerFlag === "-path" || lowerFlag === "-literalpath") {
+        const val = tokens[i + 1];
+        if (val) {
+          i += 1;
+          const expanded = expandLeadingHome(val, home);
+          if (isSensitivePath(expanded, primaryCwd)) {
+            return { decision: "deny", reason: `Blocked access to sensitive path (${val}) by agy-fixpack L0 policy.` };
+          }
+          if (!isInsideAnyWorkspace(expanded, workspaceRoots)) {
+            return { decision: "ask", reason: `Command '${head}' reads outside workspace (${val}) and requires review.` };
+          }
+        }
+        continue;
+      }
+      if (NUMERIC_FLAG_TAKES_VALUE.has(lowerFlag)) {
+        const nextVal = tokens[i + 1];
+        if (nextVal && /^\+?\d+$/.test(nextVal)) {
+          i += 1;
+        }
+        continue;
+      }
+      // Flags with inline `=` value like `--path=...`
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx > 0) {
+        const flagName = tok.slice(0, eqIdx).toLowerCase();
+        const flagVal = tok.slice(eqIdx + 1);
+        if (flagName === "--path" || flagName === "-path" || flagName === "--file" || flagName === "-f") {
+          const expanded = expandLeadingHome(flagVal, home);
+          if (isSensitivePath(expanded, primaryCwd)) {
+            return { decision: "deny", reason: `Blocked access to sensitive path (${flagVal}) by agy-fixpack L0 policy.` };
+          }
+          if (!isInsideAnyWorkspace(expanded, workspaceRoots)) {
+            return { decision: "ask", reason: `Command '${head}' reads outside workspace (${flagVal}) and requires review.` };
+          }
+        }
+      }
+      continue;
+    }
+
+    // For rg/Select-String, the first positional argument is the search pattern; subsequent positionals are paths.
+    if (isSearch && !searchPatternSeen) {
+      searchPatternSeen = true;
+      continue;
+    }
+
+    const expanded = expandLeadingHome(tok, home);
+    if (isSensitivePath(expanded, primaryCwd)) {
+      return { decision: "deny", reason: `Blocked access to sensitive path (${tok}) by agy-fixpack L0 policy.` };
+    }
+    if (!isInsideAnyWorkspace(expanded, workspaceRoots)) {
+      return { decision: "ask", reason: `Command '${head}' reads outside workspace (${tok}) and requires review.` };
+    }
+  }
+  return null;
+}
+
+function checkCommandSafety(command, depth = 0, workspaceRoots = [process.cwd()], home = homedir()) {
+  const roots = Array.isArray(workspaceRoots) && workspaceRoots.length > 0 ? workspaceRoots : [process.cwd()];
+  const primaryCwd = roots[0];
+
   // L0: Narrow catastrophic hard-deny (runs on full raw command before anything else)
   for (const pattern of HARD_DENY_COMMAND_PATTERNS) {
     if (pattern.test(command)) {
@@ -399,16 +501,19 @@ function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
   if (SENSITIVE_COMMAND_ARG_RE.test(command)) {
     return { decision: "deny", reason: "Blocked by agy-fixpack L0 sensitive-file command policy." };
   }
+  if (SELF_PROTECTED_COMMAND_RE.test(command)) {
+    return { decision: "deny", reason: "Blocked command touching agy-fixpack / git L0 self-protected path." };
+  }
 
   // Unwrap our exact verified cli-filter.mjs wrapper (including Windows `; exit $LASTEXITCODE`) before `$` shell-expansion rejection
   if (depth === 0) {
     const wrappedMatch = command.match(
       /^\s*(?:node|node\.exe)\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+--cap-bytes\s+\d+\s+--b64\s+(b:[A-Za-z0-9_-]+)(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
     );
-    if (wrappedMatch && isVerifiedCliFilterScript(wrappedMatch[1], cwd)) {
+    if (wrappedMatch && isVerifiedCliFilterScript(wrappedMatch[1], primaryCwd)) {
       const decoded = decodeBase64UrlCommand(wrappedMatch[2]);
       if (decoded !== null) {
-        return checkCommandSafety(decoded, depth + 1, cwd);
+        return checkCommandSafety(decoded, depth + 1, roots, home);
       }
     }
   }
@@ -444,9 +549,9 @@ function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
 
     // If wrapped by verified `cli-filter.mjs --b64 b:...`, inspect the true inner command
     if (depth < 2) {
-      const unwrapped = tryUnwrapCliFilterCommand(tokens, cwd);
+      const unwrapped = tryUnwrapCliFilterCommand(tokens, primaryCwd);
       if (unwrapped !== null) {
-        const innerRes = checkCommandSafety(unwrapped, depth + 1, cwd);
+        const innerRes = checkCommandSafety(unwrapped, depth + 1, roots, home);
         if (innerRes.decision !== "allow") return innerRes;
         continue;
       }
@@ -538,6 +643,10 @@ function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
 
     if (!SAFE_READ_COMMANDS.has(head)) {
       return { decision: "ask", reason: `Command '${head}' is outside L1 safe whitelist.` };
+    }
+    const readPathCheck = checkReadCommandPathArgs(head, tokens, roots, primaryCwd, home);
+    if (readPathCheck) {
+      return readPathCheck;
     }
   }
 
@@ -677,7 +786,7 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
     : null;
 
   if (command !== null) {
-    const res = checkCommandSafety(command, 0, primaryCwd);
+    const res = checkCommandSafety(command, 0, workspaceRoots, home);
     if (res.decision === "deny") {
       return { decision: "deny", reason: res.reason };
     }

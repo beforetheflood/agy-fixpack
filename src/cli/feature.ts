@@ -18,9 +18,42 @@ import {
 } from "./installer.ts";
 
 function parseArg(argv: readonly string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx < 0) return undefined;
-  return argv[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (a === flag) return argv[i + 1];
+    if (a.startsWith(prefix)) return a.slice(prefix.length);
+  }
+  return undefined;
+}
+
+const FEATURE_VALUE_FLAGS = new Set(["--home", "--state-dir", "--cwd", "--project", "--lang", "--set", "--shim-dir"]);
+const FEATURE_BOOL_FLAGS = new Set(["--json", "--help", "-h"]);
+
+function validateFeatureArgs(argv: readonly string[], lang: CliLang): string | null {
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (FEATURE_BOOL_FLAGS.has(a)) continue;
+    if (FEATURE_VALUE_FLAGS.has(a)) {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        return tr(lang, `Missing value for option "${a}".`, `选项 "${a}" 缺少参数值。`);
+      }
+      i += 1;
+      continue;
+    }
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0 && FEATURE_VALUE_FLAGS.has(a.slice(0, eqIdx))) {
+      if (a.slice(eqIdx + 1).length === 0) {
+        return tr(lang, `Missing value for option "${a.slice(0, eqIdx)}".`, `选项 "${a.slice(0, eqIdx)}" 缺少参数值。`);
+      }
+      continue;
+    }
+    if (a.startsWith("-")) {
+      return tr(lang, `Unknown option "${a}". Run \`agy-fixpack feature --help\`.`, `未知参数 "${a}"，请运行 \`agy-fixpack feature --help\` 查看用法。`);
+    }
+  }
+  return null;
 }
 
 function collectSetPairs(argv: readonly string[]): { pairs: Record<string, string>; errors: string[] } {
@@ -92,6 +125,19 @@ Options:
 export async function runFeatureCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const lang = detectCliLang(argv);
   const jsonMode = argv.includes("--json");
+
+  if (argv.includes("--help") || argv.includes("-h")) {
+    printUsage(lang);
+    return 0;
+  }
+
+  const argErr = validateFeatureArgs(argv, lang);
+  if (argErr) {
+    if (jsonMode) console.log(JSON.stringify({ ok: false, errors: [argErr] }));
+    else console.error(argErr);
+    return 1;
+  }
+
   const home = parseArg(argv, "--home");
   const stateDir = parseArg(argv, "--state-dir");
   const projectDir = parseArg(argv, "--cwd") ?? parseArg(argv, "--project");
@@ -99,11 +145,6 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
   const positionals = collectPositionals(argv);
   const action = positionals[0] ?? "list";
   const target = positionals[1];
-
-  if (argv.includes("--help") || argv.includes("-h")) {
-    printUsage(lang);
-    return 0;
-  }
 
   const opts = { home, stateDir, projectDir, shimDir };
 

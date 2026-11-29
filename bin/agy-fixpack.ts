@@ -59,14 +59,25 @@ Global options (for agy-fixpack commands; 'agy' forwards all flags verbatim):
   );
 }
 
+const LEADING_VALUE_FLAGS = new Set([
+  "--lang",
+  "--state-dir",
+  "--home",
+  "--cwd",
+  "--project",
+  "--shim-dir",
+  "--preset",
+  "--feature",
+  "--set",
+]);
+
 function findSubcommand(args: readonly string[]): { cmd: string | null; idx: number } {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!;
-    if (a === "--lang") {
+    if (LEADING_VALUE_FLAGS.has(a)) {
       i += 1;
       continue;
     }
-    if (a.startsWith("--lang=")) continue;
     if (a.startsWith("-")) continue;
     return { cmd: a, idx: i };
   }

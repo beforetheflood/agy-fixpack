@@ -21,7 +21,7 @@ So we drew a clean line based on **whether official extension points can close t
   Everything that acts on a single tool call or a single status render — 7.9 KB command output trimming, the L0–L3 permission gate, the responsive status bar, lightweight rules, and the stop-loop guard — lives strictly inside `hooks.json`, `settings.json`, and isolated rule files. Pre-install snapshots are saved so `uninstall` restores your files byte-for-byte (and if you replace `statusLine` with your own custom script after installing, uninstall detects that and preserves yours instead of clobbering it).
 - **Tier 2 (Optional outer orchestration)**:
   Custom-cap compaction and idle prefix-cache keepalive inherently require observing a session **from the outside** and coordinating resets or probes. Those live in optional Tier 2:
-  - Running `agy` in a plain terminal: a thin PATH shim transparently hosts it via `herdr` so your habits stay identical.
+  - Running `agy` in a plain terminal: a thin PATH shim transparently hosts it via `herdr` so your habits stay identical (on Windows we install both `agy.ps1` and `agy.cmd` so PowerShell preserves multiline `-p` prompts verbatim via `@args`; `cmd.exe` users should avoid multiline `-p` arguments due to `cmd.exe` `%*` batch limitations).
   - Already inside `herdr` (e.g., Ovis or another client): it detects the existing pane and reuses it directly — **zero double-wrapping**.
   - Running `--version`, `--help`, or utility subcommands: bypassed directly to real `agy` with zero overhead.
 
@@ -75,9 +75,9 @@ Permission UX usually fails in one of two directions:
 
 We originally started with a blacklist-centric model and later redesigned it into a clean four-level funnel (**L0 → L1 → L2 → L3**) built on **narrow hard-deny + fast whitelist + progressive escalation**:
 
-1. **L0 (Narrow catastrophic hard-deny)**: Blocks only genuinely irreversible or boundary-breaking operations — reading `.env` / `~/.ssh`, symlink/junction escapes outside the workspace, cloud metadata SSRF, destructive wipe commands, and tampering with active global `~/.gemini/config/hooks.json` or `.git/hooks`. L0 can **never** be overridden by any model.
+1. **L0 (Narrow catastrophic hard-deny)**: Blocks only genuinely irreversible or boundary-breaking operations — reading `.env` / `~/.ssh` (including via symlinks/junctions pointing to sensitive targets), cloud metadata SSRF, destructive wipe commands, and tampering with active global `~/.gemini/config/hooks.json` or `.git/hooks` via either file tools or shell commands. L0 can **never** be overridden by any model.
    *(Real-world refinement: initially blocking any path containing `hooks/` prevented editing `src/hooks/` inside a normal repository. Tightening L0 to active global config and `.git/hooks` while escalating repo-local hook edits eliminated false blocks without weakening protection.)*
-2. **L1 (0 ms deterministic safe whitelist)**: Routine safe workspace reads, scoped file edits, and harmless local verification commands (`git status`, `git diff`, test runners) pass in 0 ms with zero friction.
+2. **L1 (0 ms deterministic safe whitelist)**: Routine safe workspace reads (including workspace-bounded `cat`/`Get-Content`), scoped file edits (excluding workflow/hook/`package.json` script entrypoints), and harmless local verification commands (`git status`, `git diff`, test runners) pass in 0 ms with zero friction. Non-sensitive symlink/junction escapes outside the workspace are never auto-allowed and escalate cleanly.
 3. **L2 (Optional grey-zone LLM security judge, off by default)**:
    Calls that aren't in L0 and don't match L1 (e.g., installing a package, running a custom script, editing build tooling) can optionally be reviewed by a fast LLM classifier.
    This layer is directly inspired by **Claude Code Auto Mode's** core defense against indirect prompt injection — **reasoning-blind and output-blind**:

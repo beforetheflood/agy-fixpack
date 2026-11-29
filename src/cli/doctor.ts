@@ -899,13 +899,87 @@ export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): 
 }
 
 function parseArg(argv: readonly string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx < 0) return undefined;
-  return argv[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (a === flag) return argv[i + 1];
+    if (a.startsWith(prefix)) return a.slice(prefix.length);
+  }
+  return undefined;
+}
+
+const DOCTOR_VALUE_FLAGS = new Set(["--home", "--cwd", "--project", "--state-dir", "--shim-dir", "--lang"]);
+const DOCTOR_BOOL_FLAGS = new Set(["--json", "--help", "-h"]);
+
+function printDoctorHelp(lang: CliLang): void {
+  console.log(
+    tr(
+      lang,
+      `Usage: agy-fixpack doctor [options]
+
+Audits agy toolchain, statusLine, agy-shim, #1890 custom-agent quota trap, Turn-0 prefix budget,
+volatile hook taint, cache-survival histogram, and persisted safety alerts.
+
+Options:
+  --home <dir>       Target home directory (default: OS home)
+  --cwd, --project   Target project directory
+  --state-dir <dir>  Target state directory
+  --shim-dir <dir>   Custom agy PATH shim directory
+  --lang <en|zh>     CLI language
+  --json             Output full report as JSON
+  --help, -h         Show this help and exit`,
+      `用法: agy-fixpack doctor [选项]
+
+全面诊断 agy 工具链、状态栏、agy-shim、#1890 自定义 Agent 4 倍配额陷阱、Turn-0 前缀预算、
+易变 Hook 缓存污染、前缀缓存存活直方图以及持久化安全告警。
+
+选项:
+  --home <目录>      指定 Home 目录（默认系统 Home）
+  --cwd, --project   指定项目目录
+  --state-dir <目录> 指定状态目录
+  --shim-dir <目录>  指定 agy PATH 包装器目录
+  --lang <en|zh>     界面语言
+  --json             输出 JSON 诊断报告
+  --help, -h         显示本帮助并退出`,
+    ),
+  );
+}
+
+function validateDoctorArgs(argv: readonly string[], lang: CliLang): string | null {
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (DOCTOR_BOOL_FLAGS.has(a)) continue;
+    if (DOCTOR_VALUE_FLAGS.has(a)) {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        return tr(lang, `Missing value for option "${a}".`, `选项 "${a}" 缺少参数值。`);
+      }
+      i += 1;
+      continue;
+    }
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0 && DOCTOR_VALUE_FLAGS.has(a.slice(0, eqIdx))) {
+      if (a.slice(eqIdx + 1).length === 0) {
+        return tr(lang, `Missing value for option "${a.slice(0, eqIdx)}".`, `选项 "${a.slice(0, eqIdx)}" 缺少参数值。`);
+      }
+      continue;
+    }
+    return tr(lang, `Unknown option "${a}". Run \`agy-fixpack doctor --help\`.`, `未知参数 "${a}"，请运行 \`agy-fixpack doctor --help\` 查看用法。`);
+  }
+  return null;
 }
 
 export async function runDoctorCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const lang = detectCliLang(argv);
+  if (argv.includes("--help") || argv.includes("-h")) {
+    printDoctorHelp(lang);
+    return 0;
+  }
+  const argErr = validateDoctorArgs(argv, lang);
+  if (argErr) {
+    console.error(argErr);
+    return 1;
+  }
   const jsonMode = argv.includes("--json");
   const report = await runDoctorAsync({
     home: parseArg(argv, "--home"),
