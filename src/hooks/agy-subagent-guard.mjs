@@ -6,7 +6,8 @@
 // - Hard stop (>= hardLimitTokens, default 400k):
 //   `{ injectSteps: [{ errorMessage: { userMessage: "..." } }], terminationBehavior: "terminate" }`
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -220,6 +221,29 @@ export function checkFailureLedgerStrike(stateDir, conversationId, strikeLimit =
   return { struck: false, tool: null, count: 0, lastTs: null };
 }
 
+function writeSentinelAtomic(sentinelPath, data) {
+  const tmp = `${sentinelPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    mkdirSync(dirname(sentinelPath), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+    renameSync(tmp, sentinelPath);
+    return true;
+  } catch {
+    try { rmSync(tmp, { force: true }); } catch {}
+    return false;
+  }
+}
+
+function resolveUsedTokens(payload, transcriptPath) {
+  for (const key of ["contextTokens", "context_tokens", "usedTokens", "used_tokens", "inputTokens", "input_tokens"]) {
+    const val = payload?.[key];
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+      return val;
+    }
+  }
+  return estimateTokensFromTranscript(transcriptPath);
+}
+
 export function evaluateSubagentBudget(payload, options = {}) {
   const warnTokens = options.warnTokens ?? DEFAULT_WARN_TOKENS;
   const hardLimitTokens = options.hardLimitTokens ?? DEFAULT_HARD_LIMIT;
@@ -229,6 +253,67 @@ export function evaluateSubagentBudget(payload, options = {}) {
   const transcriptPath = resolveTranscript(payload);
 
   if (!isSubagentPayload(payload, transcriptPath)) {
+    // Opt-in headless `-p` cap-stop ONLY when AGY_FIXPACK_HEADLESS_SENTINEL and AGY_FIXPACK_HEADLESS_CAP are explicitly set.
+    // Interactive main sessions (without these env vars) remain completely untouched!
+    const headlessSentinel = String(options.headlessSentinel ?? process.env.AGY_FIXPACK_HEADLESS_SENTINEL ?? "").trim();
+    const headlessCap = Number(options.headlessCap ?? process.env.AGY_FIXPACK_HEADLESS_CAP ?? 0);
+    if (headlessSentinel && Number.isFinite(headlessCap) && headlessCap > 0) {
+      const usedTokens = resolveUsedTokens(payload, transcriptPath);
+      const rawWarn = Number(options.headlessWarn ?? process.env.AGY_FIXPACK_HEADLESS_WARN ?? 0);
+      const headlessWarn = Number.isFinite(rawWarn) && rawWarn > 0 ? rawWarn : 0;
+
+      if (usedTokens !== null && usedTokens >= headlessCap) {
+        writeSentinelAtomic(headlessSentinel, {
+          reason: "context_cap_reached",
+          conversationId: convId,
+          transcriptPath,
+          usedTokens,
+          capTokens: headlessCap,
+          cwd: payload?.cwd || process.cwd(),
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          terminationBehavior: "terminate",
+          injectSteps: [
+            {
+              errorMessage: {
+                userMessage: `[agy-fixpack headless cap-stop] Context reached ${usedTokens.toLocaleString()} tokens (cap ${headlessCap.toLocaleString()}). Terminating generation for 4-layer compaction relay.`,
+              },
+            },
+          ],
+        };
+      }
+
+      if (usedTokens !== null && headlessWarn > 0 && usedTokens >= headlessWarn) {
+        let shouldWarn = true;
+        if (convId && options.dedupe !== false) {
+          try {
+            const safeConv = String(convId).replace(/[^a-zA-Z0-9._-]/g, "_");
+            const markerDir = dirname(headlessSentinel);
+            mkdirSync(markerDir, { recursive: true });
+            const marker = join(markerDir, `.headless-warned-${safeConv}`);
+            if (existsSync(marker)) {
+              shouldWarn = false;
+            } else {
+              writeFileSync(marker, String(usedTokens), "utf8");
+            }
+          } catch {}
+        }
+        if (shouldWarn) {
+          return {
+            terminationBehavior: "",
+            injectSteps: [
+              {
+                systemMessage: {
+                  systemMessage: `[AGY-FIXPACK HEADLESS CONTEXT WARNING] Context reached ${usedTokens.toLocaleString()} tokens (soft limit ${headlessWarn.toLocaleString()}, compaction cap ${headlessCap.toLocaleString()}). Wrap up the current step cleanly; automatic 4-layer compaction relay will trigger at the cap.`,
+                },
+              },
+            ],
+          };
+        }
+      }
+    }
+
     // Optional lightweight 3-strike failure-ledger advisory for main sessions when stateDir + conversationId are present
     if (stateDir && convId && options.failureLedger !== false) {
       const strike = checkFailureLedgerStrike(stateDir, convId, strikeLimit);
@@ -258,18 +343,7 @@ export function evaluateSubagentBudget(payload, options = {}) {
     return {};
   }
 
-  let usedTokens = null;
-  for (const key of ["contextTokens", "context_tokens", "usedTokens", "used_tokens", "inputTokens", "input_tokens"]) {
-    const val = payload?.[key];
-    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-      usedTokens = val;
-      break;
-    }
-  }
-
-  if (usedTokens === null) {
-    usedTokens = estimateTokensFromTranscript(transcriptPath);
-  }
+  const usedTokens = resolveUsedTokens(payload, transcriptPath);
 
   if (usedTokens === null || usedTokens < warnTokens) {
     return {};

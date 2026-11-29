@@ -15,8 +15,6 @@
     "tests/*.test.ts"
   ],
   "exclude": [
-    "node_modules",
-    "ovis-plugin",
-    "tests/ovis-plugin"
+    "node_modules"
   ]
 }

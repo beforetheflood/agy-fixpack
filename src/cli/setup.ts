@@ -6,7 +6,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
-import type { ModuleBChoice, ModuleDChoice, ModuleSelections, RulesTargetChoice } from "../shared/types.ts";
+import type { ModuleBChoice, ModuleDChoice, ModuleSelections, RulesTargetChoice, StatusLinePreset } from "../shared/types.ts";
 import { detectCliLang, tr, type CliLang } from "./i18n.ts";
 import {
   applyModuleSelections,
@@ -27,26 +27,19 @@ function parseArg(argv: readonly string[], flag: string): string | undefined {
 }
 
 function printTierOverview(lang: CliLang): void {
-  console.log(tr(lang, "  3-Tier Decoupled Architecture:", "  三层解耦架构:"));
+  console.log(tr(lang, "  2-Tier Decoupled Architecture:", "  双层解耦架构:"));
   console.log(
     tr(
       lang,
-      "    Tier 1 (Hooks + Rules)  : `agy-fixpack setup` / `feature` / `doctor` / `uninstall`",
-      "    Tier 1 (钩子 + 规则)    : `agy-fixpack setup` / `feature` / `doctor` / `uninstall`",
+      "    Tier 1 (Native CLI)    : `agy-fixpack setup` / `feature` / `doctor` / `uninstall` (hooks, rules & statusLine HUD)",
+      "    Tier 1 (原生 CLI 增强) : `agy-fixpack setup` / `feature` / `doctor` / `uninstall` (钩子、规则与状态栏 HUD)",
     ),
   );
   console.log(
     tr(
       lang,
-      "    Tier 2 (Headless Daemon): `agy-fixpack daemon` (400k compaction, Keepalive, Safety Monitor)",
-      "    Tier 2 (无头守护进程)   : `agy-fixpack daemon` (400k 压缩、缓存保活、安全哨兵)",
-    ),
-  );
-  console.log(
-    tr(
-      lang,
-      "    Tier 3 (Ovis UI Plugin) : `agy-fixpack ovis install` (Optional Web / Desktop / Mobile UI)",
-      "    Tier 3 (Ovis 界面插件)  : `agy-fixpack ovis install` (可选 Web / 桌面 / 手机控制面板)",
+      "    Tier 2 (Drop-in Runtime): `agy-fixpack agy` / `agy-shim` + `daemon` (custom 100k-450k compaction & keepalive)",
+      "    Tier 2 (兼容运行时)    : `agy-fixpack agy` / `agy-shim` + `daemon` (100k-450k 可调压缩与缓存保活)",
     ),
   );
 }
@@ -58,11 +51,11 @@ async function runPerFeatureInteractiveMenu(
 ): Promise<void> {
   for (;;) {
     const features = listFeaturesStatus(opts);
-    console.log(tr(lang, "\n-- Per-Feature Install / Uninstall / Configure --", "\n-- 逐项功能安装 / 卸载 / 配置 --"));
+    console.log(tr(lang, "\n-- Per-Feature Install / Uninstall / Configure (11 Features) --", "\n-- 逐项功能安装 / 卸载 / 配置 (共 11 项) --"));
     features.forEach((f, idx) => {
       const badge = f.enabled ? tr(lang, "ON ", "开启") : tr(lang, "OFF", "关闭");
       const summary = lang === "zh" ? f.summaryZh : f.summaryEn;
-      console.log(`  ${idx + 1}) [${badge}] ${f.id.padEnd(16)} - ${summary}`);
+      console.log(`  ${String(idx + 1).padStart(2)}) [T${f.tier} ${badge}] ${f.id.padEnd(16)} - ${summary}`);
     });
     const rawPick = (
       await rl.question(
@@ -108,8 +101,8 @@ async function runPerFeatureInteractiveMenu(
         await rl.question(
           tr(
             lang,
-            "Enter space-separated key=value pairs (e.g. capBytes=7900 or intervalsSec=195,120): ",
-            "输入空格分隔的 key=value 参数 (例如 capBytes=7900 或 intervalsSec=195,120): ",
+            "Enter space-separated key=value pairs (e.g. preset=full or contextCap=350000): ",
+            "输入空格分隔的 key=value 参数 (例如 preset=full 或 contextCap=350000): ",
           ),
         )
       ).trim();
@@ -159,6 +152,7 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
     console.log(`  ${tr(lang, "Hooks file", "Hooks 文件")} : ${result.manifest?.hooksFilePath}`);
     console.log(`  ${tr(lang, "Hook keys ", "已装 Hook ")} : ${result.manifest?.installedHookKeys.join(", ") || "none"}`);
     console.log(`  ${tr(lang, "Rules file", "规则文件  ")} : ${result.manifest?.rulesFilePath ?? "none"}`);
+    console.log(`  ${tr(lang, "StatusLine", "状态栏 HUD")} : ${result.manifest?.statusLineInstalled ? "enabled" : "disabled"}`);
     for (const hint of result.externalHints) console.log(`  ${tr(lang, "Hint", "提示")}       : ${hint}`);
     printTierOverview(lang);
     return 0;
@@ -174,8 +168,8 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
       await rl.question(
         tr(
           lang,
-          "\nChoose mode: [1] Unattended Recommended, [2] Minimal, [3] Custom Modules (A-E), [4] Per-feature Manager (default 1): ",
-          "\n选择模式: [1] 无人值守推荐, [2] 极简模式, [3] 自定义模块 (A-E), [4] 逐项功能管理 (默认 1): ",
+          "\nChoose mode: [1] Unattended Recommended, [2] Minimal, [3] Custom Modules, [4] Per-feature Manager (default 1): ",
+          "\n选择模式: [1] 无人值守推荐, [2] 极简模式, [3] 自定义模块, [4] 逐项功能管理 (默认 1): ",
         ),
       )
     ).trim();
@@ -201,9 +195,20 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
         return ans === "y" || ans === "yes";
       };
 
-      console.log(tr(lang, "\n-- Module A: Context & Compaction --", "\n-- 模块 A: 上下文压缩与缓存保活 --"));
+      console.log(tr(lang, "\n-- StatusLine HUD (Tier 1) --", "\n-- 状态栏 HUD (Tier 1) --"));
+      const curSl = selections.statusline ?? { enabled: true, preset: "balanced" as StatusLinePreset, stackWithDefault: false };
+      curSl.enabled = await askBool(tr(lang, "Enable responsive CLI statusLine HUD", "启用自适应终端状态栏 HUD"), curSl.enabled);
+      if (curSl.enabled) {
+        const pAns = (await rl.question(tr(lang, `  Preset [1] compact [2] balanced [3] full (current: ${curSl.preset}): `, `  样式预设 [1] compact [2] balanced [3] full (当前: ${curSl.preset}): `))).trim();
+        const pMap: Record<string, StatusLinePreset> = { "1": "compact", "2": "balanced", "3": "full" };
+        if (pMap[pAns]) curSl.preset = pMap[pAns]!;
+        curSl.stackWithDefault = await askBool(tr(lang, "  Stack with native agy default status line", "  叠加保留原生 agy 默认状态栏"), curSl.stackWithDefault);
+      }
+      selections.statusline = curSl;
+
+      console.log(tr(lang, "\n-- Module A: Context Compaction & Keepalive --", "\n-- 模块 A: 上下文压缩与缓存保活 --"));
       selections.moduleA.contextCompaction400k = await askBool(
-        tr(lang, "400k hard cap + 4-layer compaction", "启用 400k 硬上限与 4 层无损压缩"),
+        tr(lang, "Customizable 100k-450k (default 400k) 4-layer compaction", "启用可自定义 100k-450k (默认 400k) 四层无损压缩"),
         selections.moduleA.contextCompaction400k,
       );
       console.log(tr(lang, "  Compaction Summarizer Mode:", "  摘要器后端选择:"));
@@ -222,7 +227,7 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
         if (modelAns) selections.moduleA.summarizerModel = modelAns;
       }
       selections.moduleA.subagentBudgetGuard = await askBool(
-        tr(lang, "Subagent PreInvocation guard (340k warn / 400k stop)", "子代理 340k 预警 / 400k 熔断守卫"),
+        tr(lang, "Subagent PreInvocation guard (340k warn / cap stop)", "子代理 340k 预警 / 上限熔断守卫"),
         selections.moduleA.subagentBudgetGuard,
       );
       selections.moduleA.keepaliveCacheWarm = await askBool(
@@ -258,6 +263,7 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
       selections.moduleC.fastIo = await askBool(tr(lang, "Enable fast I/O & multimodal delegation rules", "启用高效 I/O 与多模态子代理规则"), selections.moduleC.fastIo);
       selections.moduleC.unattendedDiscipline = await askBool(tr(lang, "Enable verification & 3-strike root-cause rule", "启用验证与三振根因排查纪律"), selections.moduleC.unattendedDiscipline);
       selections.moduleC.subagentIsolation = await askBool(tr(lang, "Enable subagent isolation rule", "启用子代理上下文隔离规则"), selections.moduleC.subagentIsolation);
+      selections.moduleC.narrateProgress = await askBool(tr(lang, "Enable concise progress narration rule (~35 tokens)", "启用简洁 1 行进度播报规则 (~35 tokens)"), selections.moduleC.narrateProgress !== false);
 
       console.log(tr(lang, "\n-- Module D: Unattended Permission Strategy --", "\n-- 模块 D: 无人值守权限守卫 --"));
       console.log("  1) unchanged  2) smart-pretooluse-gate  3) herdr-skip-perms-blacklist");
@@ -269,9 +275,10 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
       const dAns = (await rl.question(`[1-3] (${selections.moduleD}): `)).trim();
       if (dMap[dAns]) selections.moduleD = dMap[dAns]!;
 
-      console.log(tr(lang, "\n-- Module E: Guardrails --", "\n-- 模块 E: 运行安全兜底 --"));
+      console.log(tr(lang, "\n-- Module E & Tier 2 Shim --", "\n-- 模块 E 与 Tier 2 兼容包装器 --"));
       selections.moduleE.stopTestGate = await askBool(tr(lang, "Stop hook continuation/test gate (max 3 retries)", "Stop 钩子延续与测试门禁 (最多 3 次重试)"), selections.moduleE.stopTestGate);
       selections.moduleE.safetyMonitor = await askBool(tr(lang, "Background 429, silent burn & cloud risk monitor", "后台 429 限流、静默空转与云端风险哨兵"), selections.moduleE.safetyMonitor);
+      selections.agyShim = await askBool(tr(lang, "Install Tier-2 agy PATH shim (auto-hosts plain terminals & headless -p compaction)", "安装 Tier-2 agy PATH 包装器 (自动托管普通终端与 -p 无头压缩接力)"), selections.agyShim === true);
     } else {
       preset = "unattended";
       selections = structuredClone(PRESET_SELECTIONS.unattended);
@@ -286,6 +293,7 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
     console.log(`  ${tr(lang, "Hooks file", "Hooks 文件")} : ${result.manifest?.hooksFilePath}`);
     console.log(`  ${tr(lang, "Hook keys ", "已装 Hook ")} : ${result.manifest?.installedHookKeys.join(", ") || "none"}`);
     console.log(`  ${tr(lang, "Rules file", "规则文件  ")} : ${result.manifest?.rulesFilePath ?? "none"}`);
+    console.log(`  ${tr(lang, "StatusLine", "状态栏 HUD")} : ${result.manifest?.statusLineInstalled ? "enabled" : "disabled"}`);
     for (const hint of result.externalHints) console.log(`  ${tr(lang, "Hint", "提示")}       : ${hint}`);
     console.log(tr(lang, "  Next       : Run `agy-fixpack doctor` to audit your environment.", "  下一步     : 运行 `agy-fixpack doctor` 检查环境健康度。"));
     return 0;

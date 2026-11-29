@@ -89,7 +89,9 @@ export function buildBindingRecord(payload, env = process.env) {
   const transcriptPath = resolveFullTranscriptPath(rawTranscript, appDataDir, sessionId);
   const paneId =
     extractString(payload, ["paneId", "pane_id"]) ||
+    env.HC_TERMINAL_ID ||
     env.HERDR_PANE_ID ||
+    env.HERDR_TERMINAL_ID ||
     env.HC_PANE_ID ||
     null;
 

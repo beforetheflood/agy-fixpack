@@ -24,6 +24,17 @@ export function agyHooksFilePath(home: string = homedir()): string {
   return join(home, ".gemini", "config", "hooks.json");
 }
 
+export function agySettingsFilePath(home: string = homedir()): string {
+  return join(home, ".gemini", "antigravity-cli", "settings.json");
+}
+
+export interface StatusLineInstallStatus {
+  settingsFilePath: string;
+  installed: boolean;
+  command: string | null;
+  stackWithDefault: boolean;
+}
+
 export function agyBindingDir(stateDir?: string): string {
   if (process.env["AGY_FIXPACK_BINDING_DIR"]) return process.env["AGY_FIXPACK_BINDING_DIR"];
   return join(stateDir ?? getAgyFixpackState().stateDir, "agy-fixpack", "bindings");
@@ -385,4 +396,110 @@ export function uninstallAgyFixpackHooks(home: string = homedir()): { status: Ho
     writeHooksJson(hooksFilePath, config);
   }
   return { status: getHookInstallStatus(home), removedKeys: removedKeys.sort() };
+}
+
+function isManagedStatusLineValue(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const cmd = (val as Record<string, unknown>).command;
+  return typeof cmd === "string" && /agy-statusline\.mjs/i.test(cmd);
+}
+
+/**
+ * Inspects `~/.gemini/antigravity-cli/settings.json` for our managed `statusLine` block.
+ * Never mutates `verbosity`, `showThinking`, or any other user settings key.
+ */
+export function getStatusLineInstallStatus(home: string = homedir()): StatusLineInstallStatus {
+  const settingsFilePath = agySettingsFilePath(home);
+  const settings = readHooksJsonLenient(settingsFilePath);
+  const sl = settings["statusLine"];
+  if (sl && typeof sl === "object" && !Array.isArray(sl)) {
+    const obj = sl as Record<string, unknown>;
+    const command = typeof obj.command === "string" ? obj.command : null;
+    const enabled = obj.enabled !== false;
+    const stackWithDefault = Boolean(obj.stack_with_default ?? obj.stackWithDefault ?? false);
+    return {
+      settingsFilePath,
+      installed: enabled && isManagedStatusLineValue(obj),
+      command,
+      stackWithDefault,
+    };
+  }
+  return {
+    settingsFilePath,
+    installed: false,
+    command: null,
+    stackWithDefault: false,
+  };
+}
+
+/**
+ * Installs our managed `statusLine` entry into `~/.gemini/antigravity-cli/settings.json`.
+ * Preserves ALL other keys untouched (never modifies `verbosity`, `showThinking`, etc.)
+ * and returns any pre-existing user `statusLine` block so uninstall can restore it verbatim.
+ */
+export function installAgyFixpackStatusLine(opts: {
+  home?: string;
+  stateDir?: string;
+  stackWithDefault?: boolean;
+} = {}): { status: StatusLineInstallStatus; hadPrevious: boolean; previousValue?: unknown } {
+  const home = opts.home ?? homedir();
+  const settingsFilePath = agySettingsFilePath(home);
+  const hooksDir = pluginHooksDir();
+  const script = join(hooksDir, "agy-statusline.mjs");
+  if (!existsSync(script)) {
+    throw new Error(`StatusLine script not found on disk: ${script}`);
+  }
+  const stateDir = opts.stateDir ?? getAgyFixpackState().stateDir;
+  const settings = readHooksJsonStrict(settingsFilePath);
+
+  const existing = settings["statusLine"];
+  const hadPrevious = existing !== undefined && !isManagedStatusLineValue(existing);
+  const previousValue = hadPrevious ? structuredClone(existing) : undefined;
+  const stackWithDefault = Boolean(opts.stackWithDefault ?? false);
+
+  settings["statusLine"] = {
+    type: "command",
+    command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
+    padding: 0,
+    enabled: true,
+    stack_with_default: stackWithDefault,
+  };
+
+  writeHooksJson(settingsFilePath, settings);
+  return {
+    status: getStatusLineInstallStatus(home),
+    hadPrevious,
+    previousValue,
+  };
+}
+
+/**
+ * Restores a backed-up user `statusLine` block or removes our managed `statusLine` entry
+ * from `~/.gemini/antigravity-cli/settings.json`. Never touches other keys or non-managed user statusLines.
+ */
+export function uninstallAgyFixpackStatusLine(opts: {
+  home?: string;
+  hadPrevious?: boolean;
+  previousValue?: unknown;
+} = {}): { status: StatusLineInstallStatus; restored: boolean; removed: boolean } {
+  const home = opts.home ?? homedir();
+  const settingsFilePath = agySettingsFilePath(home);
+  if (!existsSync(settingsFilePath)) {
+    return { status: getStatusLineInstallStatus(home), restored: false, removed: false };
+  }
+  const settings = readHooksJsonStrict(settingsFilePath);
+
+  if (opts.hadPrevious && opts.previousValue !== undefined) {
+    settings["statusLine"] = opts.previousValue;
+    writeHooksJson(settingsFilePath, settings);
+    return { status: getStatusLineInstallStatus(home), restored: true, removed: false };
+  }
+
+  if (isManagedStatusLineValue(settings["statusLine"])) {
+    delete settings["statusLine"];
+    writeHooksJson(settingsFilePath, settings);
+    return { status: getStatusLineInstallStatus(home), restored: false, removed: true };
+  }
+
+  return { status: getStatusLineInstallStatus(home), restored: false, removed: false };
 }

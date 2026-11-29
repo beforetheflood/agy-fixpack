@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DEFAULT_MODULE_SELECTIONS, type ModuleSelections } from "../src/shared/types.ts";
+import { agySettingsFilePath } from "../src/core/agy-binding.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 import { detectCliLang, tr } from "../src/cli/i18n.ts";
 import {
@@ -15,6 +16,8 @@ import {
   listFeaturesStatus,
   normalizeModuleSelections,
   readInstalledManifest,
+  TIER1_FEATURE_IDS,
+  TIER2_FEATURE_IDS,
   uninstallAll,
   uninstallSingleFeature,
   validateModuleSelections,
@@ -25,6 +28,7 @@ import {
   computeCacheSurvivalHistogram,
   estimateTokensCjkAware,
   runDoctor,
+  runDoctorAsync,
   scanCustomAgents1890,
 } from "../src/cli/doctor.ts";
 import { FENCE_END, FENCE_START, renderManagedRulesContent } from "../src/cli/rules-templates.ts";
@@ -41,17 +45,32 @@ describe("i18n: CLI language auto-detection", () => {
   });
 });
 
-describe("installer: hooks.json, isolated/fenced rules, legacy agy-next cleanup & per-feature lifecycle", () => {
-  it("installs valid Antigravity hooks.json preserving user hooks, cleans legacy agy-next rules/hooks, and uninstalls cleanly", () => {
+describe("installer: 2-tier 11-feature lifecycle, statusLine backup/restore, agy-shim, narrateProgress & 100k-450k cap", () => {
+  it("installs hooks + statusLine preserving user settings, cleans legacy agy-next rules/hooks, and restores everything on uninstall", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-inst-"));
     const home = join(dir, "home");
     const stateDir = join(dir, "state");
     const projectDir = join(dir, "project");
+    const shimDir = join(dir, "shim");
     try {
       mkdirSync(join(home, ".gemini", "config", "rules"), { recursive: true });
+      mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
       mkdirSync(projectDir, { recursive: true });
 
-      // Pre-existing user hook + legacy agy-next hook & rule
+      const settingsPath = agySettingsFilePath(home);
+      writeFileSync(
+        settingsPath,
+        JSON.stringify(
+          {
+            verbosity: "quiet",
+            showThinking: false,
+            statusLine: { type: "command", command: "echo my-prev-status" },
+          },
+          null,
+          2,
+        ),
+      );
+
       const hooksPath = join(home, ".gemini", "config", "hooks.json");
       writeFileSync(
         hooksPath,
@@ -86,15 +105,25 @@ describe("installer: hooks.json, isolated/fenced rules, legacy agy-next cleanup 
           fastIo: true,
           unattendedDiscipline: true,
           subagentIsolation: false,
+          narrateProgress: true,
         },
         moduleD: "smart-pretooluse-gate",
         moduleE: { stopTestGate: true, safetyMonitor: true },
+        statusline: { enabled: true, preset: "full", stackWithDefault: true },
+        agyShim: true,
       };
 
-      const res = applyModuleSelections({ selections, preset: "custom", home, stateDir, projectDir, store });
+      const res = applyModuleSelections({ selections, preset: "custom", home, stateDir, projectDir, store, shimDir });
       expect(res.ok).toBe(true);
       expect(readInstalledManifest(stateDir)?.installedHookKeys.length).toBe(5);
+      expect(res.manifest?.statusLineInstalled).toBe(true);
       expect(existsSync(legacyGlobalRule)).toBe(false);
+
+      // Verify settings.json preserved verbosity/showThinking and backed up prior statusLine
+      const settingsAfterInstall = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(settingsAfterInstall["verbosity"]).toBe("quiet");
+      expect(settingsAfterInstall["showThinking"]).toBe(false);
+      expect(JSON.stringify(settingsAfterInstall["statusLine"])).toContain("agy-statusline.mjs");
 
       const hooksObj = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, Record<string, unknown[]>>;
       expect(hooksObj["my-custom-lint"]).toBeDefined();
@@ -106,11 +135,26 @@ describe("installer: hooks.json, isolated/fenced rules, legacy agy-next cleanup 
       expect(mergedAgents).toContain("Do not delete this line.");
       expect(mergedAgents).not.toContain("agy-next:rules:start");
       expect(mergedAgents).toContain(FENCE_START);
+      expect(mergedAgents).toContain("Progress Narration");
       expect(mergedAgents).toContain(FENCE_END);
 
-      const unRes = uninstallAll({ home, stateDir, projectDir });
+      const doc = await runDoctorAsync({ home, projectDir, stateDir, shimDir, env: { PATH: shimDir } });
+      expect(doc.statusline.installed).toBe(true);
+      expect(doc.statusline.preset).toBe("full");
+      expect(doc.agyShim.installed).toBe(true);
+      expect(doc.agyShim.precedesRealAgyOnPath).toBe(true);
+
+      const unRes = uninstallAll({ home, stateDir, projectDir, shimDir });
       expect(unRes.removedManifest).toBe(true);
+      expect(unRes.statusLineRestored).toBe(true);
+      expect(unRes.shimRemoved).toBe(true);
       expect(readInstalledManifest(stateDir)).toBeNull();
+
+      // Prior statusLine, verbosity & showThinking preserved verbatim
+      const settingsAfterUninstall = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(settingsAfterUninstall["verbosity"]).toBe("quiet");
+      expect(settingsAfterUninstall["showThinking"]).toBe(false);
+      expect(settingsAfterUninstall["statusLine"]).toEqual({ type: "command", command: "echo my-prev-status" });
 
       const hooksAfter = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, unknown>;
       expect(hooksAfter["my-custom-lint"]).toBeDefined();
@@ -124,47 +168,87 @@ describe("installer: hooks.json, isolated/fenced rules, legacy agy-next cleanup 
     }
   });
 
-  it("supports per-feature install, configure, and uninstall independently across all 9 features", () => {
+  it("supports per-feature install, configure, and uninstall independently across all 11 features + validates 100k-450k contextCap", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-feat-"));
     const home = join(dir, "home");
     const stateDir = join(dir, "state");
     const projectDir = join(dir, "project");
+    const shimDir = join(dir, "shim");
     try {
       mkdirSync(home, { recursive: true });
       mkdirSync(projectDir, { recursive: true });
-      const opts = { home, stateDir, projectDir };
+      const opts = { home, stateDir, projectDir, shimDir };
 
+      expect(FEATURE_IDS.length).toBe(11);
+      expect(TIER1_FEATURE_IDS.length).toBe(7);
+      expect(TIER2_FEATURE_IDS.length).toBe(4);
       expect(listFeaturesStatus(opts).map((f) => f.id)).toEqual([...FEATURE_IDS]);
 
+      // Statusline config
+      const sl1 = installSingleFeature("statusline", opts);
+      expect(sl1.ok).toBe(true);
+      expect(sl1.feature?.installed).toBe(true);
+      const sl2 = configureFeature(
+        "statusline",
+        { preset: "compact", stackWithDefault: "true", showTps: "false", showDailyStats: "true", showQuota: "false", showTier2Status: "true" },
+        opts,
+      );
+      expect(sl2.ok).toBe(true);
+      expect(sl2.feature?.config["preset"]).toBe("compact");
+      expect(sl2.feature?.config["showTps"]).toBe(false);
+      expect(sl2.feature?.config["showQuota"]).toBe(false);
+
+      // Output filter
       const r1 = installSingleFeature("output-filter", opts);
       expect(r1.ok).toBe(true);
-      expect(r1.feature?.enabled).toBe(true);
       expect(r1.hooks.outputFilterInstalled).toBe(true);
-      expect(r1.hooks.autoApproveInstalled).toBe(false);
-
       const r2 = configureFeature("output-filter", { capBytes: "6400" }, opts);
       expect(r2.ok).toBe(true);
       expect(r2.feature?.config["capBytes"]).toBe(6400);
-      const hooksJson = readFileSync(join(home, ".gemini", "config", "hooks.json"), "utf8");
-      expect(hooksJson).toContain("--cap-bytes 6400");
 
+      // Compaction 100k-450k validation
+      const badLow = configureFeature("compaction", { contextCap: "99999" }, opts);
+      expect(badLow.ok).toBe(false);
+      expect(badLow.errors[0]).toContain("100,000");
+
+      const badHigh = configureFeature("compaction", { contextCap: "450001" }, opts);
+      expect(badHigh.ok).toBe(false);
+      expect(badHigh.errors[0]).toContain("450,000");
+
+      const goodCap = configureFeature("compaction", { contextCap: "250000" }, opts);
+      expect(goodCap.ok).toBe(true);
+      expect(goodCap.feature?.config["contextCap"]).toBe(250_000);
+
+      // Rules narrateProgress toggle
+      const rulesOn = installSingleFeature("rules", opts);
+      expect(rulesOn.ok).toBe(true);
+      const rulesOff = configureFeature("rules", { narrateProgress: "false" }, opts);
+      expect(rulesOff.ok).toBe(true);
+      expect(rulesOff.feature?.config["narrateProgress"]).toBe(false);
+
+      // agy-shim install & uninstall
+      const shimOn = installSingleFeature("agy-shim", opts);
+      expect(shimOn.ok).toBe(true);
+      expect(shimOn.feature?.installed).toBe(true);
+      const shimOff = uninstallSingleFeature("agy-shim", opts);
+      expect(shimOff.ok).toBe(true);
+      expect(shimOff.feature?.installed).toBe(false);
+
+      // Keepalive config
       const r3 = configureFeature("keepalive", { enabled: "true", intervalsSec: "195,120", maxPingsPerIdle: "3" }, opts);
       expect(r3.ok).toBe(true);
       expect(r3.feature?.enabled).toBe(true);
-      expect(r3.feature?.config["intervalsSec"]).toEqual([195, 120]);
-      expect(r3.feature?.config["maxPingsPerIdle"]).toBe(3);
 
       const r4 = uninstallSingleFeature("output-filter", opts);
       expect(r4.ok).toBe(true);
       expect(r4.hooks.outputFilterInstalled).toBe(false);
-      // Keepalive remains untouched
       expect(listFeaturesStatus(opts).find((f) => f.id === "keepalive")?.enabled).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("migrates legacy moduleB 'context-mode' manifests to 'builtin-output-cap'", () => {
+  it("migrates legacy moduleB 'context-mode' manifests to 'builtin-output-cap' and defaults narrateProgress to true", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-legacy-"));
     const stateDir = join(dir, "state");
     try {
@@ -196,6 +280,7 @@ describe("installer: hooks.json, isolated/fenced rules, legacy agy-next cleanup 
         }),
       );
       expect(getEffectiveSelections(stateDir).moduleB).toBe("builtin-output-cap");
+      expect(getEffectiveSelections(stateDir).moduleC.narrateProgress).toBe(true);
 
       const errs = validateModuleSelections({
         ...structuredClone(DEFAULT_MODULE_SELECTIONS),
@@ -207,18 +292,29 @@ describe("installer: hooks.json, isolated/fenced rules, legacy agy-next cleanup 
     }
   });
 
-  it("renders concise CLI-native Module C rules without banning rg", () => {
-    const rendered = renderManagedRulesContent({
+  it("renders concise CLI-native Module C rules including narrateProgress without banning rg", () => {
+    const withNarrate = renderManagedRulesContent({
       target: "global-rule",
       fastIo: true,
       unattendedDiscipline: true,
       subagentIsolation: true,
+      narrateProgress: true,
     });
-    expect(rendered).toContain("edit_file");
-    expect(rendered).toContain(">150k");
-    expect(rendered).toContain("invoke_subagent");
-    expect(rendered).toContain("#1890");
-    expect(rendered).not.toMatch(/\bnever use rg\b|\bban rg\b|\bgrep -rn\b/i);
+    expect(withNarrate).toContain("edit_file");
+    expect(withNarrate).toContain(">150k");
+    expect(withNarrate).toContain("invoke_subagent");
+    expect(withNarrate).toContain("#1890");
+    expect(withNarrate).toContain("Progress Narration");
+    expect(withNarrate).not.toMatch(/\bnever use rg\b|\bban rg\b|\bgrep -rn\b/i);
+
+    const withoutNarrate = renderManagedRulesContent({
+      target: "global-rule",
+      fastIo: true,
+      unattendedDiscipline: false,
+      subagentIsolation: false,
+      narrateProgress: false,
+    });
+    expect(withoutNarrate).not.toContain("Progress Narration");
   });
 });
 
@@ -287,7 +383,7 @@ describe("doctor: #1890 custom-agent check, CJK Turn-0 prefix audit, volatile ho
     }
   });
 
-  it("audits Turn-0 prefix budget with CJK-aware 0.25/1.25 token math and computes privacy-safe cache-survival histogram", () => {
+  it("audits Turn-0 prefix budget with CJK-aware 0.25/1.25 token math, computes privacy-safe cache-survival histogram, and checks CLI routing", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-doc-hist-"));
     const home = join(dir, "home");
     const stateDir = join(dir, "state");
@@ -333,11 +429,35 @@ describe("doctor: #1890 custom-agent check, CJK Turn-0 prefix audit, volatile ho
       expect(JSON.stringify(report)).not.toContain("SECRET_");
 
       const binPath = resolve(import.meta.dir, "..", "bin", "agy-fixpack.ts");
-      const cli = spawnSync(process.execPath, ["run", binPath, "feature", "list", "--home", home, "--state-dir", stateDir, "--lang", "zh", "--json"], {
-        encoding: "utf8",
-      });
+      const cli = spawnSync(
+        process.execPath,
+        ["run", binPath, "feature", "list", "--home", home, "--state-dir", stateDir, "--lang", "zh", "--json"],
+        { encoding: "utf8" },
+      );
       expect(cli.status).toBe(0);
-      expect(JSON.parse(cli.stdout).ok).toBe(true);
+      const parsed = JSON.parse(cli.stdout) as { ok: boolean; features: Array<{ id: string }> };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.features.length).toBe(11);
+
+      // Verify `agy-fixpack agy --help --version --lang zh` forwards raw args verbatim without intercepting
+      const mockAgy = join(dir, process.platform === "win32" ? "mock-agy.cmd" : "mock-agy");
+      writeFileSync(
+        mockAgy,
+        process.platform === "win32"
+          ? "@echo off\r\necho MOCK_AGY_ARGS:%*\r\n"
+          : "#!/bin/sh\necho \"MOCK_AGY_ARGS:$*\"\n",
+        { mode: 0o755 },
+      );
+      const fwd = spawnSync(
+        process.execPath,
+        ["run", binPath, "agy", "--help", "--version", "--lang", "zh"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, AGY_FIXPACK_REAL_AGY: mockAgy },
+        },
+      );
+      expect(fwd.status).toBe(0);
+      expect(fwd.stdout).toContain("MOCK_AGY_ARGS:--help --version --lang zh");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

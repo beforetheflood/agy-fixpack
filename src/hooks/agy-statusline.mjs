@@ -1,0 +1,673 @@
+#!/usr/bin/env node
+// Zero-dependency responsive statusLine HUD for Google Antigravity CLI (`agy`) via agy-fixpack.
+// Reads official Antigravity CLI statusLine JSON from stdin and prints a 1-line or 2-line ANSI HUD.
+// Always exits 0 so it never disrupts the TUI.
+
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const CONTEXT_CAP_MIN = 100_000;
+const CONTEXT_CAP_MAX = 450_000;
+const CONTEXT_CAP_DEFAULT = 400_000;
+
+const ANSI = {
+  reset: "\x1B[0m",
+  bold: "\x1B[1m",
+  dim: "\x1B[2m",
+  gray: "\x1B[90m",
+  red: "\x1B[31m",
+  green: "\x1B[32m",
+  yellow: "\x1B[33m",
+  cyan: "\x1B[36m",
+  magenta: "\x1B[35m",
+};
+
+function parseArg(flag, fallback = "") {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : fallback;
+}
+
+function defaultStateDir() {
+  const fromArg = parseArg("--state-dir", "");
+  if (fromArg) return fromArg;
+  if (process.env.AGY_FIXPACK_STATE_DIR) return process.env.AGY_FIXPACK_STATE_DIR;
+  return join(homedir(), ".local", "state", "agy-fixpack");
+}
+
+function readStdinJson() {
+  return new Promise((resolvePromise) => {
+    let data = "";
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { process.stdin.pause(); } catch {}
+      try { process.stdin.unref?.(); } catch {}
+      try { process.stdin.destroy?.(); } catch {}
+      resolvePromise(data);
+    };
+    const timer = setTimeout(finish, 800);
+    timer.unref?.();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      data += chunk;
+      const trimmed = data.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try { JSON.parse(trimmed); finish(); } catch {}
+      }
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+  });
+}
+
+export function stripAnsi(text) {
+  return String(text || "").replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+function clampCap(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return CONTEXT_CAP_DEFAULT;
+  return Math.max(CONTEXT_CAP_MIN, Math.min(CONTEXT_CAP_MAX, Math.round(n)));
+}
+
+export function formatCompactTokens(tokens) {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return "0";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens >= 10_000_000 ? 0 : 1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1).replace(/\.0$/, "")}k`;
+  return String(Math.round(tokens));
+}
+
+export function formatDurationShort(totalSeconds) {
+  if (typeof totalSeconds !== "number" || !Number.isFinite(totalSeconds) || totalSeconds <= 0) return "<1m";
+  const sec = Math.floor(totalSeconds);
+  const days = Math.floor(sec / 86_400);
+  const hours = Math.floor((sec % 86_400) / 3_600);
+  const mins = Math.floor((sec % 3_600) / 60);
+  if (days > 0) return hours > 0 ? `${days}d${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+  if (mins > 0) return `${mins}m`;
+  return "<1m";
+}
+
+function localDateKey(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function numField(obj, keys) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+  }
+  return null;
+}
+
+function readJsonSafe(filePath) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomicSafe(filePath, value) {
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
+    renameSync(tmp, filePath);
+  } catch {
+    try { rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
+function normalizeModelLabel(model) {
+  if (!model) return "agy";
+  if (typeof model === "string") return model.trim() || "agy";
+  if (typeof model === "object") {
+    const base = String(model.display_name || model.displayName || model.name || model.id || "agy").trim();
+    const effort = String(model.effort || model.reasoning_effort || model.reasoningEffort || "").trim();
+    if (effort && !base.toLowerCase().includes(`(${effort.toLowerCase()})`)) {
+      return `${base} (${effort})`;
+    }
+    return base || "agy";
+  }
+  return "agy";
+}
+
+function shortenModelLabel(label, compact) {
+  if (!compact) return label;
+  return label
+    .replace(/^Gemini\s+/i, "G")
+    .replace(/\s*\(Medium\)/i, "·M")
+    .replace(/\s*\(High\)/i, "·H")
+    .replace(/\s*\(Low\)/i, "·L")
+    .replace(/\s*\(XHigh\)/i, "·XH")
+    .replace(/\s*\(Max\)/i, "·Max")
+    .replace(/\s*\(medium\)/i, "·M")
+    .replace(/\s*\(high\)/i, "·H")
+    .replace(/\s*\(low\)/i, "·L");
+}
+
+function extractContextMetrics(payload) {
+  const cw = (payload?.context_window && typeof payload.context_window === "object")
+    ? payload.context_window
+    : (payload?.contextWindow && typeof payload.contextWindow === "object")
+      ? payload.contextWindow
+      : {};
+  const cur = (cw.current_usage && typeof cw.current_usage === "object")
+    ? cw.current_usage
+    : (cw.currentUsage && typeof cw.currentUsage === "object")
+      ? cw.currentUsage
+      : {};
+
+  const nativeWindowSize = numField(cw, ["context_window_size", "contextWindowSize", "max_tokens", "maxTokens"]) ?? 1_000_000;
+  const curInput = numField(cur, ["input_tokens", "inputTokens", "prompt_tokens"]) ?? 0;
+  const curCacheRead = numField(cur, ["cache_read_input_tokens", "cache_read_tokens", "cacheReadInputTokens", "cacheReadTokens"]) ?? 0;
+  const curCacheCreate = numField(cur, ["cache_creation_input_tokens", "cache_creation_tokens", "cacheCreationInputTokens", "cacheCreationTokens"]) ?? 0;
+  const curOutput = numField(cur, ["output_tokens", "outputTokens"]) ?? 0;
+
+  const totalInput = numField(cw, ["total_input_tokens", "totalInputTokens"]) ?? numField(payload, ["total_input_tokens", "input_tokens"]) ?? curInput;
+  const totalOutput = numField(cw, ["total_output_tokens", "totalOutputTokens"]) ?? numField(payload, ["total_output_tokens", "output_tokens"]) ?? curOutput;
+  const totalCacheRead =
+    numField(cw, ["total_cache_read_tokens", "cache_read_tokens", "cache_read_input_tokens"]) ?? curCacheRead;
+  const totalCacheCreate =
+    numField(cw, ["total_cache_creation_tokens", "cache_creation_tokens", "cache_creation_input_tokens"]) ?? curCacheCreate;
+
+  let usedTokens = numField(cw, ["used_tokens", "usedTokens"]) ?? numField(payload, ["used_tokens", "context_tokens", "contextTokens"]);
+  if (usedTokens === null) {
+    const fromCurrent = curInput + curCacheRead + curCacheCreate;
+    if (fromCurrent > 0) {
+      usedTokens = fromCurrent;
+    } else {
+      const usedPct = numField(cw, ["used_percentage", "usedPercentage"]);
+      if (usedPct !== null && nativeWindowSize > 0) {
+        usedTokens = Math.round((usedPct / 100) * nativeWindowSize);
+      } else {
+        usedTokens = totalInput;
+      }
+    }
+  }
+
+  // Session cache hit rate: prefer current turn breakdown, fall back to session totals
+  const curCacheDenom = curInput + curCacheRead + curCacheCreate;
+  let sessionCacheHitRate = null;
+  if (curCacheDenom > 0 && curCacheRead >= 0) {
+    sessionCacheHitRate = curCacheRead / curCacheDenom;
+  } else {
+    const totDenom = totalInput + totalCacheRead + totalCacheCreate;
+    if (totDenom > 0 && totalCacheRead > 0) {
+      sessionCacheHitRate = totalCacheRead / totDenom;
+    }
+  }
+
+  return {
+    usedTokens: Math.max(0, Math.round(usedTokens ?? 0)),
+    nativeWindowSize,
+    totalInput: Math.max(0, Math.round(totalInput)),
+    totalOutput: Math.max(0, Math.round(totalOutput)),
+    totalCacheRead: Math.max(0, Math.round(totalCacheRead)),
+    totalCacheCreate: Math.max(0, Math.round(totalCacheCreate)),
+    sessionCacheHitRate,
+  };
+}
+
+function normalizeQuotaLabel(rawKey, entry) {
+  const label = String(entry?.label || entry?.name || rawKey || "").trim();
+  const lower = label.toLowerCase();
+  if (/^(?:5h|5_?hr?s?|five_?hour|short_?window|rolling_?5h)$/.test(lower) || lower.includes("5h") || lower.includes("five_hour")) {
+    return "5h";
+  }
+  if (/^(?:7d|wk|week|weekly|seven_?day|rolling_?7d)$/.test(lower) || lower.includes("week") || lower.includes("7d") || lower.includes("seven_day")) {
+    return "wk";
+  }
+  if (/^(?:24h|1d|day|daily)$/.test(lower)) return "24h";
+  return label.length > 10 ? label.slice(0, 10) : label || "q";
+}
+
+function extractQuotaResetSec(entry, nowMs) {
+  const direct = numField(entry, ["reset_in_seconds", "resetInSeconds", "resets_in_seconds", "resetsInSeconds"]);
+  if (direct !== null) return direct;
+  const iso = entry?.reset_time || entry?.resetTime || entry?.resets_at || entry?.resetsAt;
+  if (typeof iso === "string" && iso.trim()) {
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed)) {
+      return Math.max(0, Math.round((parsed - nowMs) / 1000));
+    }
+  }
+  return null;
+}
+
+/**
+ * Formats Antigravity CLI `quota` buckets dynamically into a compact string,
+ * e.g. `5h 82% (2h14m) · wk 94% (6d)`.
+ */
+export function formatQuotaSummary(quota, opts = {}) {
+  if (!quota || typeof quota !== "object") return "";
+  const nowMs = opts.nowMs ?? Date.now();
+  const compact = Boolean(opts.compact);
+  const maxBuckets = opts.maxBuckets ?? (compact ? 2 : 4);
+
+  const pairs = Array.isArray(quota)
+    ? quota.map((entry, idx) => [String(entry?.id || entry?.bucket || `b${idx + 1}`), entry])
+    : Object.entries(quota);
+
+  const parts = [];
+  for (const [key, entry] of pairs) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.disabled === true) continue;
+
+    let pct = null;
+    const frac = numField(entry, ["remaining_fraction", "remainingFraction"]);
+    if (frac !== null) {
+      pct = Math.round(Math.max(0, Math.min(1, frac)) * 100);
+    } else {
+      const p = numField(entry, ["remaining_percentage", "remainingPercentage"]);
+      if (p !== null) pct = Math.round(Math.max(0, Math.min(100, p)));
+    }
+    const amt = numField(entry, ["remaining_amount", "remainingAmount"]);
+    if (pct === null && amt === null) continue;
+
+    const label = normalizeQuotaLabel(key, entry);
+    const valStr = pct !== null ? `${pct}%` : formatCompactTokens(amt);
+    const resetSec = extractQuotaResetSec(entry, nowMs);
+    const resetStr = !compact && resetSec !== null && resetSec > 0 ? ` (${formatDurationShort(resetSec)})` : "";
+    parts.push(`${label} ${valStr}${resetStr}`);
+    if (parts.length >= maxBuckets) break;
+  }
+
+  return parts.join(" · ");
+}
+
+function isActiveAgentState(agentState) {
+  const s = String(agentState || "").toLowerCase();
+  return s === "working" || s === "tool_use" || s === "streaming" || s === "thinking" || s === "running";
+}
+
+/**
+ * Updates `<stateDir>/agy-fixpack/statusline-daily.json` monotonically per conversation_id
+ * so 300ms TUI refreshes never double-count daily tokens or cache hits, while tracking live/last-turn TPS.
+ */
+export function updateDailyStats(payload, opts = {}) {
+  const nowMs = opts.nowMs ?? Date.now();
+  const stateDir = opts.stateDir ?? "";
+  const today = localDateKey(nowMs);
+  const metrics = opts.metrics ?? extractContextMetrics(payload);
+  const convId = String(payload?.conversation_id || payload?.conversationId || payload?.session_id || payload?.sessionId || "default");
+  const agentState = String(payload?.agent_state || payload?.agentState || "idle").toLowerCase();
+
+  const dailyFile = stateDir ? join(stateDir, "agy-fixpack", "statusline-daily.json") : "";
+  const raw = opts.dailyState ?? (dailyFile ? readJsonSafe(dailyFile) : null);
+
+  const state = (raw && raw.date === today && raw.conversations && typeof raw.conversations === "object")
+    ? {
+        date: today,
+        totalInput: Number(raw.totalInput) || 0,
+        totalOutput: Number(raw.totalOutput) || 0,
+        totalCacheRead: Number(raw.totalCacheRead) || 0,
+        totalCacheCreate: Number(raw.totalCacheCreate) || 0,
+        conversations: { ...raw.conversations },
+      }
+    : {
+        date: today,
+        totalInput: 0,
+        totalOutput: 0,
+        totalCacheRead: 0,
+        totalCacheCreate: 0,
+        conversations: {},
+      };
+
+  const prev = state.conversations[convId] && typeof state.conversations[convId] === "object"
+    ? { ...state.conversations[convId] }
+    : {
+        lastInput: 0,
+        lastOutput: 0,
+        lastCacheRead: 0,
+        lastCacheCreate: 0,
+        turnStartMs: null,
+        turnStartOutput: 0,
+        lastTps: null,
+        lastAgentState: "idle",
+      };
+
+  // Monotonic deltas: if current < last (e.g., /clear or new counter), treat current as fresh delta only when > 0
+  const dInput = metrics.totalInput >= prev.lastInput ? metrics.totalInput - prev.lastInput : metrics.totalInput;
+  const dOutput = metrics.totalOutput >= prev.lastOutput ? metrics.totalOutput - prev.lastOutput : metrics.totalOutput;
+  const dCacheRead = metrics.totalCacheRead >= prev.lastCacheRead ? metrics.totalCacheRead - prev.lastCacheRead : metrics.totalCacheRead;
+  const dCacheCreate = metrics.totalCacheCreate >= prev.lastCacheCreate ? metrics.totalCacheCreate - prev.lastCacheCreate : metrics.totalCacheCreate;
+
+  state.totalInput += Math.max(0, dInput);
+  state.totalOutput += Math.max(0, dOutput);
+  state.totalCacheRead += Math.max(0, dCacheRead);
+  state.totalCacheCreate += Math.max(0, dCacheCreate);
+
+  // TPS computation across agent_state transitions and output_tokens deltas
+  const wasActive = isActiveAgentState(prev.lastAgentState);
+  const nowActive = isActiveAgentState(agentState);
+  let tps = typeof prev.lastTps === "number" && Number.isFinite(prev.lastTps) ? prev.lastTps : null;
+
+  if (nowActive && !wasActive) {
+    prev.turnStartMs = nowMs;
+    prev.turnStartOutput = metrics.totalOutput;
+  } else if (nowActive && prev.turnStartMs === null) {
+    prev.turnStartMs = nowMs;
+    prev.turnStartOutput = metrics.totalOutput;
+  }
+
+  if (prev.turnStartMs !== null && dOutput > 0 && metrics.totalOutput > prev.turnStartOutput) {
+    const elapsedSec = (nowMs - prev.turnStartMs) / 1000;
+    if (elapsedSec >= 0.2) {
+      tps = Math.round(((metrics.totalOutput - prev.turnStartOutput) / elapsedSec) * 10) / 10;
+      prev.lastTps = tps;
+    }
+  } else if (tps === null && metrics.totalOutput > 0) {
+    const apiMs = numField(payload?.cost, ["total_api_duration_ms", "totalApiDurationMs"]);
+    if (apiMs && apiMs >= 200) {
+      tps = Math.round((metrics.totalOutput / (apiMs / 1000)) * 10) / 10;
+      prev.lastTps = tps;
+    }
+  }
+
+  if (!nowActive && wasActive) {
+    // Freeze turn timer; keep prev.lastTps visible while idle
+    prev.turnStartMs = null;
+    prev.turnStartOutput = metrics.totalOutput;
+  }
+
+  prev.lastInput = metrics.totalInput;
+  prev.lastOutput = metrics.totalOutput;
+  prev.lastCacheRead = metrics.totalCacheRead;
+  prev.lastCacheCreate = metrics.totalCacheCreate;
+  prev.lastAgentState = agentState;
+  state.conversations[convId] = prev;
+
+  // Prune if an unusually large number of conversations accumulate in one day
+  const convKeys = Object.keys(state.conversations);
+  if (convKeys.length > 200) {
+    for (const k of convKeys.slice(0, convKeys.length - 150)) {
+      if (k !== convId) delete state.conversations[k];
+    }
+  }
+
+  const changed =
+    !raw ||
+    raw.date !== today ||
+    dInput > 0 ||
+    dOutput > 0 ||
+    dCacheRead > 0 ||
+    dCacheCreate > 0 ||
+    wasActive !== nowActive ||
+    prev.lastTps !== (raw?.conversations?.[convId]?.lastTps ?? null);
+
+  if (dailyFile && changed && opts.persist !== false) {
+    writeJsonAtomicSafe(dailyFile, state);
+  }
+
+  const todayTotalTokens = state.totalInput + state.totalOutput + state.totalCacheRead + state.totalCacheCreate;
+  const cacheDenom = state.totalInput + state.totalCacheRead + state.totalCacheCreate;
+  const todayCacheHitRate = cacheDenom > 0 && state.totalCacheRead > 0 ? state.totalCacheRead / cacheDenom : null;
+
+  return {
+    date: today,
+    todayTotalTokens,
+    todayCacheHitRate,
+    tps,
+    state,
+  };
+}
+
+function loadFixpackRuntimeContext(stateDir, payload) {
+  const cfgPath = stateDir ? join(stateDir, "agy-fixpack", "config.json") : "";
+  const statePath = stateDir ? join(stateDir, "agy-fixpack", "state.json") : "";
+  const cfg = readJsonSafe(cfgPath) || {};
+  const st = readJsonSafe(statePath) || {};
+
+  const slCfg = (cfg.statusline && typeof cfg.statusline === "object") ? cfg.statusline : {};
+  const preset = slCfg.preset === "compact" || slCfg.preset === "full" ? slCfg.preset : "balanced";
+  const contextCap = clampCap(typeof cfg.contextCap === "number" ? cfg.contextCap : CONTEXT_CAP_DEFAULT);
+
+  // Look up live Tier-2 pane runtime by conversationId or herdr pane env
+  let paneRuntime = null;
+  const convId = payload?.conversation_id || payload?.conversationId || null;
+  const envPaneId = process.env.HC_TERMINAL_ID || process.env.HERDR_PANE_ID || process.env.HERDR_TERMINAL_ID || null;
+  const panesObj = st.panes && typeof st.panes === "object" ? st.panes : {};
+  if (envPaneId && panesObj[envPaneId]) {
+    paneRuntime = panesObj[envPaneId];
+  } else if (convId) {
+    for (const p of Object.values(panesObj)) {
+      if (p && typeof p === "object" && p.sessionId === convId) {
+        paneRuntime = p;
+        break;
+      }
+    }
+  }
+
+  return {
+    contextCap,
+    statusline: {
+      enabled: slCfg.enabled !== false,
+      preset,
+      stackWithDefault: Boolean(slCfg.stackWithDefault),
+      showTps: slCfg.showTps !== false,
+      showDailyStats: slCfg.showDailyStats !== false,
+      showQuota: slCfg.showQuota !== false,
+      showTier2Status: slCfg.showTier2Status !== false,
+    },
+    keepaliveEnabled: Boolean(cfg.keepalive?.enabled),
+    paneRuntime,
+  };
+}
+
+function renderProgressBar(usedTokens, capTokens, width, colorize) {
+  const ratio = capTokens > 0 ? Math.max(0, usedTokens / capTokens) : 0;
+  const pct = Math.round(ratio * 100);
+  const filled = Math.max(0, Math.min(width, Math.round(Math.min(1, ratio) * width)));
+  const bar = `${"█".repeat(filled)}${"░".repeat(width - filled)}`;
+  const pctStr = `${pct}%`;
+  const usedStr = `${formatCompactTokens(usedTokens)}/${formatCompactTokens(capTokens)}`;
+
+  if (!colorize) {
+    return `[${bar}] ${usedStr} (${pctStr})`;
+  }
+  const color = pct >= 90 ? ANSI.red : pct >= 70 ? ANSI.yellow : ANSI.green;
+  return `${color}${bar}${ANSI.reset} ${color}${usedStr}${ANSI.reset} ${ANSI.dim}(${pctStr})${ANSI.reset}`;
+}
+
+function extractSubagentAndTaskBadge(payload) {
+  const parts = [];
+  const sub = payload?.subagents;
+  let subCount = 0;
+  if (typeof sub === "number" && sub > 0) subCount = sub;
+  else if (Array.isArray(sub)) subCount = sub.length;
+  else if (sub && typeof sub === "object") {
+    subCount = numField(sub, ["active", "running", "count", "total"]) ?? 0;
+  }
+  if (subCount > 0) parts.push(`sub:${subCount}`);
+
+  const tasks = numField(payload, ["task_count", "taskCount"]);
+  if (tasks !== null && tasks > 0) parts.push(`tasks:${tasks}`);
+  return parts.join(" ");
+}
+
+function formatTier2Badge(runtimeCtx, compact) {
+  const pr = runtimeCtx.paneRuntime;
+  if (!pr) {
+    return runtimeCtx.keepaliveEnabled ? (compact ? "T2:KA" : "Tier2: KA ready") : "";
+  }
+  const pieces = [];
+  const gen = typeof pr.generation === "number" && pr.generation >= 1 ? pr.generation : 1;
+  pieces.push(`Gen #${gen}`);
+
+  const ka = pr.keepalive && typeof pr.keepalive === "object" ? pr.keepalive : null;
+  if (ka) {
+    if (ka.abortedByCold120s) {
+      pieces.push("KA off(cold)");
+    } else if (ka.downgradedTo120s) {
+      pieces.push("KA 120s");
+    } else if (typeof ka.currentIntervalSec === "number" && ka.currentIntervalSec > 0) {
+      pieces.push(`KA ${ka.currentIntervalSec}s`);
+    } else if (runtimeCtx.keepaliveEnabled) {
+      pieces.push("KA on");
+    }
+  }
+  if (pr.precompute?.phase === "ready" && !compact) {
+    pieces.push("pre:ready");
+  }
+  return compact ? pieces.join("·") : `Tier2: ${pieces.join(" · ")}`;
+}
+
+function truncateVisible(line, maxWidth) {
+  if (!maxWidth || maxWidth <= 0) return line;
+  if (stripAnsi(line).length <= maxWidth) return line;
+  // Strip ANSI if we must hard-truncate to guarantee zero broken escape codes and zero line wrap
+  const plain = stripAnsi(line);
+  return maxWidth > 1 ? `${plain.slice(0, maxWidth - 1)}…` : plain.slice(0, maxWidth);
+}
+
+/**
+ * Pure responsive statusLine formatter supporting 3 terminal width tiers (`>=110`, `80-109`, `<80`)
+ * and 3 presets (`compact`, `balanced`, `full`), respecting `NO_COLOR`.
+ */
+export function formatStatusLine(payload, opts = {}) {
+  const safePayload = payload && typeof payload === "object" ? payload : {};
+  const stateDir = opts.stateDir ?? "";
+  const nowMs = opts.nowMs ?? Date.now();
+  const runtimeCtx = opts.runtimeCtx ?? loadFixpackRuntimeContext(stateDir, safePayload);
+  const sl = { ...runtimeCtx.statusline, ...(opts.statuslineOverrides || {}) };
+  const contextCap = clampCap(opts.contextCap ?? runtimeCtx.contextCap);
+
+  const noColor = Boolean(
+    opts.noColor ?? (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== ""),
+  );
+  const colorize = !noColor;
+
+  const rawWidth = numField(safePayload, ["terminal_width", "terminalWidth"]) ?? opts.terminalWidth ?? process.stdout.columns ?? 120;
+  const width = Math.max(40, Math.floor(rawWidth));
+
+  const metrics = extractContextMetrics(safePayload);
+  const daily = opts.daily ?? updateDailyStats(safePayload, { stateDir, nowMs, metrics, persist: opts.persist });
+
+  const isNarrow = width < 80 || sl.preset === "compact";
+  const isMid = !isNarrow && width < 110;
+  const isWide = !isNarrow && width >= 110;
+
+  const modelRaw = normalizeModelLabel(safePayload.model);
+  const modelText = shortenModelLabel(modelRaw, isNarrow || isMid);
+  const styledModel = colorize ? `${ANSI.bold}${ANSI.cyan}${modelText}${ANSI.reset}` : modelText;
+
+  const barWidth = isNarrow ? 6 : isMid ? 8 : 10;
+  const barText = renderProgressBar(metrics.usedTokens, contextCap, barWidth, colorize);
+
+  const sessionCachePct = metrics.sessionCacheHitRate !== null ? `${Math.round(metrics.sessionCacheHitRate * 100)}%` : null;
+  const todayCachePct = daily.todayCacheHitRate !== null ? `${Math.round(daily.todayCacheHitRate * 100)}%` : null;
+  const tpsText = sl.showTps && daily.tps !== null && daily.tps > 0 ? `${daily.tps.toFixed(daily.tps >= 100 ? 0 : 1)} tok/s` : "";
+
+  const agentState = String(safePayload.agent_state || safePayload.agentState || "").trim();
+  const stateBadge =
+    agentState && agentState !== "idle"
+      ? (colorize ? `${ANSI.magenta}${agentState}${ANSI.reset}` : agentState)
+      : "";
+  const extraBadge = extractSubagentAndTaskBadge(safePayload);
+  const quotaCompact = sl.showQuota ? formatQuotaSummary(safePayload.quota, { nowMs, compact: true, maxBuckets: 1 }) : "";
+  const quotaFull = sl.showQuota ? formatQuotaSummary(safePayload.quota, { nowMs, compact: isMid, maxBuckets: isMid ? 2 : 3 }) : "";
+  const tier2Text = sl.showTier2Status ? formatTier2Badge(runtimeCtx, isMid || isNarrow) : "";
+
+  const sep = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";
+
+  // Tier 3 (<80 cols or compact preset): single crisp line
+  if (isNarrow) {
+    const segs = [styledModel, barText];
+    if (sessionCachePct) segs.push(`${sessionCachePct} cache`);
+    if (tpsText && width >= 65) segs.push(tpsText);
+    if (quotaCompact) segs.push(quotaCompact);
+    if (tier2Text && width >= 72) segs.push(tier2Text);
+    return truncateVisible(segs.join(sep), width);
+  }
+
+  // Row 1 (normal bright): Model · Context Bar · State/Subagents · TPS
+  const row1Segs = [styledModel, barText];
+  if (stateBadge) row1Segs.push(stateBadge);
+  if (extraBadge) row1Segs.push(extraBadge);
+  if (tpsText) row1Segs.push(colorize ? `${ANSI.cyan}${tpsText}${ANSI.reset}` : tpsText);
+  const row1 = truncateVisible(row1Segs.join(sep), width);
+
+  // Row 2 (muted dim gray): Cache + Daily stats · Quota · Tier-2
+  const row2Parts = [];
+  if (sl.showDailyStats) {
+    if (sessionCachePct && todayCachePct && isWide) {
+      row2Parts.push(`Cache ${sessionCachePct} (day ${todayCachePct})`);
+    } else if (sessionCachePct) {
+      row2Parts.push(`Cache ${sessionCachePct}`);
+    } else if (todayCachePct) {
+      row2Parts.push(`Day cache ${todayCachePct}`);
+    }
+    if (daily.todayTotalTokens > 0) {
+      row2Parts.push(`Today ${formatCompactTokens(daily.todayTotalTokens)} tok`);
+    }
+  } else if (sessionCachePct) {
+    row2Parts.push(`Cache ${sessionCachePct}`);
+  }
+
+  if (quotaFull) {
+    row2Parts.push(isWide && sl.preset === "full" ? `Quota ${quotaFull}` : quotaFull);
+  }
+  if (tier2Text) {
+    row2Parts.push(tier2Text);
+  }
+  if (sl.preset === "full" && isWide) {
+    const costUsd = numField(safePayload.cost, ["total_cost_usd", "totalCostUsd"]);
+    if (costUsd !== null && costUsd > 0) {
+      row2Parts.push(`$${costUsd.toFixed(2)}`);
+    }
+  }
+
+  if (row2Parts.length === 0) {
+    return row1;
+  }
+
+  const row2Plain = truncateVisible(row2Parts.join(" · "), width);
+  const row2 = colorize ? `${ANSI.dim}${ANSI.gray}${row2Plain}${ANSI.reset}` : row2Plain;
+  return `${row1}\n${row2}`;
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const target = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === "win32"
+    ? import.meta.url.toLowerCase() === target.toLowerCase()
+    : import.meta.url === target;
+}
+
+async function main() {
+  const raw = await readStdinJson();
+  let payload = {};
+  try {
+    if (raw.trim()) payload = JSON.parse(raw);
+  } catch {
+    // Malformed stdin -> render safe fallback and exit 0
+  }
+  const output = formatStatusLine(payload, { stateDir: defaultStateDir() });
+  if (output) {
+    process.stdout.write(`${output}\n`);
+  }
+}
+
+if (isMainModule()) {
+  main()
+    .catch(() => {
+      // Never fail TUI statusLine rendering
+    })
+    .finally(() => {
+      process.exit(0);
+    });
+}

@@ -53,6 +53,19 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(rec?.paneId).toBe("pane-7");
     expect(rec?.transcriptPath.endsWith("transcript_full.jsonl")).toBe(true);
 
+    // Supports HC_TERMINAL_ID and HERDR_TERMINAL_ID for 0ms herdr-core (hc) binding
+    const recHc = buildBindingRecord(
+      { conversationId: "conv-hc", transcriptPath: "/tmp/logs/transcript.jsonl", cwd: "/repo" },
+      { HC_TERMINAL_ID: "t-42", HERDR_PANE_ID: "fallback-pane" },
+    );
+    expect(recHc?.paneId).toBe("t-42");
+
+    const recHerdrTerm = buildBindingRecord(
+      { conversationId: "conv-ht", transcriptPath: "/tmp/logs/transcript.jsonl", cwd: "/repo" },
+      { HERDR_TERMINAL_ID: "term-9" },
+    );
+    expect(recHerdrTerm?.paneId).toBe("term-9");
+
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sess-"));
     try {
       const bindDir = join(tmp, "bindings");
@@ -60,15 +73,17 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
         "agy-session-start.mjs",
         ["--binding-dir", bindDir],
         { conversationId: "conv-live", transcriptPath: join(tmp, "transcript.jsonl"), cwd: tmp },
-        { HERDR_PANE_ID: "pane-live" },
+        { HC_TERMINAL_ID: "hc-term-1" },
       );
       expect(proc.status).toBe(0);
       expect(JSON.parse(proc.stdout.trim())).toEqual({});
-      const written = JSON.parse(readFileSync(join(bindDir, "pane-pane-live.json"), "utf8")) as {
+      const written = JSON.parse(readFileSync(join(bindDir, "pane-hc-term-1.json"), "utf8")) as {
         sessionId: string;
+        paneId: string;
         transcriptPath: string;
       };
       expect(written.sessionId).toBe("conv-live");
+      expect(written.paneId).toBe("hc-term-1");
       expect(written.transcriptPath.endsWith("transcript_full.jsonl")).toBe(true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -104,10 +119,68 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
       };
       expect(firstWarn.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("3-STRIKE FAILURE LEDGER");
       expect(evaluateSubagentBudget({ conversationId: "conv-s1" }, { stateDir: tmp })).toEqual({});
+
+      // Opt-in headless `-p` cap-stop: soft warn at headlessWarn, hard terminate + atomic sentinel at >= headlessCap
+      const sentinelPath = join(tmp, "headless-sentinel.json");
+      const warnRes = evaluateSubagentBudget(
+        { conversationId: "conv-hl-1", contextTokens: 170_000, cwd: tmp },
+        { headlessSentinel: sentinelPath, headlessCap: 200_000, headlessWarn: 160_000 },
+      ) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage: string } }> };
+      expect(warnRes.terminationBehavior).toBe("");
+      expect(warnRes.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("HEADLESS CONTEXT WARNING");
+      expect(existsSync(sentinelPath)).toBe(false);
+
+      // Deduplicated soft warn does not repeat
+      expect(
+        evaluateSubagentBudget(
+          { conversationId: "conv-hl-1", contextTokens: 175_000, cwd: tmp },
+          { headlessSentinel: sentinelPath, headlessCap: 200_000, headlessWarn: 160_000 },
+        ),
+      ).toEqual({});
+
+      // Hard terminate + atomic sentinel JSON write at >= cap (via real node subprocess)
+      const capProc = runNodeHook(
+        "agy-subagent-guard.mjs",
+        [],
+        { conversationId: "conv-hl-2", contextTokens: 205_000, transcriptPath: join(tmp, "t.jsonl"), cwd: tmp },
+        {
+          AGY_FIXPACK_HEADLESS_SENTINEL: sentinelPath,
+          AGY_FIXPACK_HEADLESS_CAP: "200000",
+          AGY_FIXPACK_HEADLESS_WARN: "160000",
+        },
+      );
+      expect(capProc.status).toBe(0);
+      const capOut = JSON.parse(capProc.stdout.trim()) as {
+        terminationBehavior?: string;
+        injectSteps?: Array<{ errorMessage?: { userMessage: string } }>;
+      };
+      expect(capOut.terminationBehavior).toBe("terminate");
+      expect(capOut.injectSteps?.[0]?.errorMessage?.userMessage).toContain("headless cap-stop");
+      expect(existsSync(sentinelPath)).toBe(true);
+      const sentinelJson = JSON.parse(readFileSync(sentinelPath, "utf8")) as {
+        reason: string;
+        conversationId: string;
+        usedTokens: number;
+        capTokens: number;
+      };
+      expect(sentinelJson.reason).toBe("context_cap_reached");
+      expect(sentinelJson.conversationId).toBe("conv-hl-2");
+      expect(sentinelJson.usedTokens).toBe(205_000);
+      expect(sentinelJson.capTokens).toBe(200_000);
+
+      // Interactive main session without AGY_FIXPACK_HEADLESS_* env vars remains completely untouched
+      const normalProc = runNodeHook(
+        "agy-subagent-guard.mjs",
+        [],
+        { conversationId: "conv-main-normal", contextTokens: 450_000, cwd: tmp },
+        { AGY_FIXPACK_HEADLESS_SENTINEL: "", AGY_FIXPACK_HEADLESS_CAP: "" },
+      );
+      expect(normalProc.status).toBe(0);
+      expect(JSON.parse(normalProc.stdout.trim())).toEqual({});
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it("cli-filter normalizes ANSI/CR, avoids '0 errors'/'0 fail' false positives, trims UTF-8 <= 7900B, and preserves real exit codes", () => {
     const rawSpinner = "\x1B[32mBuilding...\x1B[0m\r\x1B[2KStep 1/3\rStep 3/3 done\n\x1B]0;title\x07OK";

@@ -8,7 +8,7 @@ All benchmarks below were measured live on `agy 1.5.19` with model held constant
 
 Direct inspection of a real **506,356-token** native auto-compaction (`Step 361`, `type: "CHECKPOINT"`, `2.06 MB` `transcript_full.jsonl`) and a controlled manual `/compact` run surfaced five structural limitations:
 
-1. **Unconfigurable >500k auto-trigger**: Native auto-compaction did not fire until **506,356 tokens** (peaking at `512,544` tokens), well past the 400k sweet spot, with no user-configurable cap or 340k precompute.
+1. **Unconfigurable >500k auto-trigger**: Native auto-compaction did not fire until **506,356 tokens** (peaking at `512,544` tokens), with no user-configurable cap in the `100k–450k` range and no background precompute.
 2. **Observed non-deterministic manual `/compact` failure**: On the first manual `agy -r <id> -p "/compact"` in Arm 0 (`Step 16`), `agy` did **not** emit a `CHECKPOINT` step — it answered `/compact` as ordinary chat (`PLANNER_RESPONSE`, `input_tokens: 24,806`, `cache_read_tokens: 0`), causing context to **grow** from `23,461` → `25,952` tokens. A second `/compact` invocation (`Step 24`) finally emitted a `CHECKPOINT`.
 3. **No deterministic workspace snapshot**: In the 506k `CHECKPOINT`, exact `git status` and `git diff --stat` were absent; dirty and untracked files relied solely on LLM memory.
 4. **No verbatim 20k user tail**: Long sessions shorten `# User Requests` into summaries rather than preserving exact recent constraints verbatim.
@@ -26,7 +26,7 @@ On the positive side, native `CHECKPOINT` hits implicit prefix cache very effect
 | :--- | :--- | :--- | :--- |
 | **Compaction reliability** | Attempt 1 failed to emit `CHECKPOINT` (`23.5k → 26.0k`); Attempt 2 succeeded | Deterministic `/clear` + 4-layer handoff on 1st try | Deterministic `/clear` + 4-layer handoff on 1st try (`usedFallback: false`) |
 | **Summarize / compact time** | `24.6s` (Attempt 2) | `22.0s` | `25.1s` (`44.7s` on real 504k-token transcript) |
-| **Prefix cache hit during summary** | **90.0%** (`25,509 / 28,334`; `98.8%` on 506k session) | **85.1%** (`22,131 / 26,006`; `79.3%–83.0%` on multi-turn runs) | Off-thread (supports `340k` precompute for ~0s wait at `400k`) |
+| **Prefix cache hit during summary** | **90.0%** (`25,509 / 28,334`; `98.8%` on 506k session) | **85.1%** (`22,131 / 26,006`; `79.3%–83.0%` on multi-turn runs) | Off-thread (supports `cap - 60k` precompute for ~0s wait at cap) |
 | **Handoff / checkpoint size** | `9,113` chars (`23,245` chars on 506k live) | `5,545` chars (`L1: 2,975` + `L0/L2/L3`) | `6,216` chars (`L1: 3,646` + `L0/L2/L3`) |
 | **Post-compaction input tokens** | ~`23.8k` on 506k live (`16.5k` quiz delta) | **15,879 tokens** | **16,074 tokens** |
 | **Post-compaction quiz latency** | `11.8s` | `15.2s` (includes `read_file` handoff) | `15.1s` (includes `read_file` handoff) |
@@ -40,6 +40,7 @@ On the positive side, native `CHECKPOINT` hits implicit prefix cache very effect
 
 ## 3. Architectural Takeaway
 
+- **Customizable `100k–450k` cap (default `400k`)**: Setting the ceiling strictly in `100k–450k` keeps `agy-fixpack` cleanly below `agy`'s native ~506k auto-compaction trigger so the two never race or conflict.
 - **`in-session-cached`** (default) combines high warm prefix-cache reuse (**85.1%**) with deterministic 4-layer handoff (`L0` git/commands/errors/subagent logs + `L1` 7-section summary + `L2` 20k verbatim user tail + `L3` archive pointer).
-- **`agy-cli`** runs off-thread with `--mode plan --sandbox` and `0o600` temp prompt files, precomputing at **340k** so the **400k** `/clear` swap completes immediately while neutralizing transcript prompt injection.
-- Users who require live in-memory subagent mailboxes across compaction can switch to `strategy: "native-compact"` while retaining `agy-fixpack`'s 400k trigger, keepalive, subagent guard, and workspace UI.
+- **`agy-cli`** runs off-thread with `--mode plan --sandbox` and `0o600` temp prompt files, precomputing at `contextCap - 60k` (e.g. `340k` at default `400k`) so the `/clear` swap completes immediately while neutralizing transcript prompt injection.
+- Users who require live in-memory subagent mailboxes across compaction can switch to `strategy: "native-compact"` while retaining `agy-fixpack`'s configurable cap, keepalive, status bar HUD, and subagent guard.

@@ -1,175 +1,214 @@
-<p align="right">
-  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
-</p>
+<div align="center">
 
 # agy-fixpack
 
-**An all-in-one, decoupled reliability suite for Google Antigravity CLI (`agy`).**
+**An all-in-one, 2-tier reliability & DX harness for Google Antigravity CLI (`agy`).**
 
-`agy-fixpack` brings a configurable **400k context cap with lossless 4-layer compaction**, **compact 7.9 KB command-output filtering**, **smart unattended safety & permission gates**, **closed-loop prompt-cache keepalive**, **subagent & cloud safety guards**, and an **optional web, desktop, and mobile UI powered by [Ovis](https://github.com/devswha/ovis)** — while leaving Claude Code, Codex, OpenCode, Pi, and plain shells completely untouched.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933.svg)](https://nodejs.org/)
+[![Bun >=1.4](https://img.shields.io/badge/Bun-%3E%3D1.4-f472b6.svg)](https://bun.sh/)
+[![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-64748b.svg)](#cross-platform-support)
+
+**English** | [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+**TL;DR** — `agy-fixpack` fixes the rough edges of long and unattended Google Antigravity CLI (`agy`) sessions without modifying the `agy` binary or touching your other coding agents (`claude`, `codex`, `opencode`, `pi`, or plain shells). It pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar, 7.9 KB command output compression, 3-layer permission gate, isolated workflow rules, subagent/stop guards, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, cloud safety monitoring, and a 100% `agy`-compatible drop-in wrapper).
 
 ---
 
 ## Why `agy-fixpack`?
 
-Running Google Antigravity CLI (`agy`) on long or unattended engineering tasks runs into five recurring pain points:
-
-1. **Unbounded 1M context drift & flaky manual `/compact`**: Native auto-compaction waits until ~506k tokens, cannot be capped at 400k, and manual `/compact` can occasionally respond as normal chat instead of creating a checkpoint. `agy-fixpack` prepares a structured 4-layer handoff early (at 340k) and resets cleanly at 400k while preserving exact git state, commands, errors, and recent user instructions.
-2. **Verbose test/build logs spilling to disk**: Large outputs (>10 KB) spill to temporary files, forcing extra model turns just to read them. `agy-fixpack` transparently trims noisy command output down to **7.9 KB** inline with failure lines highlighted and exact exit codes preserved — with **zero** extra tool schemas loaded at startup.
-3. **All-or-nothing permissions**: Running fully unattended with `--dangerously-skip-permissions` exposes `~/.ssh`, `.env`, and git history, while default prompts stall automation. `agy-fixpack` provides a 3-layer permission gate that blocks credential/destructive actions, auto-approves safe workspace reads and verification commands, and pauses only on grey-zone actions.
-4. **Idle prefix-cache expiration**: Waiting a few minutes for builds, reviews, or user input lets the implicit prompt cache go cold. `agy-fixpack` uses model-aware closed-loop keepalive (**195s** for Gemini 4, **270s** for Claude, adapting to **120s** on miss and stopping automatically if cold) only above **120k** tokens.
-5. **Quota & loop traps**: Custom agent definitions that trigger a 4x quota multiplier, dynamic hook output that invalidates prefix caches on Turn 0, runaway subagents up to 1M tokens, and infinite completion retries quietly drain quota. `agy-fixpack doctor` catches these up front, and built-in guards enforce 340k/400k subagent limits and bounded stop checks.
+| Pain Point in Stock `agy` | How `agy-fixpack` Solves It |
+| :--- | :--- |
+| **Late, unconfigurable compaction** (~506k auto-trigger; manual `/compact` can miss) | **Customizable `100k–450k` context cap** (default `400k`) with background precompute and lossless 4-layer handoff (`git` state, commands/errors, 7-section summary, 20k verbatim user tail, archive index). |
+| **Noisy logs >10 KB spill to disk**, costing extra turns | **Transparent 7.9 KB output filter** highlights failure lines, strips progress-bar noise, preserves exact exit codes, and adds **0** startup tool-schema tokens. |
+| **Permission extremes** (`--dangerously-skip-permissions` vs constant prompts) | **3-layer smart permission gate** hard-blocks credentials, symlinks, destructive commands & metadata SSRF, fast-allows safe workspace reads/tests, and asks only on grey-zone actions. |
+| **Idle prompt-cache expiry** during builds or review pauses | **Closed-loop cache keepalive** warms only above `120k` tokens (`195s` Gemini 4 / `270s` Claude, adapting to `120s` on miss and stopping cleanly if cold). |
+| **Hidden quota & loop traps** (`#1890` 4× custom agents, Turn-0 taint, runaway subagents) | **`doctor` audit + built-in guards** catch 4× custom-agent traps and Turn-0 cache busters up front, cap subagents (`340k` warn / `400k` stop), and break infinite completion loops. |
 
 ---
 
-## Three Decoupled Tiers
+## Clean 2-Tier Architecture
 
-Use only what you need — each tier works independently:
+`agy-fixpack` is completely **frontend-agnostic** — use it in any terminal, IDE integrated terminal, or external multiplexer:
 
 ```mermaid
-flowchart LR
-    T1["Tier 1: Standalone agy CLI<br/>Hooks, Rules, Output Filter,<br/>Permission Gate, Doctor"]
-    T2["Tier 2: Headless herdr Daemon<br/>400k Compaction, 340k Precompute,<br/>Closed-Loop Keepalive, Cloud Safety"]
-    T3["Tier 3: Optional Ovis UI<br/>Web / Desktop / iOS & Android,<br/>Multi-Gen Stream, Explorer & Diffs"]
+flowchart TB
+    subgraph T1["Tier 1 — Native agy CLI Capabilities (Zero Background Daemon)"]
+        SL["Responsive Status Bar HUD (settings.json statusLine)"]
+        OF["7.9 KB Output Filter (0 startup tokens)"]
+        AA["3-Layer Smart Permission Gate"]
+        RL["Isolated Rules + 1-Line Progress Narration"]
+        SG["Subagent Guard (340k / 400k) & Bounded Stop Guard"]
+        DOC["Doctor Diagnostics & Local Cache-TTL Audit"]
+    end
 
-    T1 -->|"Zero daemon or UI required"| AGY["Plain agy CLI"]
-    T1 -->|"Adds session binding"| T2
-    T2 -->|"Optional: agy-fixpack ovis install"| T3
+    subgraph T2["Tier 2 — Drop-In External Runtime (100% agy-Compatible)"]
+        SHIM["agy-fixpack agy / Optional PATH Shim"]
+        INHERDR["Inside herdr? Reuse Pane (Zero Double-Wrap)"]
+        PLAIN["Plain Terminal? Auto-Host in herdr + Attach"]
+        PRINT["Headless -p? Cap-Stop + 4-Layer Relay (No herdr)"]
+        DAEMON["Background Daemon: 100k-450k Compaction, Keepalive, Safety"]
+    end
+
+    T1 --> AGY["Official Google Antigravity CLI (agy)"]
+    SHIM --> INHERDR & PLAIN & PRINT
+    INHERDR & PLAIN --> DAEMON
 ```
 
-| Tier | What You Need | What You Get |
-| :--- | :--- | :--- |
-| **Tier 1 — Standalone CLI** | `agy` + Node.js 20+ + Bun | Active 7.9 KB command output filter, 3-layer smart permission gate, 340k/400k subagent guard, bounded stop guard, isolated workspace/global rules, and `doctor` diagnostics. Works in any terminal with zero background daemons. |
-| **Tier 2 — Headless Daemon** | Tier 1 + [`herdr`](https://github.com/herdrdev/herdr) (`hc`) | Background `agy-fixpack daemon` monitoring live `agy` sessions: automatic 340k precompute + 400k 4-layer compaction, model-aware closed-loop cache keepalive, and cloud safety log monitoring — zero web UI required. |
-| **Tier 3 — Optional Ovis UI** | Tier 2 + `agy-fixpack ovis install` | Downloads upstream `devswha/ovis`, installs the lightweight 5-file plugin integration, and builds a full browser/Electron/mobile workspace: live 400k HUD, invisible keepalive filtering, seamless multi-generation conversation view across `/clear` resets, VS Code-style Explorer/Search/Changes sidebar, Quick Open (`Alt+P`), and Settings modal. |
+- **Tier 1 (Pure native `agy`)**: Installs cleanly via official `hooks.json`, `settings.json` (`statusLine`), and isolated rule files. Needs zero background processes.
+- **Tier 2 (External runtime)**: Adds `agy-fixpack agy` (and optional `agy-shim` on `PATH`) plus `agy-fixpack daemon` for automatic `100k–450k` compaction, closed-loop keepalive, and cloud safety monitoring.
+  - **Already inside `herdr`?** Reuses your active `herdr` terminal directly — **never** nests a second multiplexer layer.
+  - **In a plain terminal?** Automatically starts `herdr` (`hc`) + the background daemon and attaches transparently (falls back to `agy` directly if `hc` is not installed).
+  - **Running headless (`agy -p "..."`)?** Runs without `herdr`, enforces your `100k–450k` cap, runs 4-layer compaction between generations, and preserves `--conversation` / `-r` / `--resume` continuity.
+  - **Utility subcommands (`acp`, `models`, `mcp`, `help`, `--version`, etc.) or `AGY_FIXPACK_BYPASS=1`**: Handed directly to the real `agy` binary untouched.
+
+---
+
+## Responsive Status Bar HUD (`statusline`)
+
+`agy-fixpack` configures Antigravity CLI's official `statusLine` command with a zero-dependency formatter that adapts cleanly to terminal width (`>=110`, `80–109`, `<80` columns), respects `NO_COLOR`, and updates against your custom `100k–450k` cap:
+
+**Wide terminal (`>= 110` cols — 2 lines):**
+```text
+Gemini 4 Hydrogen (Medium) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
+Cache 88% (day 91%) · Today 1.2M tok · 5h 78% (2h14m) · 7d 64% (4d3h) · Tier2: Gen #1 · KA 195s
+```
+
+**Mid terminal (`80–109` cols — 2 compact lines):**
+```text
+G4 Hydrogen (M) · ████░░░░ 184k/400k (46%) · 62.4 tok/s
+Cache 88% · Today 1.2M tok · 5h 78% · Gen #1·KA 195s
+```
+
+**Narrow terminal (`< 80` cols or `preset=compact` — 1 crisp line):**
+```text
+G4 Hydrogen (M) · ███░░░ 184k/400k (46%) · 88% cache · 5h 78%
+```
+
+Configurable options include `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, and `showTier2Status`.
 
 ---
 
 ## Quick Start
 
 ### Prerequisites
-- [Bun](https://bun.sh/) (`>= 1.4`) and Node.js (`>= 20`)
+- [Bun](https://bun.sh/) (`>= 1.4`) and [Node.js](https://nodejs.org/) (`>= 20`)
 - Google Antigravity CLI (`agy`)
-- Optional for Tier 2 & Tier 3: [`herdr`](https://github.com/herdrdev/herdr) (`hc`), `git`, and `ripgrep` (`rg`)
+- Optional for Tier 2 interactive hosting: [`herdr`](https://github.com/herdrdev/herdr) (`hc`)
 
-### 1. Install & Link the CLI
+### 1. Clone & Link
 ```bash
 git clone https://github.com/beforetheflood/agy-fixpack.git
 cd agy-fixpack
 bun install
-bun link   # exposes `agy-fixpack` globally (or run via `bun run ...`)
+bun link   # exposes `agy-fixpack` globally (or run via `bun run <script>`)
 ```
 
-> **Automatic Language Detection (English / 简体中文):** Every CLI command automatically matches your OS/terminal locale (`en` or `zh`), and you can override it anytime with `--lang zh`, `--lang en`, or `AGY_FIXPACK_LANG=zh|en`.
+> **Automatic Language Detection (`en` / `zh`):** All CLI commands automatically detect your OS/terminal language and switch between English and Simplified Chinese. Override anytime with `--lang en`, `--lang zh`, or `AGY_FIXPACK_LANG=en|zh`.
 
-### 2. Tier 1 — Interactive Setup, Per-Feature Control & Doctor
+### 2. Tier 1 — Setup & Diagnostics
 ```bash
-# Guided setup wizard (Unattended Recommended, Minimal, or Custom per-feature)
+# Interactive setup wizard (Unattended Recommended, Minimal, or Custom per-feature)
 agy-fixpack setup
 
-# Non-interactive unattended recommended preset
+# Non-interactive recommended install
 agy-fixpack setup --preset unattended --yes
 
-# Inspect environment, custom-agent quota traps, Turn-0 token budget & cache survival
+# Audit toolchain, statusline, agy-shim PATH order, #1890 4x custom-agent trap & cache TTL
 agy-fixpack doctor
-
-# Manage or configure any individual feature independently
-agy-fixpack feature list
-agy-fixpack feature install output-filter
-agy-fixpack feature config keepalive --set enabled=true
-agy-fixpack feature uninstall stop-guard
 ```
 
-### 3. Tier 2 — Headless Background Daemon (No Browser Required)
+### 3. Tier 2 — Using the `agy`-Compatible Runtime
 ```bash
-# Monitor live herdr (`hc`) agy panes continuously
-agy-fixpack daemon
+# Invoke directly (all flags and subcommands are 100% compatible with native agy)
+agy-fixpack agy
+agy-fixpack agy -p "Fix failing tests and summarize changes"
 
-# Run a single check tick (great for cron or verification)
+# Or install the optional PATH shim so typing `agy` routes through Tier 2 automatically
+agy-fixpack feature install agy-shim
+
+# Customize context cap anywhere in 100k–450k (default 400k)
+agy-fixpack feature config compaction --set contextCap=320000
+
+# Run the headless background daemon manually (or let `agy-fixpack agy` manage it)
+agy-fixpack daemon
 agy-fixpack daemon --once --json
 ```
 
-### 4. Tier 3 — Optional Ovis Web, Desktop & Mobile UI
-`agy-fixpack` contains **zero** upstream Ovis source code. When you want the full visual UI, install Ovis on demand:
+---
+
+## Per-Feature Install, Configure & Uninstall (11 Independent Features)
+
+Every single feature in both tiers can be inspected, installed, configured, or removed independently:
+
 ```bash
-# Clones pinned upstream devswha/ovis, applies the 5-file plugin patch, and builds
-agy-fixpack ovis install
-
-# Start the Ovis server (available on desktop browser, Electron, iOS & Android)
-agy-fixpack ovis start
-
-# Check status, pull updates, or revert cleanly
-agy-fixpack ovis status
-agy-fixpack ovis update
-agy-fixpack ovis uninstall
+agy-fixpack feature list
+agy-fixpack feature install <featureId>
+agy-fixpack feature config <featureId> --set key=value [--set key2=value2]
+agy-fixpack feature uninstall <featureId>
 ```
 
----
-
-## Independent Features (`agy-fixpack feature`)
-
-Every capability can be installed, configured, or removed individually via `agy-fixpack feature <list|install|uninstall|config> <id>`:
-
-| Feature ID | Tier | Default (`unattended`) | What It Does |
+| Feature ID | Tier | Default (`unattended`) | Key Configuration Options (`--set`) |
 | :--- | :---: | :---: | :--- |
-| `session-binding` | T1 / T2 | Enabled | Instant zero-polling session binding between `agy` and `herdr` panes. |
-| `output-filter` | T1 | Enabled | Compresses noisy test/build/git output to **7.9 KB** inline with failure highlights and exact exit codes (0 startup token cost). |
-| `auto-approve` | T1 | Enabled | 3-layer permission gate: hard-denies credentials, symlinks, destructive commands & metadata URLs; fast-allows safe reads/tests; asks on grey zones. |
-| `rules` | T1 | Enabled | Writes concise workflow rules to `~/.gemini/config/rules/agy-fixpack.md`, `.agents/rules/agy-fixpack.md`, or a fenced section in `AGENTS.md`. |
-| `subagent-guard` | T1 | Enabled | Warns subagents at **340k** tokens and terminates runaway subagents cleanly at **400k**. |
-| `stop-guard` | T1 | Optional | Prevents premature completion when tracked files have failing checks, with a 3-retry cap and automatic stall release when no files change. |
-| `compaction` | T2 / T3 | Enabled | 340k background precompute + 400k 4-layer handoff (`in-session-cached`, sandboxed `agy-cli`, or `openai-compatible` summarizer) + seamless multi-gen UI view. |
-| `keepalive` | T2 / T3 | Enabled | Model-aware closed-loop cache warmer (`195s` Gemini 4 / `270s` Claude -> `120s` fallback -> cold abort, max 5 pings/idle, `>= 120k` ROI). |
-| `safety-monitor` | T2 / T3 | Enabled | Detects `429` bursts, silent token burns, and Antigravity safety-log warnings (`sir_flash_lite` cliff & burst alerts) with credential redaction. |
-
-> **Strict Agent Isolation:** All daemon, hook, and UI integrations apply **exclusively** to `agy` sessions. Claude Code, Codex, OpenCode, Pi, and plain shell panes are never modified or pinged.
-
----
-
-## Visual Tour (Optional Ovis UI)
-
-Real full-window captures (`1440×900` dark theme) from the optional Tier 3 Ovis integration:
-
-<p align="center">
-  <img src="docs/screenshots/01-agy-pane-hud.png" alt="Live agy pane showing the compact Context Control Bar with 400k token progress, generation badge, cache hit rate, and 195s keepalive status" width="820">
-  <br>
-  <em>Context Control Bar on an active <code>agy</code> pane: 400k token gauge, cache hit rate, generation counter, and one-click Compact / Precompute / Warm controls.</em>
-</p>
-
-<details>
-<summary>More screenshots: Non-agy isolation, Explorer/Search/Diff sidebar, Quick Open, and Settings modal</summary>
-
-| | |
-| :---: | :---: |
-| ![Plain shell pane with agy-fixpack controls completely hidden](docs/screenshots/02-non-agy-shell-pane-hidden.png)<br><sub>**Strict Isolation:** Switching to a plain shell (or Claude/Codex) pane hides every `agy-fixpack` control and shortcut.</sub> | ![Explorer sidebar with Git status badges opening a file without overlapping the viewer](docs/screenshots/03-sidebar-explorer-fileviewer.png)<br><sub>**Workspace Explorer:** Lazy folder tree with Git badges opening directly into Ovis's syntax-highlighted File Viewer.</sub> |
-| ![Full-text Search jumping to an exact highlighted line](docs/screenshots/04-sidebar-search-line-jump.png)<br><sub>**Global Search (`Alt+Shift+F`):** Grouped matches jump straight to the exact `:line` in the File Viewer.</sub> | ![Changes tab opening native Diff Viewer](docs/screenshots/05-sidebar-changes-repodiff.png)<br><sub>**Git Changes:** Inspect staged and unstaged changes side-by-side in Ovis's native Diff Viewer.</sub> |
-| ![Quick Open fuzzy file finder](docs/screenshots/06-quickopen-alt-p.png)<br><sub>**Quick Open (`Alt+P`):** Fuzzy file switcher that never steals keystrokes from the terminal.</sub> | ![Settings Modal — Modules Tab](docs/screenshots/07-config-modal-modules-applied.png)<br><sub>**GUI Installer:** Pick presets, summarizer modes, or individual features with live install & uninstall.</sub> |
-| ![Settings Modal — Runtime Tab](docs/screenshots/08-config-modal-runtime-tab.png)<br><sub>**Runtime Tuning:** Adjust 400k cap, precompute lead, keepalive cadence, and custom API endpoints in real time.</sub> | |
-
-</details>
+| `statusline` | T1 | Enabled | `preset=compact\|balanced\|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status` |
+| `output-filter` | T1 | Enabled | `mode=builtin-output-cap\|agy-fast\|agy-dart\|none`, `capBytes=7900` (`1024–65536`) |
+| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged` |
+| `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `subagentIsolation`, `narrateProgress` |
+| `subagent-guard` | T1 | Enabled | `enabled=true\|false`, `warnTokens=340000`, `hardLimitTokens=400000` (`<=450000`) |
+| `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |
+| `session-binding` | T1 | Enabled | `enabled=true\|false` (supports `HC_TERMINAL_ID` & `HERDR_PANE_ID`) |
+| `agy-shim` | T2 | Optional | `enabled=true\|false` (cross-platform non-destructive PATH wrapper) |
+| `compaction` | T2 | Enabled | `contextCap=400000` (`100000–450000`), `precomputeLead=60000`, `rawUserTailTokens=20000`, `summarizerMode=in-session-cached\|agy-cli\|openai-compatible`, `strategy=clear-splice\|native-compact` |
+| `keepalive` | T2 | Enabled | `enabled=true\|false`, `intervalsSec=195`, `maxPingsPerIdle=5`, `minTokensRoi=120000` |
+| `safety-monitor` | T2 | Enabled | `enabled=true\|false` (`429` bursts, silent token burn, redacted cloud safety logs) |
 
 ---
 
 ## Clean Uninstall
 
-Removing `agy-fixpack` leaves zero leftover hooks, rules, or host patches:
+Removing `agy-fixpack` cleanly restores your prior `settings.json` `statusLine`, removes only `agy-fixpack-*` hooks and managed rule blocks, deletes the PATH shim, and never touches your own hooks, `AGENTS.md` prose, or other harnesses:
 
 ```bash
-# Remove all agy-fixpack hooks and managed rules (your own hooks and AGENTS.md prose stay intact)
 agy-fixpack uninstall
-
-# If you also installed the optional Tier 3 Ovis UI
-agy-fixpack ovis uninstall
 ```
 
 ---
 
-## Deep Dives & Verification
+## Cross-Platform Support
 
-- **Cross-OS & Browser Verification Report:** [`docs/verification.md`](docs/verification.md)
-- **Research & Engineering Rationale:** [`docs/research/README.md`](docs/research/README.md)
-  - [Why Not ACP, Desktop 2.0, Python SDK, or External Workarounds?](docs/research/why-not-alternatives.md)
-  - [Native `/compact` vs. `agy-fixpack` 4-Layer Compaction Benchmarks](docs/research/compaction-benchmarks.md)
-  - [Prefix-Cache TTL Study & Closed-Loop Keepalive Design](docs/research/cache-ttl-study.md)
-- **Third-Party Notices & Licensing:** [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-- **License:** [MIT](LICENSE)
+Verified across **Windows 11 (`x64`)**, **Ubuntu Linux (`24.04 x86_64`)**, and **macOS (`Darwin arm64`)**. Detailed benchmarks, research notes, and verification results live in:
+
+- [`docs/verification.md`](docs/verification.md) — Cross-OS test matrix, `statusLine` & shim checks, live `agy` hook verification
+- [`docs/research/README.md`](docs/research/README.md) — Research index
+  - [`why-not-alternatives.md`](docs/research/why-not-alternatives.md) — Why ACP, Desktop 2.0, Python SDK, `.db` forks, `/btw`, and external MCP wrappers were rejected
+  - [`compaction-benchmarks.md`](docs/research/compaction-benchmarks.md) — Native `/compact` anatomy vs. `agy-fixpack` 3-arm benchmarks
+  - [`cache-ttl-study.md`](docs/research/cache-ttl-study.md) — Empirical cache-survival histogram & closed-loop keepalive design
+
+---
+
+## Acknowledgments
+
+`agy-fixpack` is built with gratitude to the open-source projects whose ideas, engineering insights, and ecosystem tools made this suite possible:
+
+- **[`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)** (MIT) — Inline tool-output size insight and fast `SessionStart` workspace binding.
+- **[`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart)** (MIT) — Failure-line log distillation, safety monitoring, and Gemini 4 cache-recomputation ROI modeling.
+- **[`oil-oil/agy-fast-io`](https://github.com/oil-oil/agy-fast-io)** (MIT) — Minimalist I/O and anti-bloat engineering rules.
+- **[`onkarbadve/agy-auto`](https://github.com/onkarbadve/agy-auto)** (MIT) — Three-layer permission gate architecture.
+- **[`jtaroreh/agystack`](https://github.com/jtaroreh/agystack)** (MIT) — Subagent context isolation patterns.
+- **[`wjgoarxiv/litgravity`](https://github.com/wjgoarxiv/litgravity)** (MIT) — Agentic workflow guardrails and engineering discipline.
+- **[`anomalyco/opencode`](https://github.com/anomalyco/opencode)** (MIT) — Progressive transcript degradation, 7-section compaction summary structure, and 60k background precompute lead.
+- **[`openai/codex`](https://github.com/openai/codex)** (Apache-2.0) — Verbatim user-tail preservation across compaction windows.
+- **[`herdrdev/herdr`](https://github.com/herdrdev/herdr)** (MIT) — Native terminal multiplexer powering Tier 2 interactive session hosting.
+- **[`devswha/ovis`](https://github.com/devswha/ovis)** (MIT) — Compatible frontend ecosystem client for `herdr`.
+
+See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full license notices and explicit non-MIT/unlicensed exclusions.
+
+---
+
+## License
+
+[MIT](LICENSE)

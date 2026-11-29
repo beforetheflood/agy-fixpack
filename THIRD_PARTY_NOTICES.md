@@ -6,11 +6,12 @@ Every source file in `agy-fixpack` was authored cleanly from scratch under MIT. 
 
 ---
 
-## Optional Host Platform (Tier 3)
+## Compatible Runtime Ecosystem
 
 | Project | License | Role |
 | :--- | :--- | :--- |
-| [`devswha/ovis`](https://github.com/devswha/ovis) | **MIT** | Optional Tier 3 web, desktop, and mobile client for [`herdr`](https://github.com/herdrdev/herdr). Downloaded on demand via `agy-fixpack ovis install` and integrated through a minimal 5-file patch. |
+| [`herdrdev/herdr`](https://github.com/herdrdev/herdr) | **MIT** | Optional external terminal multiplexer (`hc`) used by Tier 2 interactive `agy-fixpack agy` sessions and `agy-fixpack daemon` for zero-double-wrapping PTY hosting and background compaction/keepalive. |
+| [`devswha/ovis`](https://github.com/devswha/ovis) | **MIT** | Optional third-party frontend client for `herdr` (maintained separately outside `agy-fixpack`). |
 
 ---
 

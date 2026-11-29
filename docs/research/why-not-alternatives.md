@@ -1,6 +1,6 @@
 # Why Not Alternatives?
 
-Before settling on `agy-fixpack`'s 3-tier decoupled design (native `agy` CLI hooks + headless `herdr` PTY daemon + optional Ovis UI), we evaluated seven alternative integration paths and ruled each one out for concrete engineering or licensing reasons.
+Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 native `agy` hooks/statusline/rules + Tier 2 `herdr` PTY runtime & headless `-p` compaction relay), we evaluated seven alternative integration paths and ruled each one out for concrete engineering or licensing reasons.
 
 ---
 
@@ -8,7 +8,7 @@ Before settling on `agy-fixpack`'s 3-tier decoupled design (native `agy` CLI hoo
 - **Issue**: Testing `agy acp` (1.5.18+) revealed protocol-level concurrency and background-task limitations:
   - Sending a prompt while another turn is active immediately rejects with `-32003 (session_busy)`.
   - Once the main turn reaches `IDLE`, `agy acp` closes `streamFence`, severing reactive wakeups from dispatched background tasks and subagents; subsequent client prompts interrupt active background work.
-- **Why `herdr` + native `agy` wins**: Running native `agy` inside a `herdr-core` (`hc`) PTY preserves `agy`'s native prompt queue, reactive subagent wakeups, and `hooks.json` lifecycle without protocol interruption.
+- **Why `herdr` + native `agy` wins**: Running native `agy` inside a `herdr-core` (`hc`) PTY preserves `agy`'s native prompt queue, reactive subagent wakeups, and `hooks.json` lifecycle without protocol interruption — and reuses an existing `herdr` session without double-wrapping when already inside `herdr`.
 
 ---
 
@@ -27,18 +27,18 @@ Before settling on `agy-fixpack`'s 3-tier decoupled design (native `agy` CLI hoo
 
 ## 4. Direct `.db` / Transcript Forking or Rewriting
 - **Issue**: Directly mutating Antigravity's internal database or rewriting active `transcript_full.jsonl` files in place couples the harness to undocumented internal storage schemas and risks corruption across CLI updates.
-- **Why `agy-fixpack` wins**: Treats `agy` as the sole owner of its transcripts (`read-only` tail telemetry + `SessionStart` hook binding) and uses `/clear` + a fresh handoff prompt (with read-only multi-generation splicing in the optional Ovis view layer).
+- **Why `agy-fixpack` wins**: Treats `agy` as the sole owner of its transcripts (`read-only` tail telemetry + `SessionStart` hook binding). Interactive sessions compact via `/clear` + a fresh 4-layer handoff prompt, while headless `agy -p` runs use `PreInvocation` cap-stop + 4-layer compaction relay across `--conversation` ID mappings.
 
 ---
 
 ## 5. `/btw` Side-Queries Instead of Compaction
-- **Issue**: Ephemeral side-queries avoid polluting the main thread for one-off questions, but they do not bound or reset a growing 400k+ working session during multi-hour coding runs.
+- **Issue**: Ephemeral side-queries avoid polluting the main thread for one-off questions, but they do not bound or reset a growing working session during multi-hour coding runs.
 
 ---
 
 ## 6. Binary Patching or Third-Party Reverse Proxies
 - **Issue**: Modifying `agy` binaries or routing traffic through unofficial reverse proxies violates Google Antigravity Terms of Service and carries high account-suspension risk.
-- **Why `agy-fixpack` wins**: Uses only official `hooks.json` extension points, documented CLI flags (`--mode plan --sandbox`), local PTY input, and read-only log parsing.
+- **Why `agy-fixpack` wins**: Uses only official `hooks.json` / `settings.json` (`statusLine`) extension points, documented CLI flags (`--mode plan --sandbox`), local PTY input, and read-only log parsing.
 
 ---
 

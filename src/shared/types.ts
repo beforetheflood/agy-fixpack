@@ -64,10 +64,22 @@ export interface AgyFixpackSubagentConfig {
   hardLimitTokens: number;
 }
 
+export type StatusLinePreset = "compact" | "balanced" | "full";
+
+export interface AgyFixpackStatusLineConfig {
+  enabled: boolean;
+  preset: StatusLinePreset;
+  stackWithDefault: boolean;
+  showTps: boolean;
+  showDailyStats: boolean;
+  showQuota: boolean;
+  showTier2Status: boolean;
+}
+
 export interface AgyFixpackConfig {
-  /** Hard context cap in tokens; default 400_000. */
+  /** Customizable context cap in tokens (100k-450k); default 400_000. */
   contextCap: number;
-  /** Background precompute lead before contextCap; default 60_000 (triggers at 340k). */
+  /** Background precompute lead before contextCap; default 60_000. */
   precomputeLead: number;
   /** Raw user tail budget retained verbatim (Codex-style); default 20_000. */
   rawUserTailTokens: number;
@@ -79,6 +91,7 @@ export interface AgyFixpackConfig {
   summarizer: AgyFixpackSummarizerConfig;
   keepalive: AgyFixpackKeepaliveConfig;
   subagent: AgyFixpackSubagentConfig;
+  statusline: AgyFixpackStatusLineConfig;
 }
 
 export interface PaneSegment {
@@ -233,12 +246,19 @@ export interface ModuleSelections {
     fastIo: boolean;
     unattendedDiscipline: boolean;
     subagentIsolation: boolean;
+    narrateProgress?: boolean;
   };
   moduleD: ModuleDChoice;
   moduleE: {
     stopTestGate: boolean;
     safetyMonitor: boolean;
   };
+  statusline?: {
+    enabled: boolean;
+    preset: StatusLinePreset;
+    stackWithDefault: boolean;
+  };
+  agyShim?: boolean;
 }
 
 export interface InstalledManifest {
@@ -254,6 +274,10 @@ export interface InstalledManifest {
   rulesMode: RulesTargetChoice | null;
   rulesChecksum: string | null;
   rulesCreatedFile?: boolean;
+  statusLineInstalled?: boolean;
+  statusLineBackup?: unknown;
+  statusLineHadPrevious?: boolean;
+  shimDir?: string | null;
   externalIntegrations: string[];
 }
 
@@ -294,13 +318,32 @@ export const COMPACT_SUMMARIZE_MARKER_PREFIX = "[AGY_FIXPACK_COMPACT_SUMMARIZE:"
 export const LEGACY_KEEPALIVE_MARKER_PREFIX = "[AGY_NEXT_KEEPALIVE:";
 export const LEGACY_COMPACT_SUMMARIZE_MARKER_PREFIX = "[AGY_NEXT_COMPACT_SUMMARIZE:";
 
+export const CONTEXT_CAP_MIN_TOKENS = 100_000;
+export const CONTEXT_CAP_MAX_TOKENS = 450_000;
+export const CONTEXT_CAP_DEFAULT_TOKENS = 400_000;
+
+export function clampContextCap(tokens: number): number {
+  if (!Number.isFinite(tokens)) return CONTEXT_CAP_DEFAULT_TOKENS;
+  return Math.max(CONTEXT_CAP_MIN_TOKENS, Math.min(CONTEXT_CAP_MAX_TOKENS, Math.round(tokens)));
+}
+
 export const KEEPALIVE_GEMINI4_DEFAULT_SEC = 195;
 export const KEEPALIVE_CLAUDE_DEFAULT_SEC = 270;
 export const KEEPALIVE_DOWNGRADE_SEC = 120;
 export const KEEPALIVE_GEMINI4_TAIL_COST_TOKENS = 2_050;
 
+export const DEFAULT_STATUSLINE_CONFIG: AgyFixpackStatusLineConfig = {
+  enabled: true,
+  preset: "balanced",
+  stackWithDefault: false,
+  showTps: true,
+  showDailyStats: true,
+  showQuota: true,
+  showTier2Status: true,
+};
+
 export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
-  contextCap: 400_000,
+  contextCap: CONTEXT_CAP_DEFAULT_TOKENS,
   precomputeLead: 60_000,
   rawUserTailTokens: 20_000,
   autoCompact: true,
@@ -324,8 +367,9 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   subagent: {
     enabled: true,
     warnTokens: 340_000,
-    hardLimitTokens: 400_000,
+    hardLimitTokens: CONTEXT_CAP_DEFAULT_TOKENS,
   },
+  statusline: { ...DEFAULT_STATUSLINE_CONFIG },
 };
 
 export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {
@@ -342,12 +386,19 @@ export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {
     fastIo: true,
     unattendedDiscipline: true,
     subagentIsolation: false,
+    narrateProgress: true,
   },
   moduleD: "smart-pretooluse-gate",
   moduleE: {
     stopTestGate: false,
     safetyMonitor: true,
   },
+  statusline: {
+    enabled: true,
+    preset: "balanced",
+    stackWithDefault: false,
+  },
+  agyShim: false,
 };
 
 export function isKeepaliveMarkerText(text: string): boolean {

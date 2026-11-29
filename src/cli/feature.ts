@@ -48,7 +48,7 @@ function collectSetPairs(argv: readonly string[]): { pairs: Record<string, strin
 
 function collectPositionals(argv: readonly string[]): string[] {
   const positionals: string[] = [];
-  const valueFlags = new Set(["--home", "--state-dir", "--cwd", "--project", "--lang", "--set"]);
+  const valueFlags = new Set(["--home", "--state-dir", "--cwd", "--project", "--lang", "--set", "--shim-dir"]);
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]!;
     if (valueFlags.has(a)) {
@@ -66,21 +66,23 @@ function printUsage(lang: CliLang): void {
     tr(
       lang,
       `Usage: agy-fixpack feature <list|install|uninstall|config> [featureId] [options]
-Features: ${FEATURE_IDS.join(", ")}
+Features (11): ${FEATURE_IDS.join(", ")}
 Options:
   --set key=val        Configuration pair (repeatable, for 'config')
   --home <dir>         Target home directory (default: OS home)
   --state-dir <dir>    Target state directory
   --cwd, --project <d> Project directory (for project rules / AGENTS.md)
+  --shim-dir <dir>     Custom directory for agy PATH shim
   --lang <en|zh>       CLI language
   --json               JSON output`,
       `用法: agy-fixpack feature <list|install|uninstall|config> [功能ID] [选项]
-支持的功能 ID: ${FEATURE_IDS.join(", ")}
+支持的功能 ID (共 11 项): ${FEATURE_IDS.join(", ")}
 选项:
   --set key=val        配置键值对 (可重复，用于 config)
   --home <dir>         指定 Home 目录 (默认系统 Home)
   --state-dir <dir>    指定状态目录
   --cwd, --project <d> 指定项目目录 (用于项目规则 / AGENTS.md)
+  --shim-dir <dir>     指定 agy PATH 包装器安装目录
   --lang <en|zh>       界面语言
   --json               输出 JSON`,
     ),
@@ -93,6 +95,7 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
   const home = parseArg(argv, "--home");
   const stateDir = parseArg(argv, "--state-dir");
   const projectDir = parseArg(argv, "--cwd") ?? parseArg(argv, "--project");
+  const shimDir = parseArg(argv, "--shim-dir");
   const positionals = collectPositionals(argv);
   const action = positionals[0] ?? "list";
   const target = positionals[1];
@@ -102,7 +105,7 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
     return 0;
   }
 
-  const opts = { home, stateDir, projectDir };
+  const opts = { home, stateDir, projectDir, shimDir };
 
   if (action === "list") {
     const features = listFeaturesStatus(opts);
@@ -110,13 +113,18 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
       console.log(JSON.stringify({ ok: true, features }, null, 2));
       return 0;
     }
-    console.log(tr(lang, "\n=== agy-fixpack Features ===", "\n=== agy-fixpack 功能列表 ==="));
-    for (const f of features) {
-      const stateLabel = f.enabled
-        ? tr(lang, "ENABLED", "已启用")
-        : tr(lang, "DISABLED", "未启用");
-      const summary = lang === "zh" ? f.summaryZh : f.summaryEn;
-      console.log(`  - ${f.id.padEnd(16)} [${stateLabel}]  ${summary}`);
+    console.log(tr(lang, "\n=== agy-fixpack Features (2-Tier, 11 Features) ===", "\n=== agy-fixpack 功能列表 (双层架构，共 11 项) ==="));
+    for (const tier of [1, 2] as const) {
+      console.log(
+        tier === 1
+          ? tr(lang, "\n  [Tier 1 — Native agy CLI Hooks, Rules & Status Bar]", "\n  [Tier 1 — 原生 agy CLI 钩子、规则与状态栏]")
+          : tr(lang, "\n  [Tier 2 — Drop-in Runtime, Shim, Compaction & Keepalive]", "\n  [Tier 2 — 兼容包装器、压缩接力与缓存保活运行时]"),
+      );
+      for (const f of features.filter((x) => x.tier === tier)) {
+        const stateLabel = f.enabled ? tr(lang, "ENABLED", "已启用") : tr(lang, "DISABLED", "未启用");
+        const summary = lang === "zh" ? f.summaryZh : f.summaryEn;
+        console.log(`    - ${f.id.padEnd(16)} [${stateLabel}]  ${summary}`);
+      }
     }
     return 0;
   }
@@ -177,7 +185,13 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
       return res.ok ? 0 : 1;
     }
     if (!res.ok) {
-      console.error(tr(lang, "Configuration failed:", "配置失败:"), res.errors.join("; "));
+      const errText = res.errors.join("; ");
+      console.error(
+        tr(lang, "Configuration failed:", "配置失败:"),
+        lang === "zh" && errText.includes("contextCap must be between")
+          ? "contextCap 必须在 100,000 至 450,000 tokens 之间 (100k–450k，默认 400k)。"
+          : errText,
+      );
       return 1;
     }
     console.log(tr(lang, `[agy-fixpack] Updated '${target}' configuration.`, `[agy-fixpack] 已更新功能 '${target}' 的配置。`));

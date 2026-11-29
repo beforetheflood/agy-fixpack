@@ -1,0 +1,292 @@
+import { describe, expect, it } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+// @ts-expect-error zero-dep ESM statusline hook script
+import { formatQuotaSummary, formatStatusLine, stripAnsi, updateDailyStats } from "../src/hooks/agy-statusline.mjs";
+import {
+  agySettingsFilePath,
+  getStatusLineInstallStatus,
+  installAgyFixpackStatusLine,
+  uninstallAgyFixpackStatusLine,
+} from "../src/core/agy-binding.ts";
+
+const STATUSLINE_SCRIPT = resolve(import.meta.dir, "..", "src", "hooks", "agy-statusline.mjs");
+
+function runStatusLineSubprocess(args: string[], stdinText: string, envOverrides?: Record<string, string>) {
+  return spawnSync("node", [STATUSLINE_SCRIPT, ...args], {
+    input: stdinText,
+    encoding: "utf8",
+    timeout: 15_000,
+    env: { ...process.env, ...envOverrides },
+  });
+}
+
+describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json backup/restore", () => {
+  it("formats dynamic quota buckets cleanly (5h, weekly, 24h, ISO reset_time, skipping disabled buckets)", () => {
+    const nowMs = Date.parse("2026-11-29T12:00:00Z");
+    const summary = formatQuotaSummary(
+      {
+        five_hour: { remaining_fraction: 0.82, reset_in_seconds: 8040 },
+        weekly: { remaining_fraction: 0.94, reset_time: "2026-12-05T12:00:00Z" },
+        disabled_bucket: { remaining_fraction: 0.1, disabled: true },
+      },
+      { nowMs },
+    );
+    expect(summary).toBe("5h 82% (2h14m) · wk 94% (6d)");
+
+    const compact = formatQuotaSummary(
+      {
+        five_hour: { remaining_fraction: 0.82, reset_in_seconds: 8040 },
+        weekly: { remaining_fraction: 0.94, reset_in_seconds: 518400 },
+      },
+      { nowMs, compact: true, maxBuckets: 1 },
+    );
+    expect(compact).toBe("5h 82%");
+  });
+
+  it("tracks daily tokens and aggregate cache hit rate monotonically without double-counting on 300ms refreshes, and computes TPS", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-daily-"));
+    try {
+      const baseMs = Date.parse("2026-11-29T10:00:00Z");
+
+      // Turn starts working with initial token snapshot
+      const p1 = {
+        conversation_id: "conv-1",
+        agent_state: "working",
+        context_window: {
+          total_input_tokens: 10_000,
+          total_output_tokens: 100,
+          current_usage: { input_tokens: 10_000, output_tokens: 100, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 },
+        },
+      };
+      const s1 = updateDailyStats(p1, { stateDir: tmp, nowMs: baseMs });
+      expect(s1.todayTotalTokens).toBe(100_100);
+      expect(s1.todayCacheHitRate).toBeCloseTo(0.9, 2);
+
+      // 5 repeated 300ms refreshes with identical token totals MUST NOT double-count!
+      for (let i = 1; i <= 5; i += 1) {
+        const sr = updateDailyStats(p1, { stateDir: tmp, nowMs: baseMs + i * 300 });
+        expect(sr.todayTotalTokens).toBe(100_100);
+      }
+
+      // Output grows by 250 tokens over 2.5s -> 100.0 tok/s
+      const p2 = {
+        conversation_id: "conv-1",
+        agent_state: "working",
+        context_window: {
+          total_input_tokens: 10_000,
+          total_output_tokens: 350,
+          current_usage: { input_tokens: 10_000, output_tokens: 350, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 },
+        },
+      };
+      const s2 = updateDailyStats(p2, { stateDir: tmp, nowMs: baseMs + 2_500 });
+      expect(s2.todayTotalTokens).toBe(100_350);
+      expect(s2.tps).toBe(100);
+
+      // Transition to idle preserves last-turn TPS without double-counting tokens
+      const s3 = updateDailyStats({ ...p2, agent_state: "idle" }, { stateDir: tmp, nowMs: baseMs + 3_000 });
+      expect(s3.todayTotalTokens).toBe(100_350);
+      expect(s3.tps).toBe(100);
+
+      // Second conversation adds cleanly on same day
+      const s4 = updateDailyStats(
+        {
+          conversation_id: "conv-2",
+          agent_state: "idle",
+          context_window: {
+            total_input_tokens: 5_000,
+            total_output_tokens: 500,
+            current_usage: { input_tokens: 5_000, output_tokens: 500, cache_read_input_tokens: 45_000, cache_creation_input_tokens: 0 },
+          },
+        },
+        { stateDir: tmp, nowMs: baseMs + 4_000 },
+      );
+      expect(s4.todayTotalTokens).toBe(150_850);
+      expect(existsSync(join(tmp, "agy-fixpack", "statusline-daily.json"))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("adapts cleanly across 3 terminal width breakpoints (>=110, 80-109, <80), 3 presets, custom 100k-450k cap, NO_COLOR, and Tier-2 state", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-layout-"));
+    try {
+      mkdirSync(join(tmp, "agy-fixpack"), { recursive: true });
+      writeFileSync(
+        join(tmp, "agy-fixpack", "config.json"),
+        JSON.stringify({
+          contextCap: 200_000,
+          keepalive: { enabled: true },
+          statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showTps: true, showDailyStats: true, showQuota: true, showTier2Status: true },
+        }),
+      );
+      writeFileSync(
+        join(tmp, "agy-fixpack", "state.json"),
+        JSON.stringify({
+          panes: {
+            "pane-1": {
+              paneId: "pane-1",
+              sessionId: "conv-hud",
+              generation: 2,
+              keepalive: { currentIntervalSec: 195, downgradedTo120s: false, abortedByCold120s: false },
+              precompute: { phase: "ready" },
+            },
+          },
+        }),
+      );
+
+      const basePayload = {
+        conversation_id: "conv-hud",
+        model: { display_name: "Gemini 4 Neon", effort: "high" },
+        agent_state: "working",
+        subagents: 1,
+        task_count: 2,
+        cost: { total_cost_usd: 0.42, total_api_duration_ms: 2_000 },
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 20_000,
+          total_output_tokens: 200,
+          current_usage: { input_tokens: 20_000, output_tokens: 200, cache_read_input_tokens: 130_000, cache_creation_input_tokens: 0 },
+        },
+        quota: {
+          five_hour: { remaining_fraction: 0.82, reset_in_seconds: 8040 },
+          weekly: { remaining_fraction: 0.94, reset_in_seconds: 518400 },
+        },
+      };
+
+      // 1. Wide (>= 110 cols): 2-line HUD with custom 200k cap (150k/200k = 75%), Tier-2 Gen #2 & KA 195s, ANSI colors
+      const wide = formatStatusLine({ ...basePayload, terminal_width: 130 }, { stateDir: tmp, noColor: false });
+      const wideLines = wide.split("\n");
+      expect(wideLines.length).toBe(2);
+      expect(wide).toContain("\x1B["); // ANSI present when noColor: false
+      const widePlain = stripAnsi(wide);
+      expect(widePlain).toContain("Gemini 4 Neon (high)");
+      expect(widePlain).toContain("150k/200k (75%)");
+      expect(widePlain).toContain("100 tok/s");
+      expect(widePlain).toContain("5h 82% (2h14m)");
+      expect(widePlain).toContain("Gen #2");
+      expect(widePlain).toContain("KA 195s");
+      for (const l of wideLines) expect(stripAnsi(l).length).toBeLessThanOrEqual(130);
+
+      // 2. Mid (80-109 cols): compact 2-line HUD fitting <= 90 cols
+      const mid = formatStatusLine({ ...basePayload, terminal_width: 90 }, { stateDir: tmp, noColor: true });
+      const midLines = mid.split("\n");
+      expect(midLines.length).toBe(2);
+      expect(mid).not.toContain("\x1B[");
+      for (const l of midLines) expect(l.length).toBeLessThanOrEqual(90);
+
+      // 3. Narrow (< 80 cols): clean 1-line HUD fitting <= 72 cols
+      const narrow = formatStatusLine({ ...basePayload, terminal_width: 72 }, { stateDir: tmp, noColor: true });
+      expect(narrow.includes("\n")).toBe(false);
+      expect(narrow.length).toBeLessThanOrEqual(72);
+      expect(narrow).toContain("150k/200k");
+
+      // 4. `compact` preset forces 1-line even on wide terminal
+      const compactPreset = formatStatusLine(
+        { ...basePayload, terminal_width: 140 },
+        { stateDir: tmp, noColor: true, statuslineOverrides: { preset: "compact" } },
+      );
+      expect(compactPreset.includes("\n")).toBe(false);
+
+      // 5. `full` preset shows cost on wide terminal
+      const fullPreset = formatStatusLine(
+        { ...basePayload, terminal_width: 150 },
+        { stateDir: tmp, noColor: true, statuslineOverrides: { preset: "full" } },
+      );
+      expect(fullPreset).toContain("$0.42");
+
+      // 6. Real node subprocess test (valid JSON + malformed stdin both exit 0)
+      const proc = runStatusLineSubprocess(
+        ["--state-dir", tmp],
+        JSON.stringify({ ...basePayload, terminal_width: 120 }),
+        { NO_COLOR: "1" },
+      );
+      expect(proc.status).toBe(0);
+      expect(proc.stdout).toContain("150k/200k");
+      expect(proc.stdout).not.toContain("\x1B[");
+
+      const badProc = runStatusLineSubprocess(["--state-dir", tmp], "{not-json", { NO_COLOR: "1" });
+      expect(badProc.status).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("agy-binding installs/backs up/restores settings.json statusLine without touching verbosity, showThinking, or other keys", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-settings-"));
+    try {
+      const home = join(tmp, "home");
+      const stateDir = join(tmp, "state");
+      const settingsPath = agySettingsFilePath(home);
+      mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+
+      // Pre-existing user settings with custom statusLine, verbosity, and showThinking
+      const origUserStatusLine = { type: "command", command: "echo my-custom-hud", enabled: true };
+      writeFileSync(
+        settingsPath,
+        JSON.stringify(
+          {
+            verbosity: "normal",
+            showThinking: false,
+            theme: "dark",
+            statusLine: origUserStatusLine,
+          },
+          null,
+          2,
+        ),
+      );
+
+      // 1. Install backs up previous custom statusLine and leaves verbosity/showThinking/theme untouched
+      const inst = installAgyFixpackStatusLine({ home, stateDir, stackWithDefault: true });
+      expect(inst.status.installed).toBe(true);
+      expect(inst.status.stackWithDefault).toBe(true);
+      expect(inst.status.command).toContain("agy-statusline.mjs");
+      expect(inst.hadPrevious).toBe(true);
+      expect(inst.previousValue).toEqual(origUserStatusLine);
+
+      const written = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(written.verbosity).toBe("normal");
+      expect(written.showThinking).toBe(false);
+      expect(written.theme).toBe("dark");
+      expect((written.statusLine as Record<string, unknown>).stack_with_default).toBe(true);
+
+      // 2. Re-install (updating stackWithDefault -> false) does NOT report managed entry as previous user config
+      const inst2 = installAgyFixpackStatusLine({ home, stateDir, stackWithDefault: false });
+      expect(inst2.hadPrevious).toBe(false);
+      expect(inst2.status.stackWithDefault).toBe(false);
+
+      // 3. Uninstall restores the backed-up custom statusLine verbatim
+      const un1 = uninstallAgyFixpackStatusLine({ home, hadPrevious: inst.hadPrevious, previousValue: inst.previousValue });
+      expect(un1.restored).toBe(true);
+      expect(un1.removed).toBe(false);
+      expect(un1.status.installed).toBe(false);
+      const afterRestore = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(afterRestore.statusLine).toEqual(origUserStatusLine);
+      expect(afterRestore.verbosity).toBe("normal");
+      expect(afterRestore.showThinking).toBe(false);
+
+      // 4. Clean install without previous -> uninstall removes statusLine key cleanly
+      delete afterRestore.statusLine;
+      writeFileSync(settingsPath, JSON.stringify(afterRestore, null, 2));
+      const cleanInst = installAgyFixpackStatusLine({ home, stateDir });
+      expect(cleanInst.hadPrevious).toBe(false);
+      expect(getStatusLineInstallStatus(home).installed).toBe(true);
+
+      const cleanUn = uninstallAgyFixpackStatusLine({ home });
+      expect(cleanUn.removed).toBe(true);
+      expect(cleanUn.restored).toBe(false);
+      expect(getStatusLineInstallStatus(home).installed).toBe(false);
+      const afterClean = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(afterClean.statusLine).toBeUndefined();
+      expect(afterClean.verbosity).toBe("normal");
+
+      // 5. Corrupt settings.json throws instead of clobbering
+      writeFileSync(settingsPath, "{ broken", "utf8");
+      expect(() => installAgyFixpackStatusLine({ home, stateDir })).toThrow(/Refusing to modify unparseable/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

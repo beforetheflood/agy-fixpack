@@ -3,12 +3,15 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
+  clampContextCap,
   DEFAULT_AGY_FIXPACK_CONFIG,
+  DEFAULT_STATUSLINE_CONFIG,
   type AgyFixpackConfig,
   type AgyFixpackPaneRuntime,
   type PaneSegment,
   type PrecomputedHandoff,
   type SafetyAlert,
+  type StatusLinePreset,
   type TokenTelemetry,
 } from "../shared/types.ts";
 
@@ -70,19 +73,23 @@ function resolvePluginDir(stateDir: string): string {
   return basename(stateDir) === "agy-fixpack" ? stateDir : join(stateDir, "agy-fixpack");
 }
 
+const VALID_STATUSLINE_PRESETS = new Set<StatusLinePreset>(["compact", "balanced", "full"]);
+
 function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpackConfig {
   const base = DEFAULT_AGY_FIXPACK_CONFIG;
   if (!partial) return structuredClone(base);
 
   const contextCap =
-    typeof partial.contextCap === "number" && Number.isFinite(partial.contextCap) && partial.contextCap >= 50_000
-      ? Math.floor(partial.contextCap)
+    typeof partial.contextCap === "number" && Number.isFinite(partial.contextCap)
+      ? clampContextCap(partial.contextCap)
       : base.contextCap;
   const rawLead =
     typeof partial.precomputeLead === "number" && Number.isFinite(partial.precomputeLead) && partial.precomputeLead >= 10_000
       ? Math.floor(partial.precomputeLead)
       : base.precomputeLead;
-  const precomputeLead = Math.min(rawLead, Math.max(10_000, contextCap - 20_000));
+  // Scale lead smoothly for smaller caps (e.g. 100k cap -> max 30k lead -> triggers at 70k; 400k cap -> keeps 60k -> 340k)
+  const maxLeadForCap = Math.max(10_000, Math.min(contextCap - 20_000, Math.floor(contextCap * 0.3)));
+  const precomputeLead = Math.min(rawLead, maxLeadForCap);
 
   const hardLimitTokens =
     typeof partial.subagent?.hardLimitTokens === "number" &&
@@ -104,6 +111,10 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
     partial.keepalive.intervalsSec.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 30)
       ? partial.keepalive.intervalsSec.map((v) => Math.floor(v))
       : [...base.keepalive.intervalsSec];
+
+  const sl = partial.statusline;
+  const statuslinePreset: StatusLinePreset =
+    sl?.preset && VALID_STATUSLINE_PRESETS.has(sl.preset) ? sl.preset : DEFAULT_STATUSLINE_CONFIG.preset;
 
   return {
     contextCap,
@@ -169,6 +180,16 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
       enabled: typeof partial.subagent?.enabled === "boolean" ? partial.subagent.enabled : base.subagent.enabled,
       warnTokens,
       hardLimitTokens,
+    },
+    statusline: {
+      enabled: typeof sl?.enabled === "boolean" ? sl.enabled : DEFAULT_STATUSLINE_CONFIG.enabled,
+      preset: statuslinePreset,
+      stackWithDefault:
+        typeof sl?.stackWithDefault === "boolean" ? sl.stackWithDefault : DEFAULT_STATUSLINE_CONFIG.stackWithDefault,
+      showTps: typeof sl?.showTps === "boolean" ? sl.showTps : DEFAULT_STATUSLINE_CONFIG.showTps,
+      showDailyStats: typeof sl?.showDailyStats === "boolean" ? sl.showDailyStats : DEFAULT_STATUSLINE_CONFIG.showDailyStats,
+      showQuota: typeof sl?.showQuota === "boolean" ? sl.showQuota : DEFAULT_STATUSLINE_CONFIG.showQuota,
+      showTier2Status: typeof sl?.showTier2Status === "boolean" ? sl.showTier2Status : DEFAULT_STATUSLINE_CONFIG.showTier2Status,
     },
   };
 }
@@ -310,6 +331,15 @@ export class AgyFixpackState {
       };
       writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
       renameSync(tmp, this.stateFile);
+      // Mirror current config to config.json atomically for lightweight Tier-1 hooks (e.g. statusline)
+      const cfgFile = join(this.pluginDir, "config.json");
+      const cfgTmp = `${cfgFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        writeFileSync(cfgTmp, JSON.stringify(this.config, null, 2) + "\n", "utf8");
+        renameSync(cfgTmp, cfgFile);
+      } catch {
+        try { rmSync(cfgTmp, { force: true }); } catch {}
+      }
       this.dirty = false;
     } catch {
       try { rmSync(tmp, { force: true }); } catch {}
@@ -331,6 +361,7 @@ export class AgyFixpackState {
       summarizer: { ...this.config.summarizer, ...(patch.summarizer ?? {}) },
       keepalive: { ...this.config.keepalive, ...(patch.keepalive ?? {}) },
       subagent: { ...this.config.subagent, ...(patch.subagent ?? {}) },
+      statusline: { ...this.config.statusline, ...(patch.statusline ?? {}) },
     };
     this.config = mergeConfig(merged);
     this.dirty = true;

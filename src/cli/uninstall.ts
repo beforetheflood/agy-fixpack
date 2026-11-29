@@ -20,6 +20,7 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
   const home = parseArg(argv, "--home");
   const projectDir = parseArg(argv, "--cwd") ?? parseArg(argv, "--project");
   const stateDir = parseArg(argv, "--state-dir");
+  const shimDir = parseArg(argv, "--shim-dir");
 
   if (featureId !== undefined) {
     if (!isValidFeatureId(featureId)) {
@@ -28,7 +29,7 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
       else console.error(msg);
       return 1;
     }
-    const res = uninstallSingleFeature(featureId, { home, projectDir, stateDir });
+    const res = uninstallSingleFeature(featureId, { home, projectDir, stateDir, shimDir });
     if (jsonMode) {
       console.log(JSON.stringify(res, null, 2));
       return res.ok ? 0 : 1;
@@ -47,7 +48,7 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
     return 0;
   }
 
-  const res = uninstallAll({ home, projectDir, stateDir });
+  const res = uninstallAll({ home, projectDir, stateDir, shimDir });
   if (jsonMode) {
     console.log(JSON.stringify({ ok: true, ...res }, null, 2));
     return 0;
@@ -55,6 +56,8 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
   console.log(tr(lang, "[agy-fixpack] Uninstall complete.", "[agy-fixpack] 卸载完成。"));
   console.log(`  ${tr(lang, "Removed hook keys", "移除的 Hook 键")} : ${res.removedHooks.join(", ") || "none"}`);
   console.log(`  ${tr(lang, "Cleaned rules    ", "清理的规则文件")} : ${res.cleanedRulesPath ?? "none"}`);
+  console.log(`  ${tr(lang, "StatusLine reset ", "状态栏恢复/移除")} : restored=${res.statusLineRestored}, removed=${res.statusLineRemoved}`);
+  console.log(`  ${tr(lang, "Removed agy-shim ", "移除 agy-shim  ")} : ${res.shimRemoved}`);
   console.log(`  ${tr(lang, "Removed manifest ", "移除配置清单  ")} : ${res.removedManifest}`);
   console.log(
     tr(

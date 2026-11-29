@@ -1,0 +1,281 @@
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+
+export const AGY_FIXPACK_SHIM_MARKER = "AGY_FIXPACK_SHIM_MARKER";
+
+export interface AgyShimStatus {
+  installed: boolean;
+  shimDir: string;
+  shimPath: string;
+  onPath: boolean;
+  realAgyPath: string | null;
+}
+
+export interface ShimOptions {
+  home?: string;
+  shimDir?: string;
+  repoRoot?: string;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+}
+
+export function defaultShimDir(home: string = homedir()): string {
+  return join(home, ".local", "bin", "agy-fixpack-shim");
+}
+
+function shimFileName(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "agy.cmd" : "agy";
+}
+
+function normalizePathForCompare(rawPath: string, platform: NodeJS.Platform): string {
+  let canonical = resolve(rawPath);
+  try {
+    if (existsSync(canonical)) canonical = realpathSync(canonical);
+  } catch {
+    // keep resolved path
+  }
+  const stripped = canonical.replace(/[\\/]+$/, "");
+  return platform === "win32" ? stripped.toLowerCase() : stripped;
+}
+
+function splitPathEnv(env: Record<string, string | undefined>, platform: NodeJS.Platform): string[] {
+  const pathKey =
+    platform === "win32"
+      ? Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "PATH"
+      : "PATH";
+  const raw = env[pathKey] ?? env["PATH"] ?? "";
+  if (!raw) return [];
+  const sep = platform === "win32" ? ";" : delimiter;
+  return raw
+    .split(sep)
+    .map((entry) => entry.trim().replace(/^"|"$/g, ""))
+    .filter(Boolean);
+}
+
+export function isDirOnPath(
+  dir: string,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const target = normalizePathForCompare(dir, platform);
+  for (const entry of splitPathEnv(env, platform)) {
+    if (normalizePathForCompare(entry, platform) === target) return true;
+  }
+  return false;
+}
+
+function isOurShimFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > 16 * 1024) return false;
+    const head = readFileSync(filePath, "utf8");
+    return head.includes(AGY_FIXPACK_SHIM_MARKER);
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableCandidate(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32" && (st.mode & 0o111) === 0) return false;
+    return !isOurShimFile(filePath);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the real native `agy` executable while strictly skipping our own shim directory
+ * and any file carrying `AGY_FIXPACK_SHIM_MARKER`, guaranteeing zero infinite recursion.
+ */
+export function resolveRealAgyBinary(options: {
+  shimDir?: string;
+  home?: string;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+} = {}): string | null {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const home = options.home ?? env["HOME"] ?? env["USERPROFILE"] ?? homedir();
+  const shimDirNorm = normalizePathForCompare(options.shimDir ?? defaultShimDir(home), platform);
+
+  const explicit = env["AGY_FIXPACK_REAL_AGY"]?.trim();
+  if (explicit && existsSync(explicit)) {
+    const explicitDir = normalizePathForCompare(dirname(explicit), platform);
+    if (explicitDir !== shimDirNorm && isExecutableCandidate(explicit, platform)) {
+      return explicit;
+    }
+  }
+
+  const candidateNames =
+    platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy"];
+
+  for (const dir of splitPathEnv(env, platform)) {
+    if (normalizePathForCompare(dir, platform) === shimDirNorm) continue;
+    for (const name of candidateNames) {
+      const full = join(dir, name);
+      if (isExecutableCandidate(full, platform)) return full;
+    }
+  }
+
+  const fallbackLocations =
+    platform === "win32"
+      ? [
+          join(env["LOCALAPPDATA"] || join(home, "AppData", "Local"), "Programs", "antigravity", "agy.exe"),
+          join(home, ".antigravity", "bin", "agy.exe"),
+          join(home, ".local", "bin", "agy.exe"),
+        ]
+      : [
+          join(home, ".antigravity", "bin", "agy"),
+          join(home, ".local", "bin", "agy"),
+          "/opt/homebrew/bin/agy",
+          "/usr/local/bin/agy",
+        ];
+
+  for (const candidate of fallbackLocations) {
+    if (normalizePathForCompare(dirname(candidate), platform) === shimDirNorm) continue;
+    if (isExecutableCandidate(candidate, platform)) return candidate;
+  }
+
+  return null;
+}
+
+function resolveBunBin(env: Record<string, string | undefined>, platform: NodeJS.Platform): string {
+  const execBase = resolve(process.execPath).toLowerCase();
+  if (execBase.endsWith("bun") || execBase.endsWith("bun.exe")) {
+    return process.execPath;
+  }
+  const found = Bun.which("bun", { PATH: env["PATH"] ?? "" });
+  if (found) return found;
+  const home = env["HOME"] ?? env["USERPROFILE"] ?? homedir();
+  const homeBun = join(home, ".bun", "bin", platform === "win32" ? "bun.exe" : "bun");
+  if (existsSync(homeBun)) return homeBun;
+  return "bun";
+}
+
+function defaultRepoRoot(): string {
+  return resolve(dirname(import.meta.path), "..", "..");
+}
+
+function quotePosixSingle(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function buildWindowsShimContent(bunBin: string, entryScript: string): string {
+  const safeBun = bunBin.replace(/[\r\n"]/g, "");
+  const safeEntry = entryScript.replace(/[\r\n"]/g, "");
+  return [
+    "@echo off",
+    `REM ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+    "setlocal",
+    `if exist "${safeBun}" (`,
+    `  "${safeBun}" run "${safeEntry}" agy %*`,
+    ") else (",
+    `  bun run "${safeEntry}" agy %*`,
+    ")",
+    "exit /b %ERRORLEVEL%",
+    "",
+  ].join("\r\n");
+}
+
+function buildPosixShimContent(bunBin: string, entryScript: string): string {
+  const safeBun = quotePosixSingle(bunBin.replace(/[\r\n]/g, ""));
+  const safeEntry = quotePosixSingle(entryScript.replace(/[\r\n]/g, ""));
+  return [
+    "#!/bin/sh",
+    `# ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+    `if [ -x ${safeBun} ]; then`,
+    `  exec ${safeBun} run ${safeEntry} agy "$@"`,
+    "fi",
+    `exec bun run ${safeEntry} agy "$@"`,
+    "",
+  ].join("\n");
+}
+
+export function getAgyShimStatus(opts: ShimOptions = {}): AgyShimStatus {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? env["HOME"] ?? env["USERPROFILE"] ?? homedir();
+  const shimDir = opts.shimDir ?? defaultShimDir(home);
+  const shimPath = join(shimDir, shimFileName(platform));
+  const installed = existsSync(shimPath) && isOurShimFile(shimPath);
+  const onPath = isDirOnPath(shimDir, env, platform);
+  const realAgyPath = resolveRealAgyBinary({ shimDir, home, env, platform });
+
+  return {
+    installed,
+    shimDir,
+    shimPath,
+    onPath,
+    realAgyPath,
+  };
+}
+
+/**
+ * Installs a cross-platform PATH shim (`agy.cmd` on Windows, `agy` 0o755 on Linux/macOS)
+ * inside `shimDir` (`~/.local/bin/agy-fixpack-shim`). Never modifies the native `agy` binary.
+ */
+export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? env["HOME"] ?? env["USERPROFILE"] ?? homedir();
+  const shimDir = opts.shimDir ?? defaultShimDir(home);
+  const repoRoot = opts.repoRoot ?? defaultRepoRoot();
+  const entryScript = join(repoRoot, "bin", "agy-fixpack.ts");
+  const bunBin = resolveBunBin(env, platform);
+  const shimPath = join(shimDir, shimFileName(platform));
+
+  mkdirSync(shimDir, { recursive: true });
+  const content =
+    platform === "win32"
+      ? buildWindowsShimContent(bunBin, entryScript)
+      : buildPosixShimContent(bunBin, entryScript);
+
+  const tmp = `${shimPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, { encoding: "utf8", mode: platform === "win32" ? 0o644 : 0o755 });
+    if (platform !== "win32") {
+      chmodSync(tmp, 0o755);
+    }
+    renameSync(tmp, shimPath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+
+  return getAgyShimStatus({ home, shimDir, env, platform });
+}
+
+/**
+ * Cleanly removes ONLY our managed shim file (verified via `AGY_FIXPACK_SHIM_MARKER`)
+ * and removes `shimDir` if empty. Never deletes unrelated user executables.
+ */
+export function uninstallAgyShim(opts: ShimOptions = {}): { removed: boolean; status: AgyShimStatus } {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? env["HOME"] ?? env["USERPROFILE"] ?? homedir();
+  const shimDir = opts.shimDir ?? defaultShimDir(home);
+  const shimPath = join(shimDir, shimFileName(platform));
+
+  let removed = false;
+  if (existsSync(shimPath) && isOurShimFile(shimPath)) {
+    rmSync(shimPath, { force: true });
+    removed = true;
+    try {
+      if (existsSync(shimDir) && readdirSync(shimDir).length === 0) {
+        rmSync(shimDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    removed,
+    status: getAgyShimStatus({ home, shimDir, env, platform }),
+  };
+}

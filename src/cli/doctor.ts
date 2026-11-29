@@ -5,12 +5,18 @@
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { agyHooksFilePath, getHookInstallStatus } from "../core/agy-binding.ts";
+import {
+  agyHooksFilePath,
+  getHookInstallStatus,
+  getStatusLineInstallStatus,
+  type StatusLineInstallStatus,
+} from "../core/agy-binding.ts";
+import { getAgyShimStatus, type AgyShimStatus } from "../core/shim-manager.ts";
 import { getAgyFixpackState } from "../core/state.ts";
-import type { HookInstallStatus, InstalledManifest } from "../shared/types.ts";
+import type { HookInstallStatus, InstalledManifest, StatusLinePreset } from "../shared/types.ts";
 import { detectCliLang, tr, type CliLang } from "./i18n.ts";
 import { readInstalledManifest } from "./installer.ts";
 
@@ -69,6 +75,14 @@ export interface DoctorReport {
   stateDir: string;
   toolchain: ToolchainEntry[];
   hooks: HookInstallStatus;
+  statusline: StatusLineInstallStatus & {
+    preset: StatusLinePreset;
+    contextCap: number;
+  };
+  agyShim: AgyShimStatus & {
+    precedesRealAgyOnPath: boolean;
+    warning: string | null;
+  };
   manifest: Pick<InstalledManifest, "preset" | "updatedAt" | "installedHookKeys" | "rulesFilePath" | "rulesMode"> | null;
   customAgents1890: {
     findings: CustomAgentFinding[];
@@ -94,6 +108,8 @@ export interface DoctorOptions {
   home?: string;
   projectDir?: string;
   stateDir?: string;
+  shimDir?: string;
+  env?: Record<string, string | undefined>;
 }
 
 const CJK_CHAR_RE =
@@ -412,6 +428,40 @@ function scriptWritesOnlyStaticStdout(source: string): boolean {
   });
 }
 
+function stripDiskWriteCalls(source: string): string {
+  const sinkRe = /\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|writeSentinelAtomic|writeJsonAtomic)\s*\(/g;
+  let out = "";
+  let cursor = 0;
+  for (const match of source.matchAll(sinkRe)) {
+    const idx = match.index ?? -1;
+    if (idx < cursor) continue;
+    out += source.slice(cursor, idx);
+    let pos = idx + match[0].length;
+    let depth = 1;
+    let quote: string | null = null;
+    while (pos < source.length && depth > 0) {
+      const ch = source[pos]!;
+      if (quote) {
+        if (ch === "\\") {
+          pos += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === '"' || ch === "`") {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      pos += 1;
+    }
+    cursor = pos;
+  }
+  out += source.slice(cursor);
+  return out;
+}
+
 function detectVolatileMatches(text: string): string[] {
   return VOLATILE_PATTERNS.filter((p) => p.re.test(text)).map((p) => p.label);
 }
@@ -463,7 +513,7 @@ export function checkVolatileHookTaint(home: string, projectDir: string): Doctor
         if (!scriptPath) continue;
         try {
           const source = readFileSync(scriptPath, "utf8");
-          const scriptPatterns = detectVolatileMatches(source);
+          const scriptPatterns = detectVolatileMatches(stripDiskWriteCalls(source));
           if (scriptPatterns.length > 0 && !scriptWritesOnlyStaticStdout(source)) {
             findings.push({
               hookKey,
@@ -640,13 +690,48 @@ export function computeCacheSurvivalHistogram(home: string): CacheSurvivalHistog
   };
 }
 
+function checkShimPrecedesRealAgy(
+  shimDir: string,
+  realAgyPath: string | null,
+  env: Record<string, string | undefined>,
+): boolean {
+  const pathVal = env["PATH"] ?? env["Path"] ?? "";
+  const sep = process.platform === "win32" ? ";" : ":";
+  const entries = pathVal.split(sep).map((p) => p.trim()).filter(Boolean);
+  const norm = (p: string): string => {
+    const r = resolve(p);
+    return process.platform === "win32" ? r.toLowerCase() : r;
+  };
+  const shimNorm = norm(shimDir);
+  const shimIdx = entries.findIndex((e) => norm(e) === shimNorm);
+  if (shimIdx < 0) return false;
+  if (!realAgyPath) return true;
+  const realNorm = norm(dirname(realAgyPath));
+  const realIdx = entries.findIndex((e) => norm(e) === realNorm);
+  return realIdx < 0 || shimIdx < realIdx;
+}
+
 function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]): DoctorReport {
   const home = options.home ?? homedir();
   const projectDir = options.projectDir ?? process.cwd();
   const stateDir = options.stateDir ?? getAgyFixpackState().stateDir;
+  const env = options.env ?? process.env;
 
   const hooks = getHookInstallStatus(home);
   const manifestRaw = readInstalledManifest(stateDir);
+  const cfg = getAgyFixpackState(stateDir).getConfig();
+  const slStatus = getStatusLineInstallStatus(home);
+  const shimRaw = getAgyShimStatus({
+    home,
+    shimDir: options.shimDir ?? manifestRaw?.shimDir ?? undefined,
+    env,
+  });
+  const precedesRealAgyOnPath = checkShimPrecedesRealAgy(shimRaw.shimDir, shimRaw.realAgyPath, env);
+  const shimWarning =
+    shimRaw.installed && !precedesRealAgyOnPath
+      ? `agy-shim is installed at ${shimRaw.shimDir}, but it does not precede the real agy binary on PATH. Prepend ${shimRaw.shimDir} to PATH.`
+      : null;
+
   const manifest = manifestRaw
     ? {
         preset: manifestRaw.preset,
@@ -669,6 +754,16 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
     stateDir,
     toolchain,
     hooks,
+    statusline: {
+      ...slStatus,
+      preset: cfg.statusline.preset,
+      contextCap: cfg.contextCap,
+    },
+    agyShim: {
+      ...shimRaw,
+      precedesRealAgyOnPath,
+      warning: shimWarning,
+    },
     manifest,
     customAgents1890,
     prefixBudget,
@@ -692,15 +787,24 @@ export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): 
   lines.push(`${tr(lang, "Project  ", "项目目录 ")} : ${report.projectDir}`);
   lines.push(`${tr(lang, "State Dir", "状态目录 ")} : ${report.stateDir}`);
 
-  lines.push(tr(lang, "\n[1] Toolchain & Hook Install Status", "\n[1] 工具链与 Hook 安装状态"));
+  lines.push(tr(lang, "\n[1] Toolchain, StatusLine & Tier-2 Shim", "\n[1] 工具链、状态栏 HUD 与 Tier-2 包装器状态"));
   for (const t of report.toolchain) {
-    lines.push(`  - ${t.name.padEnd(5)} : ${t.found ? `OK (${t.version ?? tr(lang, "installed", "已安装")})` : tr(lang, "MISSING", "未检测到")}`);
+    lines.push(`  - ${t.name.padEnd(5)}      : ${t.found ? `OK (${t.version ?? tr(lang, "installed", "已安装")})` : tr(lang, "MISSING", "未检测到")}`);
   }
   lines.push(
-    `  - hooks : ${report.hooks.installed ? `${tr(lang, "INSTALLED", "已安装")} (${report.hooks.installedKeys.join(", ")})` : tr(lang, "NOT INSTALLED", "未安装")} (${report.hooks.hooksFilePath})`,
+    `  - hooks      : ${report.hooks.installed ? `${tr(lang, "INSTALLED", "已安装")} (${report.hooks.installedKeys.join(", ")})` : tr(lang, "NOT INSTALLED", "未安装")} (${report.hooks.hooksFilePath})`,
   );
   lines.push(
-    `  - setup : ${report.manifest ? `preset=${report.manifest.preset}, rules=${report.manifest.rulesFilePath ?? "none"}` : tr(lang, "no manifest found", "尚无配置清单")}`,
+    `  - statusline : ${report.statusline.installed ? `${tr(lang, "INSTALLED", "已安装")} (preset=${report.statusline.preset}, cap=${Math.round(report.statusline.contextCap / 1000)}k)` : tr(lang, "NOT INSTALLED", "未安装")} (${report.statusline.settingsFilePath})`,
+  );
+  lines.push(
+    `  - agy-shim   : ${report.agyShim.installed ? `${tr(lang, "INSTALLED", "已安装")} (${report.agyShim.shimPath}, onPath=${report.agyShim.precedesRealAgyOnPath})` : tr(lang, "NOT INSTALLED", "未安装")}`,
+  );
+  if (report.agyShim.warning) {
+    lines.push(`    * ${tr(lang, "WARN", "警告")}: ${report.agyShim.warning}`);
+  }
+  lines.push(
+    `  - setup      : ${report.manifest ? `preset=${report.manifest.preset}, rules=${report.manifest.rulesFilePath ?? "none"}` : tr(lang, "no manifest found", "尚无配置清单")}`,
   );
 
   lines.push(tr(lang, "\n[2] #1890 Custom-Agent 4x Quota Trap Check", "\n[2] #1890 自定义代理 4 倍配额陷阱检测"));
@@ -775,6 +879,7 @@ export async function runDoctorCli(argv: readonly string[] = process.argv.slice(
     home: parseArg(argv, "--home"),
     projectDir: parseArg(argv, "--cwd") ?? parseArg(argv, "--project"),
     stateDir: parseArg(argv, "--state-dir"),
+    shimDir: parseArg(argv, "--shim-dir"),
   });
   if (jsonMode) {
     console.log(JSON.stringify(report, null, 2));
