@@ -31,9 +31,9 @@ const PHASE = parseArg("--phase", "auto"); // "pre" | "post" | "auto"
 const DEFAULT_DECISION = parseArg("--default-decision", "allow") === "ask" ? "ask" : "allow";
 const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024;
 
-// Noisy test/build/lint/git commands whose stdout/stderr regularly exceeds agy's ~10 KB disk-spill threshold
+// Noisy test/build/lint/script/git/search commands whose stdout/stderr regularly exceeds agy's ~10 KB disk-spill threshold
 const WRAPPABLE_COMMAND_RE =
-  /^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:test|run\s+(?:test(?::[a-z0-9_-]+)?|build|lint|typecheck|check|fmt|format)|build|typecheck|lint)|pytest\b|vitest\b|jest\b|tsc\b|cargo\s+(?:test|check|build|clippy)\b|go\s+(?:test|build|vet)\b|git\s+(?:log|diff|status|show)\b|docker\s+(?:logs|ps|build|compose\s+logs)\b)/i;
+  /^\s*(?:(?:bun|npm|pnpm|yarn|npx)\b|(?:node|tsx|ts-node|deno)\b|(?:python3?|pytest|uv|ruff|mypy|flake8|pylint|poetry)\b|(?:vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|vite|webpack|esbuild|turbo|nx)\b|(?:cargo|rustc|go)\b|(?:git)\s+(?:log|diff|status|show|blame|grep|shortlog)\b|(?:docker|kubectl)\s+(?:logs|ps|build|compose|describe|get)\b|(?:make|cmake|ninja|ctest|mvn|gradle|\.?[\\/]gradlew|dotnet|swift|xcodebuild|bazel)\b|(?:rg|grep|fd|tree)\b)/i;
 
 // Never rewrite interactive commands, shell chains/redirects/pipelines/subshells/heredocs/multiline, or already-wrapped commands
 const UNWRAPPABLE_RE =
@@ -111,7 +111,9 @@ export function evaluatePreToolOutputFilter(payload, opts = {}) {
   const filterScript = opts.filterScriptPath ?? join(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
   const capBytes = opts.capBytes ?? MAX_BYTES;
   const encoded = encodeBase64UrlCommand(command);
-  const rewritten = `node ${quoteFilterPath(filterScript)} --cap-bytes ${capBytes} --b64 ${encoded}`;
+  const baseRewritten = `node ${quoteFilterPath(filterScript)} --cap-bytes ${capBytes} --b64 ${encoded}`;
+  // On Windows, agy's PowerShell host flattens non-zero native exit codes to 1 unless `exit $LASTEXITCODE` is explicit.
+  const rewritten = process.platform === "win32" ? `${baseRewritten}; exit $LASTEXITCODE` : baseRewritten;
 
   return {
     decision,

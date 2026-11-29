@@ -229,6 +229,9 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
   it("agy-output-filter handles PreToolUse overwrite, --default-decision ask/allow, PostToolUse audit, and internal summarizer env", () => {
     expect(shouldWrapCommand("bun test tests/hooks.test.ts")).toBe(true);
     expect(shouldWrapCommand("npm run build")).toBe(true);
+    expect(shouldWrapCommand("node noise.cjs")).toBe(true);
+    expect(shouldWrapCommand("python scripts/check.py")).toBe(true);
+    expect(shouldWrapCommand("make test")).toBe(true);
     expect(shouldWrapCommand("git diff --stat")).toBe(true);
     expect(shouldWrapCommand("bun test --watch")).toBe(false);
     expect(shouldWrapCommand("bun test && rm -rf /")).toBe(false);
@@ -242,6 +245,15 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(wrapped.overwrite?.CommandLine).toContain("cli-filter.mjs");
     expect(wrapped.overwrite?.CommandLine).toContain("--cap-bytes 7900");
     expect(wrapped.overwrite?.CommandLine).toContain(`--b64 ${encodeBase64UrlCommand("bun test")}`);
+    if (process.platform === "win32") {
+      expect(wrapped.overwrite?.CommandLine).toMatch(/;\s*exit \$LASTEXITCODE$/);
+    }
+    // Verify auto-approve unwraps cli-filter.mjs (including Windows `; exit $LASTEXITCODE`) cleanly
+    const unwrappedAllow = evaluateToolUse(
+      { cwd: process.cwd(), toolCall: { name: "run_command", args: { CommandLine: wrapped.overwrite?.CommandLine } } },
+      "smart",
+    );
+    expect(unwrappedAllow.decision).toBe("allow");
 
     const standaloneAsk = evaluatePreToolOutputFilter(
       { toolCall: { name: "run_command", args: { CommandLine: "rm -rf /tmp/foo" } } },

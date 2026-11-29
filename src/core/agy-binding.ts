@@ -177,16 +177,72 @@ function readHooksJsonLenient(filePath: string): HooksFileMap {
   }
 }
 
-function writeHooksJson(filePath: string, data: HooksFileMap): void {
+function writeRawAtomic(filePath: string, rawContent: string): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+    writeFileSync(tmp, rawContent, "utf8");
     renameSync(tmp, filePath);
   } catch (err) {
     try { rmSync(tmp, { force: true }); } catch {}
     throw err;
   }
+}
+
+function writeHooksJson(filePath: string, data: HooksFileMap): void {
+  writeRawAtomic(filePath, JSON.stringify(data, null, 2) + "\n");
+}
+
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => canonicalJson(v)).join(",")}]`;
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+
+function rawBackupPath(stateDir: string | undefined, kind: "hooks" | "settings"): string | null {
+  if (!stateDir) return null;
+  const base = stateDir.endsWith("agy-fixpack") ? stateDir : join(stateDir, "agy-fixpack");
+  return join(base, "backups", `${kind}.orig.raw`);
+}
+
+function snapshotOriginalFileOnce(filePath: string, stateDir: string | undefined, kind: "hooks" | "settings"): void {
+  const backupFile = rawBackupPath(stateDir, kind);
+  if (!backupFile || existsSync(backupFile) || !existsSync(filePath)) return;
+  try {
+    writeRawAtomic(backupFile, readFileSync(filePath, "utf8"));
+  } catch {
+    // non-fatal
+  }
+}
+
+function writeJsonWithByteExactRestore(
+  filePath: string,
+  data: HooksFileMap,
+  stateDir: string | undefined,
+  kind: "hooks" | "settings",
+): void {
+  const backupFile = rawBackupPath(stateDir, kind);
+  if (backupFile && existsSync(backupFile)) {
+    try {
+      const rawOriginal = readFileSync(backupFile, "utf8");
+      const parsedOriginal = JSON.parse(rawOriginal);
+      if (canonicalJson(parsedOriginal) === canonicalJson(data)) {
+        writeRawAtomic(filePath, rawOriginal);
+        try { rmSync(backupFile, { force: true }); } catch {}
+        return;
+      }
+      // User modified other keys after install: preserve their edits and keep original EOL style
+      const eol = rawOriginal.includes("\r\n") ? "\r\n" : "\n";
+      writeRawAtomic(filePath, (JSON.stringify(data, null, 2) + "\n").replace(/\n/g, eol));
+      try { rmSync(backupFile, { force: true }); } catch {}
+      return;
+    } catch {
+      try { rmSync(backupFile, { force: true }); } catch {}
+    }
+  }
+  writeHooksJson(filePath, data);
 }
 
 function isManagedOrLegacyKey(key: string): boolean {
@@ -265,6 +321,9 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
   const stateDir = opts.stateDir ?? getAgyFixpackState().stateDir;
   const bindingDir = agyBindingDir(stateDir);
   const config = readHooksJsonStrict(hooksFilePath);
+  if (!Object.keys(config).some((k) => isManagedOrLegacyKey(k))) {
+    snapshotOriginalFileOnce(hooksFilePath, stateDir, "hooks");
+  }
 
   // Remove any existing agy-fixpack-* and legacy agy-next-* keys before writing enabled hooks; never touch user hooks
   for (const key of Object.keys(config)) {
@@ -380,7 +439,10 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
  * Removes ONLY `agy-fixpack-*` and legacy `agy-next-*` managed hook entries, never touching user-authored hooks.
  * Returns the exact list of keys actually deleted from `hooks.json`.
  */
-export function uninstallAgyFixpackHooks(home: string = homedir()): { status: HookInstallStatus; removedKeys: string[] } {
+export function uninstallAgyFixpackHooks(
+  home: string = homedir(),
+  stateDir?: string,
+): { status: HookInstallStatus; removedKeys: string[] } {
   const hooksFilePath = agyHooksFilePath(home);
   if (!existsSync(hooksFilePath)) {
     return { status: getHookInstallStatus(home), removedKeys: [] };
@@ -394,7 +456,7 @@ export function uninstallAgyFixpackHooks(home: string = homedir()): { status: Ho
     }
   }
   if (removedKeys.length > 0) {
-    writeHooksJson(hooksFilePath, config);
+    writeJsonWithByteExactRestore(hooksFilePath, config, stateDir, "hooks");
   }
   return { status: getHookInstallStatus(home), removedKeys: removedKeys.sort() };
 }
@@ -456,6 +518,9 @@ export function installAgyFixpackStatusLine(opts: {
   const existing = settings["statusLine"];
   const hadPrevious = existing !== undefined && !isManagedStatusLineValue(existing);
   const previousValue = hadPrevious ? structuredClone(existing) : undefined;
+  if (!isManagedStatusLineValue(existing)) {
+    snapshotOriginalFileOnce(settingsFilePath, stateDir, "settings");
+  }
   const stackWithDefault = Boolean(opts.stackWithDefault ?? false);
 
   settings["statusLine"] = {
@@ -480,6 +545,7 @@ export function installAgyFixpackStatusLine(opts: {
  */
 export function uninstallAgyFixpackStatusLine(opts: {
   home?: string;
+  stateDir?: string;
   hadPrevious?: boolean;
   previousValue?: unknown;
 } = {}): { status: StatusLineInstallStatus; restored: boolean; removed: boolean } {
@@ -492,13 +558,13 @@ export function uninstallAgyFixpackStatusLine(opts: {
 
   if (opts.hadPrevious && opts.previousValue !== undefined) {
     settings["statusLine"] = opts.previousValue;
-    writeHooksJson(settingsFilePath, settings);
+    writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
     return { status: getStatusLineInstallStatus(home), restored: true, removed: false };
   }
 
   if (isManagedStatusLineValue(settings["statusLine"])) {
     delete settings["statusLine"];
-    writeHooksJson(settingsFilePath, settings);
+    writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
     return { status: getStatusLineInstallStatus(home), restored: false, removed: true };
   }
 

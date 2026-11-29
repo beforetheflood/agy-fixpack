@@ -375,6 +375,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
   } else if (prev?.statusLineInstalled || getStatusLineInstallStatus(home).installed) {
     uninstallAgyFixpackStatusLine({
       home,
+      stateDir,
       hadPrevious: prev?.statusLineHadPrevious,
       previousValue: prev?.statusLineBackup,
     });
@@ -484,7 +485,7 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
   const stateDir = opts.stateDir ?? opts.store?.stateDir ?? getAgyFixpackState().stateDir;
   const manifest = readInstalledManifest(stateDir);
 
-  const { removedKeys } = uninstallAgyFixpackHooks(home);
+  const { removedKeys } = uninstallAgyFixpackHooks(home, stateDir);
 
   let cleanedRulesPath: string | null = null;
   if (manifest?.rulesFilePath && manifest.rulesMode) {
@@ -524,6 +525,7 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
 
   const slRes = uninstallAgyFixpackStatusLine({
     home,
+    stateDir,
     hadPrevious: manifest?.statusLineHadPrevious,
     previousValue: manifest?.statusLineBackup,
   });

@@ -375,6 +375,19 @@ function checkCommandSafety(command, depth = 0) {
     return { decision: "deny", reason: "Blocked by agy-fixpack Layer-1 sensitive-file command policy." };
   }
 
+  // Unwrap our exact cli-filter.mjs wrapper (including Windows `; exit $LASTEXITCODE`) before `$` shell-expansion rejection
+  if (depth === 0) {
+    const wrappedMatch = command.match(
+      /^\s*node\s+(?:"[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+--cap-bytes\s+\d+\s+--b64\s+(b:[A-Za-z0-9_-]+)(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
+    );
+    if (wrappedMatch) {
+      const decoded = decodeBase64UrlCommand(wrappedMatch[1]);
+      if (decoded !== null) {
+        return checkCommandSafety(decoded, depth + 1);
+      }
+    }
+  }
+
   // Reject newlines, subshells, env expansion, or redirections in Layer-2 fast allow
   if (/[\r\n`$<>()]|%[^%\s]+%/.test(command)) {
     return { decision: "ask", reason: "Multiline command, shell expansion, subshell, or redirection requires review." };

@@ -462,4 +462,56 @@ describe("doctor: #1890 custom-agent check, CJK Turn-0 prefix audit, volatile ho
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("restores pre-existing hooks.json, settings.json, and AGENTS.md byte-for-byte on uninstall (preserving compact JSON & CRLF)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-byte-exact-"));
+    const home = join(dir, "home");
+    const stateDir = join(dir, "state");
+    const projectDir = join(dir, "project");
+    const shimDir = join(dir, "shim");
+    try {
+      mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+      mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      mkdirSync(projectDir, { recursive: true });
+
+      const hooksPath = join(home, ".gemini", "config", "hooks.json");
+      const settingsPath = agySettingsFilePath(home);
+      const agentsPath = join(projectDir, "AGENTS.md");
+
+      const origHooks = '{"my-custom-hook":{"PreToolUse":[]}}\r\n';
+      const origSettings = '{"verbosity":"medium","statusLine":{"type":"command","command":"echo USER_CUSTOM_SL"}}\r\n';
+      const origAgents = "# User Custom Rules\r\nKeep exact bytes.\r\n";
+
+      writeFileSync(hooksPath, origHooks, "utf8");
+      writeFileSync(settingsPath, origSettings, "utf8");
+      writeFileSync(agentsPath, origAgents, "utf8");
+
+      const store = new AgyFixpackState(stateDir);
+      const selections: ModuleSelections = {
+        ...structuredClone(DEFAULT_MODULE_SELECTIONS),
+        moduleB: "builtin-output-cap",
+        moduleC: {
+          target: "fenced-agents-md",
+          fastIo: true,
+          unattendedDiscipline: true,
+          subagentIsolation: false,
+          narrateProgress: true,
+        },
+        moduleD: "smart-pretooluse-gate",
+        statusline: { enabled: true, preset: "balanced", stackWithDefault: false },
+        agyShim: true,
+      };
+
+      const ins = applyModuleSelections({ selections, preset: "unattended", home, stateDir, projectDir, store, shimDir });
+      expect(ins.ok).toBe(true);
+
+      const un = uninstallAll({ home, stateDir, projectDir, store, shimDir });
+      expect(un.statusLineRestored).toBe(true);
+      expect(readFileSync(hooksPath, "utf8")).toBe(origHooks);
+      expect(readFileSync(settingsPath, "utf8")).toBe(origSettings);
+      expect(readFileSync(agentsPath, "utf8")).toBe(origAgents);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
