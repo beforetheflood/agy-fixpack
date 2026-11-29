@@ -9,7 +9,7 @@ import {
   type SummarizerBackend,
 } from "../../shared/types.ts";
 import { resolveAgyStoreFromHook } from "../agy-binding.ts";
-import { createHerdrBridge, type HerdrBridge } from "../herdr-bridge.ts";
+import { createHerdrBridge, hasPendingPromptDraft, type HerdrBridge } from "../herdr-bridge.ts";
 import { getAgyFixpackState, type AgyFixpackState } from "../state.ts";
 import { extractCompactionBundleAsync, readTranscriptTelemetry } from "./extractor.ts";
 import { assembleFourLayerHandoff, generatePrecomputedHandoff } from "./summarizer.ts";
@@ -19,6 +19,7 @@ export interface CompactionDeps {
   bridge?: HerdrBridge;
   sendLine?: (paneId: string, line: string) => Promise<void>;
   sendCommand?: (paneId: string, command: string) => Promise<void>;
+  readScreen?: (paneId: string) => Promise<string | null>;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   resolveStore?: (pane: HerdrPane) => Promise<AgyStore | null>;
@@ -283,6 +284,11 @@ export async function executeCompactionForPane(
   };
   const sendLine = deps.sendLine ?? ((paneId, line) => ensureBridge().sendPrompt(paneId, line));
   const sendCommand = deps.sendCommand ?? deps.sendLine ?? ((paneId, cmd) => ensureBridge().sendCommand(paneId, cmd));
+  const screenReader =
+    deps.readScreen ??
+    (deps.sendLine || deps.sendCommand
+      ? deps.bridge?.readScreen?.bind(deps.bridge)
+      : (paneId: string) => ensureBridge().readScreen?.(paneId) ?? Promise.resolve(null));
   const sleep = deps.sleep ?? ((ms: number) => Bun.sleep(ms));
   const getPaneStatus =
     deps.getPaneStatus ??
@@ -302,6 +308,24 @@ export async function executeCompactionForPane(
 
   try {
     const tokensBefore = rt.telemetry?.usedTokens ?? null;
+
+    // Draft protection: never inject /compact, summary prompt, or /clear when user has unsent text in the input box
+    if (screenReader) {
+      const screen = await screenReader(pane.pane_id).catch(() => null);
+      if (hasPendingPromptDraft(screen)) {
+        return {
+          ok: false,
+          paneId: pane.pane_id,
+          strategy: config.strategy,
+          summarizerUsed: null,
+          usedPrecomputed: false,
+          tokensBefore,
+          handoffFile: null,
+          message: "Deferred compaction: pane input box contains an unsent user draft.",
+        };
+      }
+    }
+
     if (config.strategy === "native-compact") {
       await sendCommand(pane.pane_id, "/compact");
       rt.lastCompactedAtMs = nowFn();
@@ -500,6 +524,23 @@ export async function executeCompactionForPane(
     pruneOldHandoffs(handoffDir, safePane, dispatchNow);
 
     store.attachSegmentSummary(pane.pane_id, oldSessionId, handoff.summaryText, tokensBefore);
+
+    // Re-check input box right before `/clear` in case the user started typing during summary generation
+    if (screenReader) {
+      const preClearScreen = await screenReader(pane.pane_id).catch(() => null);
+      if (hasPendingPromptDraft(preClearScreen)) {
+        return {
+          ok: false,
+          paneId: pane.pane_id,
+          strategy: "clear-splice",
+          summarizerUsed,
+          usedPrecomputed,
+          tokensBefore,
+          handoffFile,
+          message: `Deferred /clear: user began typing a draft during summary generation (handoff saved at ${handoffFile}).`,
+        };
+      }
+    }
 
     // Step 1: Send `/clear` to rotate agy's underlying conversationId cleanly
     await sendCommand(pane.pane_id, "/clear");

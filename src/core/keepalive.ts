@@ -10,13 +10,14 @@ import {
   type KeepaliveModelFamily,
 } from "../shared/types.ts";
 import { isPaneIdleReady } from "./compaction/controller.ts";
-import { createHerdrBridge, type HerdrBridge } from "./herdr-bridge.ts";
+import { createHerdrBridge, hasPendingPromptDraft, type HerdrBridge } from "./herdr-bridge.ts";
 import { getAgyFixpackState, type AgyFixpackState } from "./state.ts";
 
 export interface KeepaliveDeps {
   store?: AgyFixpackState;
   bridge?: HerdrBridge;
   sendPing?: (paneId: string, text: string) => Promise<void>;
+  readScreen?: (paneId: string) => Promise<string | null>;
   now?: () => number;
   random?: () => number;
 }
@@ -135,11 +136,34 @@ export async function warmPaneOnce(
   const now = (deps.now ?? Date.now)();
   const tag = `${now.toString(36)}-${rt.keepalive.totalPings + 1}`;
   const text = buildKeepalivePingText(tag);
+  let resolvedBridge: HerdrBridge | null = deps.bridge ?? null;
+  const ensureBridge = (): HerdrBridge => {
+    resolvedBridge ??= createHerdrBridge({ mode: "hc-cli" });
+    return resolvedBridge;
+  };
+
+  // Draft protection: read the visible terminal screen before injecting a keepalive ping so we
+  // NEVER concatenate onto or submit an unsent user draft sitting in the input box.
+  const screenReader =
+    deps.readScreen ??
+    (deps.sendPing
+      ? deps.bridge?.readScreen?.bind(deps.bridge)
+      : (paneId: string) => ensureBridge().readScreen?.(paneId) ?? Promise.resolve(null));
+  if (screenReader) {
+    const screen = await screenReader(pane.pane_id).catch(() => null);
+    if (hasPendingPromptDraft(screen)) {
+      return {
+        ok: false,
+        tag: null,
+        reason: "Pane input box contains an unsent user draft; skipping keep-warm ping.",
+      };
+    }
+  }
+
   const sendPing =
     deps.sendPing ??
     (async (paneId: string, promptText: string): Promise<void> => {
-      const bridge = deps.bridge ?? createHerdrBridge({ mode: "hc-cli" });
-      await bridge.sendPrompt(paneId, promptText);
+      await ensureBridge().sendPrompt(paneId, promptText);
     });
 
   const prePingStepIndex = rt.telemetry?.lastStepIndex ?? null;

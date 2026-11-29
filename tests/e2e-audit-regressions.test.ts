@@ -1223,4 +1223,107 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("Round-5 Real-E2E: pane draft-input guard blocks keepalive & /clear, headless lookback finds usage past >64KB tool output, and Node bin launcher gives friendly Bun guide", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-r5-"));
+    const ws = join(tmp, "ws");
+    const stateDir = join(tmp, "state", "agy-fixpack");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+
+    try {
+      // 1. Input-box draft guard (hasPendingPromptDraft + warmPaneOnce + executeCompactionForPane)
+      const { hasPendingPromptDraft } = await import("../src/core/herdr-bridge.ts");
+      const { warmPaneOnce } = await import("../src/core/keepalive.ts");
+
+      expect(hasPendingPromptDraft("❯ previous message\nOK\n────────\n❯ \nGemini 4 Neon · 120k/400k")).toBe(false);
+      expect(hasPendingPromptDraft("❯ Ask anything...\nGemini 4 Neon · 120k/400k")).toBe(false);
+      expect(hasPendingPromptDraft("❯ half draft xyz\nGemini 4 Neon · 120k/400k")).toBe(true);
+      expect(hasPendingPromptDraft("│ ❯ fresh wip                      │\nGemini 4 Neon · 120k/400k")).toBe(true);
+
+      const pane: HerdrPane = { workspace_id: "ws-r5", tab_id: "tab-r5", pane_id: "pane-r5", agent: "agy", agent_status: "idle", cwd: ws, foreground_cwd: ws };
+      const store = new AgyFixpackState(stateDir, { persist: true });
+      const txPath = join(tmp, "tx.jsonl");
+      writeFileSync(
+        txPath,
+        JSON.stringify({ type: "USER_INPUT", content: "Task" }) + "\n" +
+          JSON.stringify({ type: "PLANNER_RESPONSE", usage: { input_tokens: 150_000, output_tokens: 200 } }) + "\n",
+        "utf8",
+      );
+      store.observePaneSession("pane-r5", "sess-r5", txPath, ws);
+      store.updateTelemetry("pane-r5", { usedTokens: 150_000, inputTokens: 150_000, outputTokens: 200, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
+
+      let pingSent = false;
+      const kaRes = await warmPaneOnce(pane, {
+        store,
+        readScreen: async () => "❯ half draft xyz\nGemini 4 Neon · 150k/400k",
+        sendPing: async () => { pingSent = true; },
+      });
+      expect(kaRes.ok).toBe(false);
+      expect(kaRes.reason).toContain("unsent user draft");
+      expect(pingSent).toBe(false);
+
+      let clearSent = false;
+      const cmpRes = await executeCompactionForPane(pane, {
+        manual: true,
+        deps: {
+          store,
+          readScreen: async () => "│ ❯ fresh wip │\nGemini 4 Neon · 150k/400k",
+          sendCommand: async () => { clearSent = true; },
+          sendLine: async () => {},
+          customSummarizeFn: async () => "Summary",
+          sleep: async () => {},
+        },
+      });
+      expect(cmpRes.ok).toBe(false);
+      expect(cmpRes.message).toContain("unsent user draft");
+      expect(clearSent).toBe(false);
+
+      // 2. Headless token lookback finds real usage even when a >100KB tool output sits at the tail
+      const bigTx = join(tmp, "big-tail.jsonl");
+      writeFileSync(
+        bigTx,
+        JSON.stringify({ type: "PLANNER_RESPONSE", usage: { input_tokens: 120_000, output_tokens: 100 } }) + "\n" +
+          JSON.stringify({ type: "TOOL_RESULT", output: "z".repeat(110_000) }) + "\n",
+        "utf8",
+      );
+      const sentinelHook = resolve(REPO_ROOT, "src", "hooks", "agy-subagent-guard.mjs");
+      const sentinelFile = join(tmp, "headless-sentinel.json");
+      const sentRun = spawnSync("node", [sentinelHook, "--subagent-guard", "off", "--state-dir", stateDir], {
+        input: JSON.stringify({ conversationId: "headless-big", transcriptPath: bigTx }),
+        encoding: "utf8",
+        env: { ...process.env, AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile, AGY_FIXPACK_HEADLESS_CAP: "100000" },
+        timeout: 15_000,
+      });
+      expect(sentRun.status).toBe(0);
+      const sentOut = JSON.parse(sentRun.stdout.trim());
+      expect(sentOut.terminationBehavior).toBe("terminate");
+      expect(sentOut.injectSteps[0].errorMessage.userMessage).toContain("120,000");
+      expect(JSON.parse(readFileSync(sentinelFile, "utf8")).usedTokens).toBe(120_000);
+
+      // 3. Pure-Node bin/agy-fixpack.mjs launcher: friendly error when Bun is absent, clean passthrough when Bun is present
+      const nodeBinEntry = resolve(REPO_ROOT, "bin", "agy-fixpack.mjs");
+      const nodeExe = Bun.which("node") ?? "node";
+      const emptyHome = join(tmp, "nobun-home");
+      mkdirSync(emptyHome, { recursive: true });
+      const noBun = spawnSync(nodeExe, [nodeBinEntry, "setup", "--lang", "en"], {
+        encoding: "utf8",
+        env: { PATH: "", Path: "", HOME: emptyHome, USERPROFILE: emptyHome },
+        timeout: 10_000,
+      });
+      expect(noBun.status).toBe(1);
+      expect(noBun.stderr).toContain("Bun runtime was not found");
+      expect(noBun.stderr).toContain("https://bun.sh");
+
+      const withBun = spawnSync("node", [nodeBinEntry, "--version"], {
+        encoding: "utf8",
+        env: process.env,
+        timeout: 10_000,
+      });
+      expect(withBun.status).toBe(0);
+      expect(withBun.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

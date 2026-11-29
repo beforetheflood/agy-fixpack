@@ -14,7 +14,7 @@
   "type": "module",
   "private": false,
   "bin": {
-    "agy-fixpack": "./bin/agy-fixpack.ts"
+    "agy-fixpack": "./bin/agy-fixpack.mjs"
   },
   "files": [
     "bin/",

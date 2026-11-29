@@ -118,42 +118,63 @@ function isSubagentPayload(payload, transcriptPath) {
   return transcriptIndicatesSubagent(transcriptPath);
 }
 
+function parseUsageTotalFromLines(lines) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]?.trim();
+    if (!line || !line.startsWith("{")) continue;
+    // Fast prefilter to skip huge tool-output lines without JSON.parse overhead
+    if (!/usage|input_tokens|prompt_tokens|promptTokens|inputTokens/i.test(line)) continue;
+    try {
+      const entry = JSON.parse(line);
+      const src = (entry.usage && typeof entry.usage === "object")
+        ? entry.usage
+        : (entry.token_usage && typeof entry.token_usage === "object")
+          ? entry.token_usage
+          : entry;
+      const num = (keys) => {
+        for (const k of keys) {
+          if (typeof src[k] === "number" && Number.isFinite(src[k]) && src[k] >= 0) return src[k];
+        }
+        return 0;
+      };
+      const input = num(["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"]);
+      const cacheRead = num(["cache_read_tokens", "cache_read_input_tokens", "cached_content_token_count", "cachedContentTokenCount", "cacheReadTokens", "cachedReadTokens"]);
+      const cacheCreate = num(["cache_creation_tokens", "cache_creation_input_tokens", "cacheCreationTokens", "cachedWriteTokens"]);
+      const total = input + cacheRead + cacheCreate;
+      if (total > 0) return total;
+    } catch {
+      // ignore partial/malformed line
+    }
+  }
+  return null;
+}
+
 function estimateTokensFromTranscript(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
   let fd;
   try {
     fd = openSync(transcriptPath, "r");
     const fileSize = statSync(transcriptPath).size;
-    const start = Math.max(0, fileSize - TAIL_BYTES);
-    const len = fileSize - start;
-    const buf = Buffer.alloc(len);
-    const bytesRead = len > 0 ? readSync(fd, buf, 0, len, start) : 0;
-    const raw = buf.subarray(0, bytesRead).toString("utf8");
-    const lines = raw.split("\n");
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line);
-        const src = (entry.usage && typeof entry.usage === "object")
-          ? entry.usage
-          : (entry.token_usage && typeof entry.token_usage === "object")
-            ? entry.token_usage
-            : entry;
-        const num = (keys) => {
-          for (const k of keys) {
-            if (typeof src[k] === "number" && Number.isFinite(src[k]) && src[k] >= 0) return src[k];
-          }
-          return 0;
-        };
-        const input = num(["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"]);
-        const cacheRead = num(["cache_read_tokens", "cache_read_input_tokens", "cached_content_token_count", "cachedContentTokenCount", "cacheReadTokens", "cachedReadTokens"]);
-        const cacheCreate = num(["cache_creation_tokens", "cache_creation_input_tokens", "cacheCreationTokens", "cachedWriteTokens"]);
-        const total = input + cacheRead + cacheCreate;
-        if (total > 0) return total;
-      } catch {
-        // ignore partial/malformed line
-      }
+    // Progressively widen tail window (64 KB -> 512 KB -> 4 MB) when a huge tool output sits at the end
+    // so we still find the real planner `usage` instead of falling back to rough fileSize/4 estimation.
+    const windows = [TAIL_BYTES, 512 * 1024, 4 * 1024 * 1024];
+    let prevStart = fileSize;
+    for (const winBytes of windows) {
+      const start = Math.max(0, fileSize - winBytes);
+      // Overlap slightly across window boundaries so a usage line straddling -64KB is never split in half
+      const end = prevStart === fileSize ? fileSize : Math.min(fileSize, prevStart + 8192);
+      if (end <= start) break;
+      const len = end - start;
+      const buf = Buffer.alloc(len);
+      const bytesRead = len > 0 ? readSync(fd, buf, 0, len, start) : 0;
+      const raw = buf.subarray(0, bytesRead).toString("utf8");
+      const lines = raw.split("\n");
+      // Drop potentially truncated first line if we did not start at byte 0
+      if (start > 0 && lines.length > 1) lines.shift();
+      const found = parseUsageTotalFromLines(lines);
+      if (found !== null) return found;
+      prevStart = start;
+      if (start === 0) break;
     }
     return Math.ceil(fileSize / 4);
   } catch {

@@ -10,6 +10,42 @@ export interface HerdrBridge {
   listPanes(): Promise<HerdrPane[]>;
   sendPrompt(paneId: string, text: string): Promise<void>;
   sendCommand(paneId: string, command: string): Promise<void>;
+  /** Optional visible-screen reader (`hc read --lines 0 <pane>`) for unsent input-draft protection. */
+  readScreen?(paneId: string): Promise<string | null>;
+}
+
+const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
+const KNOWN_EMPTY_INPUT_PLACEHOLDER_RE =
+  /^(?:ask anything|ask a question|ask antigravity|type a message|type your message|send a message|message antigravity|enter a prompt|enter message|what can i help|type \/help|press enter|\? for shortcuts|write a prompt|follow[- ]?up)[\s.,!?:…/()\-]*$/i;
+
+/**
+ * Inspects the visible terminal screen of an `agy` pane (e.g. from `hc read --lines 0 <pane>`)
+ * and returns `true` when the active bottom prompt box contains unsent user draft text.
+ * Prevents keepalive pings or `/clear` compaction commands from concatenating onto or destroying user drafts.
+ */
+export function hasPendingPromptDraft(screenText: string | null | undefined): boolean {
+  if (!screenText || typeof screenText !== "string") return false;
+  const plain = screenText.replace(ANSI_ESCAPE_RE, "").replace(/\r/g, "");
+  const nonEmptyLines = plain
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+  if (nonEmptyLines.length === 0) return false;
+
+  // Inspect only the bottom region where agy renders its active input box + statusLine + footer
+  const bottom = nonEmptyLines.slice(-12);
+  for (let i = bottom.length - 1; i >= 0; i -= 1) {
+    const line = bottom[i]!;
+    const match = line.match(/^\s*(?:[│|]\s*)?[❯›>]\s*(.*?)\s*(?:[│|]\s*)?$/);
+    if (!match) continue;
+    const content = (match[1] ?? "")
+      .replace(/[█▌▍▎▏▐▊▉]+/g, "")
+      .trim();
+    if (!content) return false;
+    if (KNOWN_EMPTY_INPUT_PLACEHOLDER_RE.test(content)) return false;
+    return true;
+  }
+  return false;
 }
 
 export interface CreateHerdrBridgeOptions {
@@ -313,6 +349,15 @@ export function createHcCliBridge(options: {
     },
     sendPrompt: sendViaHc,
     sendCommand: sendViaHc,
+    async readScreen(paneId: string): Promise<string | null> {
+      try {
+        const res = await execHcCli(options.hcBin, ["read", "--lines", "0", paneId], timeoutMs, options.env);
+        if (res.code !== 0) return null;
+        return res.stdout;
+      } catch {
+        return null;
+      }
+    },
   };
 }
 
@@ -372,6 +417,11 @@ export function createHerdrBridge(options: CreateHerdrBridgeOptions = {}): Herdr
     },
     async sendCommand(paneId: string, command: string): Promise<void> {
       return active.sendCommand(paneId, command);
+    },
+    async readScreen(paneId: string): Promise<string | null> {
+      if (active.readScreen) return active.readScreen(paneId);
+      if (hcBridge?.readScreen) return hcBridge.readScreen(paneId);
+      return null;
     },
   };
 }
