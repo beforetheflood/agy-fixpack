@@ -177,7 +177,7 @@ function extractContextMetrics(payload) {
       ? cw.currentUsage
       : {};
 
-  const nativeWindowSize = numField(cw, ["context_window_size", "contextWindowSize", "max_tokens", "maxTokens"]) ?? 1_000_000;
+  const nativeWindowSize = numField(cw, ["context_window_size", "contextWindowSize", "max_tokens", "maxTokens"]) ?? 500_000;
   const curInput = numField(cur, ["input_tokens", "inputTokens", "prompt_tokens"]) ?? 0;
   const curCacheRead = numField(cur, ["cache_read_input_tokens", "cache_read_tokens", "cacheReadInputTokens", "cacheReadTokens"]) ?? 0;
   const curCacheCreate = numField(cur, ["cache_creation_input_tokens", "cache_creation_tokens", "cacheCreationInputTokens", "cacheCreationTokens"]) ?? 0;
@@ -228,17 +228,58 @@ function extractContextMetrics(payload) {
   };
 }
 
-function normalizeQuotaLabel(rawKey, entry) {
-  const label = String(entry?.label || entry?.name || rawKey || "").trim();
-  const lower = label.toLowerCase();
-  if (/^(?:5h|5_?hr?s?|five_?hour|short_?window|rolling_?5h)$/.test(lower) || lower.includes("5h") || lower.includes("five_hour")) {
-    return "5h";
+function parseQuotaBucketMeta(rawKey, entry) {
+  const raw = String(entry?.label || entry?.name || rawKey || "").trim();
+  const lower = raw.toLowerCase();
+
+  let pool = "";
+  let poolGroup = "other";
+  if (/(?:^|[-_\s])(?:gemini|gem)(?:[-_\s]|$)/.test(lower)) {
+    pool = "Gem";
+    poolGroup = "gemini";
+  } else if (/(?:^|[-_\s])(?:3p|third[_-]?party)(?:[-_\s]|$)/.test(lower)) {
+    pool = "3P";
+    poolGroup = "3p";
+  } else if (/(?:^|[-_\s])claude(?:[-_\s]|$)/.test(lower)) {
+    pool = "Claude";
+    poolGroup = "3p";
+  } else if (/(?:^|[-_\s])(?:gpt|openai)(?:[-_\s]|$)/.test(lower)) {
+    pool = "GPT";
+    poolGroup = "3p";
+  } else if (/(?:^|[-_\s])flash(?:[-_\s]|$)/.test(lower)) {
+    pool = "Flash";
+    poolGroup = "gemini";
+  } else if (/(?:^|[-_\s])pro(?:[-_\s]|$)/.test(lower)) {
+    pool = "Pro";
+    poolGroup = "gemini";
   }
-  if (/^(?:7d|wk|week|weekly|seven_?day|rolling_?7d)$/.test(lower) || lower.includes("week") || lower.includes("7d") || lower.includes("seven_day")) {
-    return "wk";
+
+  let win = "";
+  if (/(?:^|[-_\s])(?:5h|5_?hr?s?|five_?hour|short_?window|rolling_?5h)(?:[-_\s]|$)/.test(lower) || lower.includes("5h") || lower.includes("five_hour")) {
+    win = "5h";
+  } else if (/(?:^|[-_\s])(?:7d|wk|week|weekly|seven_?day|rolling_?7d)(?:[-_\s]|$)/.test(lower) || lower.includes("week") || lower.includes("7d") || lower.includes("seven_day")) {
+    win = "wk";
+  } else if (/(?:^|[-_\s])(?:24h|1d|day|daily)(?:[-_\s]|$)/.test(lower)) {
+    win = "24h";
   }
-  if (/^(?:24h|1d|day|daily)$/.test(lower)) return "24h";
-  return label.length > 10 ? label.slice(0, 10) : label || "q";
+
+  let label;
+  if (pool && win) label = `${pool}-${win}`;
+  else if (win) label = win;
+  else if (pool) label = pool;
+  else label = raw.length > 12 ? raw.slice(0, 12) : raw || "q";
+
+  return { label, poolGroup, win };
+}
+
+function detectModelQuotaPool(modelLabel) {
+  const m = String(modelLabel || "").toLowerCase();
+  if (!m) return null;
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("claude") || m.includes("sonnet") || m.includes("opus") || m.includes("haiku") || m.includes("gpt") || m.includes("o1") || m.includes("o3") || m.includes("o4")) {
+    return "3p";
+  }
+  return null;
 }
 
 function extractQuotaResetSec(entry, nowMs) {
@@ -255,21 +296,28 @@ function extractQuotaResetSec(entry, nowMs) {
 }
 
 /**
- * Formats Antigravity CLI `quota` buckets dynamically into a compact string,
- * e.g. `5h 82% (2h14m) · wk 94% (6d)`.
+ * Formats Antigravity CLI `quota` buckets dynamically into a compact string, preserving pool prefixes
+ * (`gemini-5h` -> `Gem-5h`, `3p-5h` -> `3P-5h`) and prioritizing the active model's pool first.
  */
 export function formatQuotaSummary(quota, opts = {}) {
   if (!quota || typeof quota !== "object") return "";
   const nowMs = opts.nowMs ?? Date.now();
   const compact = Boolean(opts.compact);
   const maxBuckets = opts.maxBuckets ?? (compact ? 2 : 4);
+  const activePool = detectModelQuotaPool(opts.modelLabel);
 
-  const pairs = Array.isArray(quota)
-    ? quota.map((entry, idx) => [String(entry?.id || entry?.bucket || `b${idx + 1}`), entry])
+  const source = Array.isArray(quota)
+    ? quota
+    : Array.isArray(quota.buckets)
+      ? quota.buckets
+      : null;
+  const pairs = source
+    ? source.map((entry, idx) => [String(entry?.id || entry?.bucket || entry?.label || `b${idx + 1}`), entry])
     : Object.entries(quota);
 
-  const parts = [];
-  for (const [key, entry] of pairs) {
+  const items = [];
+  for (let idx = 0; idx < pairs.length; idx += 1) {
+    const [key, entry] = pairs[idx];
     if (!entry || typeof entry !== "object") continue;
     if (entry.disabled === true) continue;
 
@@ -284,15 +332,16 @@ export function formatQuotaSummary(quota, opts = {}) {
     const amt = numField(entry, ["remaining_amount", "remainingAmount"]);
     if (pct === null && amt === null) continue;
 
-    const label = normalizeQuotaLabel(key, entry);
+    const meta = parseQuotaBucketMeta(key, entry);
     const valStr = pct !== null ? `${pct}%` : formatCompactTokens(amt);
     const resetSec = extractQuotaResetSec(entry, nowMs);
     const resetStr = !compact && resetSec !== null && resetSec > 0 ? ` (${formatDurationShort(resetSec)})` : "";
-    parts.push(`${label} ${valStr}${resetStr}`);
-    if (parts.length >= maxBuckets) break;
+    const priority = activePool && meta.poolGroup === activePool ? 0 : meta.poolGroup === "other" ? 1 : 2;
+    items.push({ text: `${meta.label} ${valStr}${resetStr}`, priority, idx });
   }
 
-  return parts.join(" · ");
+  items.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+  return items.slice(0, maxBuckets).map((it) => it.text).join(" · ");
 }
 
 function isActiveAgentState(agentState) {
@@ -586,8 +635,12 @@ export function formatStatusLine(payload, opts = {}) {
       ? (colorize ? `${ANSI.magenta}${agentState}${ANSI.reset}` : agentState)
       : "";
   const extraBadge = extractSubagentAndTaskBadge(safePayload);
-  const quotaCompact = sl.showQuota ? formatQuotaSummary(safePayload.quota, { nowMs, compact: true, maxBuckets: 1 }) : "";
-  const quotaFull = sl.showQuota ? formatQuotaSummary(safePayload.quota, { nowMs, compact: isMid, maxBuckets: isMid ? 2 : 3 }) : "";
+  const quotaCompact = sl.showQuota
+    ? formatQuotaSummary(safePayload.quota, { nowMs, compact: true, maxBuckets: 1, modelLabel: modelRaw })
+    : "";
+  const quotaFull = sl.showQuota
+    ? formatQuotaSummary(safePayload.quota, { nowMs, compact: isMid, maxBuckets: isMid ? 2 : 4, modelLabel: modelRaw })
+    : "";
   const tier2Text = sl.showTier2Status ? formatTier2Badge(runtimeCtx, isMid || isNarrow) : "";
 
   const sep = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";

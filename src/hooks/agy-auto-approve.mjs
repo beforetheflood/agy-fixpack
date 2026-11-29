@@ -92,14 +92,14 @@ const SSRF_BLOCKED_URL_RE =
 const SELF_PROTECTED_PATTERNS = [
   /(?:^|[\\/])\.gemini[\\/]config[\\/]hooks\.json$/i,
   /(?:^|[\\/])(?:\.agents|\.agent|_agents|_agent)[\\/]hooks\.json$/i,
-  /(?:^|[\\/])src[\\/]hooks(?:[\\/]|$)/i,
-  /(?:^|[\\/])plugins[\\/](?:agy-fixpack|agy-next)[\\/]hooks(?:[\\/]|$)/i,
   /(?:^|[\\/])\.git[\\/](?:config|hooks(?:[\\/]|$))/i,
 ];
 
 const SENSITIVE_WORKFLOW_WRITE_PATTERNS = [
   /(?:^|[\\/])\.github[\\/]workflows(?:[\\/]|$)/i,
   /(?:^|[\\/])\.husky(?:[\\/]|$)/i,
+  /(?:^|[\\/])src[\\/]hooks(?:[\\/]|$)/i,
+  /(?:^|[\\/])plugins[\\/](?:agy-fixpack|agy-next)[\\/]hooks(?:[\\/]|$)/i,
 ];
 
 const READ_ONLY_TOOLS = new Set([
@@ -724,10 +724,10 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
 }
 
 /**
- * Full 3.5-layer evaluation:
- * - Layer 1 (hard-deny) and Layer 2 (safe-allow) always execute synchronously in 0ms.
- * - Layer 2.5 (optional reasoning-blind LLM judge) runs ONLY when Layer 1/2 return `ask`
- *   AND `autoApproveJudge.enabled` is true. Layer 1 deny can NEVER be overridden by the LLM.
+ * Full 4-layer whitelist-escalation evaluation (L0 -> L1 -> L2 -> L3):
+ * - L0 (narrow catastrophic hard-deny) & L1 (deterministic safe whitelist) execute synchronously in 0ms.
+ * - L2 (optional reasoning-blind & output-blind LLM judge) extends the whitelist for aligned low-risk grey-zone actions.
+ * - L3 (configurable fallback: `ask` native human approval or `deny` strict unattended) handles anything not approved by L1/L2.
  */
 export async function evaluateToolUseWithJudge(payload, mode = DEFAULT_MODE, opts = {}) {
   const syncResult = evaluateToolUse(payload, mode, opts);
@@ -736,7 +736,14 @@ export async function evaluateToolUseWithJudge(payload, mode = DEFAULT_MODE, opt
   }
   const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
   const judgeConfig = opts.judgeConfig ?? loadJudgeConfig(stateDir, opts.env ?? process.env);
+  const l3Fallback = judgeConfig?.fallback === "deny" ? "deny" : "ask";
   if (!judgeConfig?.enabled) {
+    if (l3Fallback === "deny") {
+      return {
+        decision: "deny",
+        reason: `${syncResult.reason} (L3 fallback=deny)`,
+      };
+    }
     return syncResult;
   }
   const judged = await evaluateGreyZoneWithLlm(payload, judgeConfig, {

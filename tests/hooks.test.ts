@@ -295,11 +295,12 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(evaluateToolUse({ toolCall: { name: "read_url_content", args: { Url: "http://metadata.google.internal/computeMetadata/v1/" } }, cwd: "/repo" }).decision).toBe("deny");
     expect(evaluateToolUse({ toolCall: { name: "run_command", args: { CommandLine: "curl http://169.254.169.254/latest/meta-data/" } }, cwd: "/repo" }).decision).toBe("deny");
 
-    // Self-protection denies writes to hooks.json, .agents/hooks.json, src/hooks/, plugins/agy-fixpack/hooks/, .git/{config,hooks}
+    // Self-protection (L0) denies writes to active hook configs & .git/{config,hooks};
+    // hook source directories (`src/hooks/`, `plugins/.../hooks/`) escalate to L2/L3 (`ask`) so repo development isn't deadlocked.
     expect(evaluateToolUse({ toolCall: { name: "write_file", args: { Path: "/home/u/.gemini/config/hooks.json" } }, cwd: "/repo" }).decision).toBe("deny");
     expect(evaluateToolUse({ toolCall: { name: "write_file", args: { Path: "/repo/.agents/hooks.json" } }, cwd: "/repo" }).decision).toBe("deny");
-    expect(evaluateToolUse({ toolCall: { name: "edit_file", args: { Path: "/repo/src/hooks/agy-auto-approve.mjs" } }, cwd: "/repo" }).decision).toBe("deny");
-    expect(evaluateToolUse({ toolCall: { name: "edit_file", args: { Path: "/repo/plugins/agy-fixpack/hooks/agy-auto-approve.mjs" } }, cwd: "/repo" }).decision).toBe("deny");
+    expect(evaluateToolUse({ toolCall: { name: "edit_file", args: { Path: "/repo/src/hooks/agy-auto-approve.mjs" } }, cwd: "/repo" }).decision).toBe("ask");
+    expect(evaluateToolUse({ toolCall: { name: "edit_file", args: { Path: "/repo/plugins/agy-fixpack/hooks/agy-auto-approve.mjs" } }, cwd: "/repo" }).decision).toBe("ask");
     expect(evaluateToolUse({ toolCall: { name: "write_file", args: { Path: "/repo/.git/config" } }, cwd: "/repo" }).decision).toBe("deny");
     expect(evaluateToolUse({ toolCall: { name: "write_file", args: { Path: "/repo/.git/hooks/pre-commit" } }, cwd: "/repo" }).decision).toBe("deny");
 

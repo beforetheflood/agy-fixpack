@@ -44,6 +44,29 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       { nowMs, compact: true, maxBuckets: 1 },
     );
     expect(compact).toBe("5h 82%");
+
+    // Real agy per-pool buckets (gemini-5h, gemini-weekly, 3p-5h, 3p-weekly) preserve distinct pool prefixes
+    // and prioritize the active model's pool first instead of colliding into duplicate "5h" labels!
+    const multiPoolGem = formatQuotaSummary(
+      {
+        "gemini-5h": { remaining_fraction: 1.0 },
+        "gemini-weekly": { remaining_fraction: 1.0 },
+        "3p-5h": { remaining_fraction: 0.74, reset_in_seconds: 8760 },
+        "3p-weekly": { remaining_fraction: 0.5, disabled: true },
+      },
+      { nowMs, modelLabel: "Gemini 4 Neon (High)" },
+    );
+    expect(multiPoolGem).toBe("Gem-5h 100% · Gem-wk 100% · 3P-5h 74% (2h26m)");
+
+    const multiPoolClaude = formatQuotaSummary(
+      {
+        "gemini-5h": { remaining_fraction: 1.0 },
+        "gemini-weekly": { remaining_fraction: 1.0 },
+        "3p-5h": { remaining_fraction: 0.74, reset_in_seconds: 8760 },
+      },
+      { nowMs, modelLabel: "Claude Sonnet 4.6", compact: true, maxBuckets: 1 },
+    );
+    expect(multiPoolClaude).toBe("3P-5h 74%");
   });
 
   it("tracks daily tokens and aggregate cache hit rate monotonically without double-counting on 300ms refreshes, and computes TPS", () => {
