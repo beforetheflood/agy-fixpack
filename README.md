@@ -93,6 +93,48 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 
 ---
 
+## How It Works
+
+`agy-fixpack` never modifies or binary-patches `agy`. Every capability is built on official Antigravity extension points and clean outer orchestration:
+
+### 1. Tier 1 — Official Extension Points Only (Zero Daemon)
+- **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook wraps noisy shell commands on the fly, strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code intact, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0.
+- **3-Layer Permission Gate**: Every tool call passes through a fast local check: **Layer 1** hard-denies sensitive credentials (`.env`, `~/.ssh`), symlink/junction escapes, cloud metadata URLs, and destructive commands; **Layer 2** auto-approves safe workspace reads and verification commands; **Layer 3** defers grey-zone actions to Antigravity's native prompt.
+- **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token/quota JSON every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
+- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while lifecycle hooks warn subagents at `340k`, halt them at `400k`, and break infinite completion retries.
+
+### 2. Tier 2 — 4-Layer Compaction (`100k–450k` Custom Cap)
+Instead of waiting for native auto-compaction (~506k) or relying on a single lossy summary, Tier 2 watches session token telemetry passively, prepares a handoff early (default `60k` tokens before your cap), and resets cleanly with a **4-layer handoff**:
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ L0 · Deterministic State   Exact commands, errors, modified files,   │
+│                            live `git status/diff`, subagent handles  │
+├──────────────────────────────────────────────────────────────────────┤
+│ L1 · 7-Section Summary     Goal, decisions, progress, blockers &     │
+│                            next step (cached / sandboxed / API)      │
+├──────────────────────────────────────────────────────────────────────┤
+│ L2 · Verbatim User Tail    Up to 20k tokens of your latest messages  │
+│                            kept word-for-word without paraphrasing   │
+├──────────────────────────────────────────────────────────────────────┤
+│ L3 · Raw Archive Pointer   Path to the full archived transcript for  │
+│                            exact deep recall whenever needed         │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 3. Tier 2 — Drop-In `agy` Routing (Zero Double-`herdr`)
+When you run `agy-fixpack agy` (or enable the optional `agy-shim` on `PATH`), a thin 4-way router inspects how `agy` was invoked:
+1. **Utility / protocol commands** (`acp`, `models`, `mcp`, `--help`, `--version`, or `AGY_FIXPACK_BYPASS=1`) → forwarded directly to the real `agy` binary.
+2. **Interactive TUI already inside `herdr`** → detects the active `herdr` terminal environment, reuses it directly (**never** nests a second multiplexer), ensures the background daemon is running, and launches real `agy` in place.
+3. **Interactive TUI in a plain terminal** → starts `herdr` (`hc`) + the background daemon, spawns real `agy` inside `hc`, and attaches straight back into your current terminal so the TUI feels 100% native.
+4. **Headless print mode (`agy -p`)** → needs no `herdr`; halts cleanly via `PreInvocation` when your custom token cap is reached, builds the 4-layer handoff, and resumes automatically in a fresh generation (transparently mapping `--conversation` IDs across resets).
+
+### 4. Closed-Loop Cache Keepalive & Strict Isolation
+- **Adaptive Keepalive**: Above `120k` tokens, idle sessions receive lightweight warm pings at a model-aware cadence (`195s` for Gemini 4, `270s` for Claude). If a ping still misses the cache, the interval tightens to `120s` for that idle stretch; if a `120s` ping also misses, warming aborts automatically so no tokens are wasted.
+- **Strict `agy`-Only Scope**: Every hook, daemon tick, and wrapper check applies strictly to `agy` — `claude`, `codex`, `opencode`, `pi`, and plain shell sessions are never touched.
+
+---
+
 ## Quick Start
 
 ### Prerequisites
