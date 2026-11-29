@@ -34,8 +34,28 @@ const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024;
 // Strictly finite, high-noise verification/build/search commands whose stdout/stderr regularly exceeds agy's ~10 KB disk-spill threshold.
 // Intentionally excludes long-running servers/watchers (`dev`, `start`, `serve`, `up`, `runserver`, bare `node <file>`, `cargo run`, `logs -f`)
 // and verbatim-output commands (`git diff`, `git show`) so streaming output and exact patches are never buffered or truncated.
-const WRAPPABLE_COMMAND_RE =
-  /^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:test|build|lint|typecheck|check|ci|install|i|add|update|audit|outdated|run\s+(?:test(?:[:_-][^\s]+)?|build(?:[:_-][^\s]+)?|lint(?:[:_-][^\s]+)?|typecheck(?:[:_-][^\s]+)?|check(?:[:_-][^\s]+)?|fmt|format|verify|ci))\b|npx\s+(?:vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|playwright|turbo|nx|ruff|pytest)\b|(?:pytest|vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|ruff|mypy|flake8|pylint|webpack|esbuild|turbo|nx|rustc|cmake|ninja|ctest|mvn|gradle|\.?[\\/]gradlew|xcodebuild|bazel)\b|(?:cargo)\s+(?:test|build|check|clippy|fmt|doc|bench|nextest)\b|(?:go)\s+(?:test|build|vet|generate|mod)\b|(?:dotnet)\s+(?:test|build|restore|format|pack|publish)\b|(?:python3?)\s+-m\s+(?:pytest|unittest|mypy|ruff|flake8|pylint|pip\s+install)\b|(?:uv)\s+(?:run\s+(?:pytest|ruff|mypy|flake8|pylint)|pip|sync|lock)\b|(?:git)\s+(?:log|status|blame|grep|shortlog)\b|(?:docker)\s+(?:ps|images|build|inspect)\b|(?:kubectl)\s+(?:get|describe)\b|(?:make)\s+(?:test|build|check|lint|all|clean)\b|(?:rg|grep|fd|tree)\b)/i;
+const QUOTED_OR_WORD = String.raw`(?:"[^"]+"|'[^']+'|\S+)`;
+const GIT_GLOBAL_FLAGS = `(?:(?:-[Cc]|--git-dir|--work-tree)\\s+${QUOTED_OR_WORD}\\s+|(?:--git-dir=|--work-tree=)${QUOTED_OR_WORD}\\s+|--(?:no-pager|paginate|bare|literal-pathspecs)\\s+)*`;
+const PKG_GLOBAL_FLAGS = `(?:(?:--prefix|--dir|--cwd|-C)\\s+${QUOTED_OR_WORD}\\s+|(?:--prefix=|--dir=|--cwd=)${QUOTED_OR_WORD}\\s+)*`;
+
+const WRAPPABLE_COMMAND_RE = new RegExp(
+  `^\\s*(?:` +
+    `(?:bun|npm|pnpm|yarn)\\s+${PKG_GLOBAL_FLAGS}(?:test|build|lint|typecheck|check|ci|install|i|add|update|audit|outdated|run\\s+(?:test(?:[:_-][^\\s]+)?|build(?:[:_-][^\\s]+)?|lint(?:[:_-][^\\s]+)?|typecheck(?:[:_-][^\\s]+)?|check(?:[:_-][^\\s]+)?|fmt|format|verify|ci))\\b` +
+    `|npx\\s+(?:vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|playwright|turbo|nx|ruff|pytest)\\b` +
+    `|(?:pytest|vitest|jest|mocha|tsc|eslint|oxlint|biome|prettier|ruff|mypy|flake8|pylint|webpack|esbuild|turbo|nx|rustc|cmake|ninja|ctest|mvn|gradle|\\.?[\\\\/]gradlew|xcodebuild|bazel)\\b` +
+    `|(?:cargo)\\s+(?:--manifest-path\\s+${QUOTED_OR_WORD}\\s+|--manifest-path=${QUOTED_OR_WORD}\\s+)?(?:test|build|check|clippy|fmt|doc|bench|nextest)\\b` +
+    `|(?:go)\\s+(?:test|build|vet|generate|mod)\\b` +
+    `|(?:dotnet)\\s+(?:test|build|restore|format|pack|publish)\\b` +
+    `|(?:python3?)\\s+-m\\s+(?:pytest|unittest|mypy|ruff|flake8|pylint|pip\\s+install)\\b` +
+    `|(?:uv)\\s+(?:run\\s+(?:pytest|ruff|mypy|flake8|pylint)|pip|sync|lock)\\b` +
+    `|(?:git)\\s+${GIT_GLOBAL_FLAGS}(?:log|status|blame|grep|shortlog)\\b` +
+    `|(?:docker)\\s+(?:ps|images|build|inspect)\\b` +
+    `|(?:kubectl)\\s+(?:get|describe)\\b` +
+    `|(?:make)\\s+(?:test|build|check|lint|all|clean)\\b` +
+    `|(?:rg|grep|fd|tree)\\b` +
+  `)`,
+  "i",
+);
 
 // Never rewrite interactive/streaming commands, shell chains/redirects/pipelines/subshells/heredocs/multiline, or already-wrapped commands
 const UNWRAPPABLE_RE =

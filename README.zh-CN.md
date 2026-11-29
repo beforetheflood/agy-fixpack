@@ -21,6 +21,10 @@
 
 **一句话概览** — **Tier 1** 基于官方原生能力零守护进程运行（支持分模型池配额的响应式底部状态栏、7.9 KB 输出压缩、L0–L3 白名单逐级上抛权限门禁 + 可选推理盲/输出盲 LLM 裁判、带 1 行进度播报的隔离规则、防死循环收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`100k–450k` 可调 4 层压缩、闭环缓存保活、持久化云端安全哨兵、无头 `-p` 自动压缩接力，以及已在 `herdr` 内复用绝不套娃）。子代理上下文与压缩 100% 交由 `agy` 原生管理，绝不干涉。
 
+<p align="center">
+  <img src="docs/assets/setup-tui-zh.gif" alt="agy-fixpack 交互式 setup 配置面板演示" width="820" />
+</p>
+
 ---
 
 ## 为什么选择 `agy-fixpack`？
@@ -69,6 +73,18 @@ flowchart TB
   - **在普通终端中？** 自动拉起 `herdr`（`hc`）与后台守护进程并透明附着（若未安装 `hc`，则优雅降级直连原生 `agy`）。
   - **无头模式（`agy -p "..."`）？** 不依赖 `herdr`，到达上限自动生成 4 层交接并接力下一代会话，透明维护 `--conversation` / `-r` / `--resume` 会话 ID 映射。
   - **工具子命令（`acp`、`models`、`mcp`、`help`、`--version` 等）或 `AGY_FIXPACK_BYPASS=1`**：原封不动直通真实 `agy` 二进制。
+
+### `agy` CLI 与 Antigravity Desktop 生效范围对比
+
+由于 `agy` CLI 与 Antigravity Desktop 共享 `~/.gemini/config/`（`hooks.json` 与 `rules/`），**Tier 1 大部分能力安装一次即可双端同时生效**：
+
+| 能力模块 | `agy` CLI | Antigravity Desktop / IDE | 说明 |
+| :--- | :---: | :---: | :--- |
+| **7.9 KB 命令输出瘦身**（`PreToolUse overwrite` + `PostToolUse`） | 支持 | **支持**（已实测） | 双端均可将高噪命令输出实时压缩至 7.9 KB 内联返回 |
+| **L0–L3 权限门禁 + 可选 L2 LLM 裁判**（`PreToolUse`） | 支持 | **支持**（已实测） | 共享全局 `hooks.json`（可用 `feature uninstall auto-approve` 随时单独关闭） |
+| **隔离工程规则**（`~/.gemini/config/rules/`）与 **Stop 护栏** | 支持 | **支持** | 共享全局规则与 Hook 注册表 |
+| **响应式状态栏 HUD**（`settings.json statusLine`） | 支持 | 不适用 | CLI 专属 TUI 底部状态栏协议 |
+| **Tier 2**（自定义上限压缩、闭环保活、`agy-shim`） | 支持 | 不适用 | 依赖 `herdr` PTY 窗格编排与 CLI 包装器 |
 
 ---
 

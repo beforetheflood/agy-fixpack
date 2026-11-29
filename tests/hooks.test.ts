@@ -222,10 +222,14 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(shouldWrapCommand("python -m pytest tests/")).toBe(true);
     expect(shouldWrapCommand("make test")).toBe(true);
     expect(shouldWrapCommand("git log -n 20")).toBe(true);
+    expect(shouldWrapCommand("git -C D:\\Project\\repo --no-pager log -p -n 15")).toBe(true);
+    expect(shouldWrapCommand('git -C "C:\\My Repo" status')).toBe(true);
+    expect(shouldWrapCommand("npm --prefix packages/app test")).toBe(true);
     expect(shouldWrapCommand("cargo test")).toBe(true);
     // Long-running servers, watchers, streaming logs, bare run commands, and verbatim diff/show MUST NOT be wrapped
     expect(shouldWrapCommand("bun test --watch")).toBe(false);
     expect(shouldWrapCommand("npm run dev")).toBe(false);
+    expect(shouldWrapCommand("npm --prefix packages/app run dev")).toBe(false);
     expect(shouldWrapCommand("bun run dev")).toBe(false);
     expect(shouldWrapCommand("node server.js")).toBe(false);
     expect(shouldWrapCommand("docker compose up")).toBe(false);
@@ -234,7 +238,8 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(shouldWrapCommand("cargo run")).toBe(false);
     expect(shouldWrapCommand("npx prisma migrate dev")).toBe(false);
     expect(shouldWrapCommand("git diff --stat")).toBe(false);
-    expect(shouldWrapCommand("git show HEAD")).toBe(false);
+    expect(shouldWrapCommand("git -C D:\\Project\\repo diff --stat")).toBe(false);
+    expect(shouldWrapCommand("git --no-pager show HEAD")).toBe(false);
     expect(shouldWrapCommand("bun test && rm -rf /")).toBe(false);
     expect(shouldWrapCommand("echo hi > out.txt")).toBe(false);
     expect(shouldWrapCommand("node cli-filter.mjs --b64 b:abc")).toBe(false);

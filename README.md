@@ -21,6 +21,10 @@
 
 **TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar with per-pool quotas, 7.9 KB command output compression, L0–L3 whitelist-escalation permission gate + optional reasoning-blind & output-blind LLM judge, isolated rules with 1-line progress narration, bounded stop guard, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, persisted cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting). Subagent context and compaction are left 100% native to `agy`.
 
+<p align="center">
+  <img src="docs/assets/setup-tui-en.gif" alt="agy-fixpack interactive setup configurator demo" width="820" />
+</p>
+
 ---
 
 ## Why `agy-fixpack`?
@@ -69,6 +73,18 @@ flowchart TB
   - **In a plain terminal?** Automatically starts `herdr` (`hc`) + the background daemon and attaches transparently (falls back to `agy` directly if `hc` is not installed).
   - **Running headless (`agy -p "..."`)?** Runs without `herdr`, enforces your `100k–450k` cap, runs 4-layer compaction between generations, and preserves `--conversation` / `-r` / `--resume` continuity.
   - **Utility subcommands (`acp`, `models`, `mcp`, `help`, `--version`, etc.) or `AGY_FIXPACK_BYPASS=1`**: Handed directly to the real `agy` binary untouched.
+
+### Antigravity CLI (`agy`) vs. Antigravity Desktop Compatibility
+
+Because `agy` CLI and Antigravity Desktop share `~/.gemini/config/` (`hooks.json` and `rules/`), most Tier 1 capabilities work across both environments automatically:
+
+| Capability | `agy` CLI | Antigravity Desktop / IDE | Notes |
+| :--- | :---: | :---: | :--- |
+| **7.9 KB Output Filter** (`PreToolUse overwrite` + `PostToolUse`) | Yes | **Yes** (live-verified) | Compresses noisy command output inline before disk spill on both |
+| **L0–L3 Permission Gate + Optional L2 LLM Judge** (`PreToolUse`) | Yes | **Yes** (live-verified) | Shared global `hooks.json` (`auto-approve` can be toggled independently) |
+| **Managed Rules** (`~/.gemini/config/rules/`) & **Stop Guard** (`Stop`) | Yes | **Yes** | Shared global rules & hook registry |
+| **Responsive Status Bar HUD** (`settings.json statusLine`) | Yes | No | CLI-only TUI protocol |
+| **Tier 2** (Custom-Cap Compaction, Keepalive, `agy-shim`) | Yes | No | Relies on `herdr` PTY orchestration / CLI wrapper |
 
 ---
 
