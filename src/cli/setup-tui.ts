@@ -410,22 +410,6 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     },
   },
   {
-    id: "rules.subagentIsolation",
-    tab: "tier1",
-    groupEn: "Managed Rules",
-    groupZh: "隔离规则注入",
-    labelEn: "Subagent Isolation Rule",
-    labelZh: "子代理上下文隔离规则",
-    descEn: "Keeps subagent prompts focused with concise structured handoffs back to the parent session.",
-    descZh: "约束子代理返回精炼结构化交接，防止主会话上下文被长报告撑爆。",
-    kind: "bool",
-    getValue: (s) => s.selections.moduleC.subagentIsolation,
-    setValue: (s, v) => {
-      s.selections.moduleC.subagentIsolation = Boolean(v);
-      return null;
-    },
-  },
-  {
     id: "guards.sessionBinding",
     tab: "tier1",
     groupEn: "Lifecycle Guards",
@@ -1413,11 +1397,11 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
   }
   lines.push(`${C.gray}|${C.reset} ${padAnsi(statusLine, innerW - 2)} ${C.gray}|${C.reset}`);
 
-  // Hotkey legend bar (100% ASCII arrows/labels for CJK conhost alignment)
+  // Hotkey legend bar (100% ASCII labels, fits cleanly at 90-100 cols so Q Quit never truncates)
   const keysBar = tr(
     state.lang,
-    " Up/Dn Move  Space/Enter Edit  L/R Step  Tab/1-3 Tabs  P Preset  L ZH/EN  S Save  U Uninstall  Q Quit",
-    " 上下键移动  Space/Enter 切换/编辑  左右键步进  Tab/1-3 切页  P 预设  L 语言  S 保存  U 卸载  Q 退出",
+    " Up/Dn Move  Space/Enter Edit  L/R Step  Tab/1-3 Tabs  P Preset  L Lang  S Save  U Uninst  Q Quit",
+    " 上下移动  回车/空格改  左右步进  Tab/1-3切页  P预设  L语言  S保存  U卸载  Q退出",
   );
   lines.push(`${C.gray}|${C.reset}${padAnsi(`${C.cyan}${truncatePlain(keysBar, innerW)}${C.reset}`, innerW)}${C.gray}|${C.reset}`);
   lines.push(hr());
