@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const CONTEXT_CAP_MIN = 100_000;
@@ -28,6 +28,12 @@ const ANSI = {
 function parseArg(flag, fallback = "") {
   const idx = process.argv.indexOf(flag);
   return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : fallback;
+}
+
+function resolvePluginDir(stateDir) {
+  if (!stateDir) return "";
+  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
 }
 
 function defaultStateDir() {
@@ -306,7 +312,8 @@ export function updateDailyStats(payload, opts = {}) {
   const convId = String(payload?.conversation_id || payload?.conversationId || payload?.session_id || payload?.sessionId || "default");
   const agentState = String(payload?.agent_state || payload?.agentState || "idle").toLowerCase();
 
-  const dailyFile = stateDir ? join(stateDir, "agy-fixpack", "statusline-daily.json") : "";
+  const pluginDir = resolvePluginDir(stateDir);
+  const dailyFile = pluginDir ? join(pluginDir, "statusline-daily.json") : "";
   const raw = opts.dailyState ?? (dailyFile ? readJsonSafe(dailyFile) : null);
 
   const state = (raw && raw.date === today && raw.conversations && typeof raw.conversations === "object")
@@ -427,8 +434,9 @@ export function updateDailyStats(payload, opts = {}) {
 }
 
 function loadFixpackRuntimeContext(stateDir, payload) {
-  const cfgPath = stateDir ? join(stateDir, "agy-fixpack", "config.json") : "";
-  const statePath = stateDir ? join(stateDir, "agy-fixpack", "state.json") : "";
+  const pluginDir = resolvePluginDir(stateDir);
+  const cfgPath = pluginDir ? join(pluginDir, "config.json") : "";
+  const statePath = pluginDir ? join(pluginDir, "state.json") : "";
   const cfg = readJsonSafe(cfgPath) || {};
   const st = readJsonSafe(statePath) || {};
 

@@ -58,6 +58,7 @@ export async function runUninstallCli(argv: readonly string[] = process.argv.sli
   console.log(`  ${tr(lang, "Cleaned rules    ", "清理的规则文件")} : ${res.cleanedRulesPath ?? "none"}`);
   console.log(`  ${tr(lang, "StatusLine reset ", "状态栏恢复/移除")} : restored=${res.statusLineRestored}, removed=${res.statusLineRemoved}`);
   console.log(`  ${tr(lang, "Removed agy-shim ", "移除 agy-shim  ")} : ${res.shimRemoved}`);
+  console.log(`  ${tr(lang, "Stopped daemon   ", "停止后台守护进程")} : ${res.stoppedDaemonPid !== null ? `pid=${res.stoppedDaemonPid}` : "none"}`);
   console.log(`  ${tr(lang, "Removed manifest ", "移除配置清单  ")} : ${res.removedManifest}`);
   console.log(
     tr(

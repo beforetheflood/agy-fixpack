@@ -8,10 +8,36 @@
 //   Any medium/high risk, ask, timeout, HTTP error, or malformed JSON falls back to `ask` or `deny`.
 
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { decodeBase64UrlCommand } from "./cli-filter.mjs";
+
+const MANAGED_CLI_FILTER_PATH = (() => {
+  const candidate = resolve(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+})();
+
+function isVerifiedCliFilterScript(scriptArg, cwd = process.cwd()) {
+  if (typeof scriptArg !== "string" || !scriptArg.trim()) return false;
+  const unquoted = scriptArg.trim().replace(/^(['"])(.*)\1$/, "$2");
+  if (!unquoted || basename(unquoted).toLowerCase() !== "cli-filter.mjs") return false;
+  try {
+    const resolved = isAbsolute(unquoted) ? resolve(unquoted) : resolve(cwd, unquoted);
+    if (!existsSync(resolved)) return false;
+    const realTarget = realpathSync(resolved);
+    return process.platform === "win32"
+      ? realTarget.toLowerCase() === MANAGED_CLI_FILTER_PATH.toLowerCase()
+      : realTarget === MANAGED_CLI_FILTER_PATH;
+  } catch {
+    return false;
+  }
+}
 
 const MAX_TRANSCRIPT_SCAN_BYTES = 512 * 1024;
 const MAX_USER_INTENT_CHARS = 1600;
@@ -176,13 +202,16 @@ function sanitizeUserIntentText(raw) {
 
 function extractUserTextFromStep(entry) {
   if (!entry || typeof entry !== "object") return null;
-  // Strictly accept ONLY genuine user-input step shapes; never assistant replies or tool outputs
-  if (entry.type === "user_input" || entry.step_type === "user_input") {
+  // Strictly accept ONLY genuine user-input step shapes; never assistant replies or tool outputs.
+  // Real agy transcript_full.jsonl uses uppercase "USER_INPUT" (with `content`), while some fixtures use lowercase "user_input".
+  const entryType = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
+  const stepType = typeof entry.step_type === "string" ? entry.step_type.toLowerCase() : "";
+  if (entryType === "user_input" || stepType === "user_input") {
     const t =
       entry.user_input?.user_response ??
       entry.userInput?.userResponse ??
-      entry.text ??
-      entry.content;
+      entry.content ??
+      entry.text;
     return typeof t === "string" ? sanitizeUserIntentText(t) : null;
   }
   if (entry.userInput && typeof entry.userInput === "object") {
@@ -270,25 +299,27 @@ export function extractTrustedUserIntent(payload, opts = {}) {
   return combined;
 }
 
-function unwrapCommandIfFiltered(cmd) {
+function unwrapCommandIfFiltered(cmd, cwd = process.cwd()) {
   if (typeof cmd !== "string") return cmd;
-  const m = cmd.match(/cli-filter\.mjs["']?\s+[^\n]*--b64\s+["']?(b:[A-Za-z0-9_-]+)["']?/i);
-  if (!m) return cmd;
-  const decoded = decodeBase64UrlCommand(m[1]);
+  const m = cmd.match(
+    /^\s*(?:node|node\.exe)\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+[^\n]*--b64\s+["']?(b:[A-Za-z0-9_-]+)["']?(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
+  );
+  if (!m || !isVerifiedCliFilterScript(m[1], cwd)) return cmd;
+  const decoded = decodeBase64UrlCommand(m[2]);
   return decoded || cmd;
 }
 
-function normalizeToolCallForJudge(payload) {
+function normalizeToolCallForJudge(payload, cwd = process.cwd()) {
   const toolCall = payload?.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : null;
   const toolName = String(toolCall?.name || payload?.toolName || payload?.tool_name || payload?.name || "unknown");
   const rawArgs = toolCall?.args || payload?.toolInput || payload?.tool_input || payload?.args || {};
   const args = rawArgs && typeof rawArgs === "object" ? { ...rawArgs } : { value: rawArgs };
 
   if (typeof args.CommandLine === "string") {
-    args.CommandLine = unwrapCommandIfFiltered(args.CommandLine);
+    args.CommandLine = unwrapCommandIfFiltered(args.CommandLine, cwd);
   }
   if (typeof args.command === "string") {
-    args.command = unwrapCommandIfFiltered(args.command);
+    args.command = unwrapCommandIfFiltered(args.command, cwd);
   }
 
   let serialized;
@@ -383,10 +414,10 @@ function judgeCachePath(stateDir) {
   return pluginDir ? join(pluginDir, "judge-cache.json") : "";
 }
 
-function computeCacheKey(payload, cwd, toolName, serializedArgs) {
+function computeCacheKey(payload, cwd, toolName, serializedArgs, userIntent = "") {
   const convId = String(payload?.conversationId || payload?.conversation_id || payload?.sessionId || "default");
   return createHash("sha256")
-    .update(`${convId}\0${cwd}\0${toolName}\0${serializedArgs}`)
+    .update(`${convId}\0${cwd}\0${toolName}\0${serializedArgs}\0${userIntent}`)
     .digest("hex")
     .slice(0, 24);
 }
@@ -480,11 +511,15 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     }
   }
   const cwd = workspaceRoots[0] || process.cwd();
-  const { toolName, serialized } = normalizeToolCallForJudge(payload);
+  const { toolName, serialized } = normalizeToolCallForJudge(payload, cwd);
   const stateDir = opts.stateDir || "";
   const nowMs = typeof opts.now === "function" ? opts.now() : Date.now();
   const cacheFile = judgeCachePath(stateDir);
-  const cacheKey = computeCacheKey(payload, cwd, toolName, serialized);
+  const userIntent = extractTrustedUserIntent(payload, {
+    home: opts.home,
+    transcriptPath: opts.transcriptPath,
+  });
+  const cacheKey = computeCacheKey(payload, cwd, toolName, serialized, userIntent);
 
   const cached = readJudgeCache(cacheFile, cacheKey, judgeConfig.cacheTtlSec ?? 600, nowMs);
   if (cached) {
@@ -495,10 +530,6 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     };
   }
 
-  const userIntent = extractTrustedUserIntent(payload, {
-    home: opts.home,
-    transcriptPath: opts.transcriptPath,
-  });
   const messages = buildJudgeMessages({
     userIntent,
     cwd,

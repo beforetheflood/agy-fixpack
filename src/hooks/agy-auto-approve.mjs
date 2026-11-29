@@ -7,9 +7,34 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { decodeBase64UrlCommand } from "./cli-filter.mjs";
 import { evaluateGreyZoneWithLlm, loadJudgeConfig } from "./agy-llm-judge.mjs";
+
+const MANAGED_CLI_FILTER_PATH = (() => {
+  const candidate = resolve(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+})();
+
+function isVerifiedCliFilterScript(scriptArg, cwd = process.cwd()) {
+  if (typeof scriptArg !== "string" || !scriptArg.trim()) return false;
+  const unquoted = scriptArg.trim().replace(/^(['"])(.*)\1$/, "$2");
+  if (!unquoted || basename(unquoted).toLowerCase() !== "cli-filter.mjs") return false;
+  try {
+    const resolved = isAbsolute(unquoted) ? resolve(unquoted) : resolve(cwd, unquoted);
+    if (!existsSync(resolved)) return false;
+    const realTarget = realpathSync(resolved);
+    return process.platform === "win32"
+      ? realTarget.toLowerCase() === MANAGED_CLI_FILTER_PATH.toLowerCase()
+      : realTarget === MANAGED_CLI_FILTER_PATH;
+  } catch {
+    return false;
+  }
+}
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -337,11 +362,11 @@ function parseGitSubcommand(tokens) {
   return null;
 }
 
-function tryUnwrapCliFilterCommand(tokens) {
+function tryUnwrapCliFilterCommand(tokens, cwd = process.cwd()) {
   if (tokens.length < 4) return null;
   const exe = basename(tokens[0] || "").toLowerCase();
   if (exe !== "node" && exe !== "node.exe") return null;
-  if (basename(tokens[1] || "").toLowerCase() !== "cli-filter.mjs") return null;
+  if (!isVerifiedCliFilterScript(tokens[1] || "", cwd)) return null;
   let b64 = null;
   for (let i = 2; i < tokens.length; i += 1) {
     if (tokens[i] === "--b64" && i + 1 < tokens.length) {
@@ -361,7 +386,7 @@ function tryUnwrapCliFilterCommand(tokens) {
   }
 }
 
-function checkCommandSafety(command, depth = 0) {
+function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
   // Layer 1: Static hard deny (runs on full raw command before anything else)
   for (const pattern of HARD_DENY_COMMAND_PATTERNS) {
     if (pattern.test(command)) {
@@ -375,15 +400,15 @@ function checkCommandSafety(command, depth = 0) {
     return { decision: "deny", reason: "Blocked by agy-fixpack Layer-1 sensitive-file command policy." };
   }
 
-  // Unwrap our exact cli-filter.mjs wrapper (including Windows `; exit $LASTEXITCODE`) before `$` shell-expansion rejection
+  // Unwrap our exact verified cli-filter.mjs wrapper (including Windows `; exit $LASTEXITCODE`) before `$` shell-expansion rejection
   if (depth === 0) {
     const wrappedMatch = command.match(
-      /^\s*node\s+(?:"[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+--cap-bytes\s+\d+\s+--b64\s+(b:[A-Za-z0-9_-]+)(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
+      /^\s*(?:node|node\.exe)\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+--cap-bytes\s+\d+\s+--b64\s+(b:[A-Za-z0-9_-]+)(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
     );
-    if (wrappedMatch) {
-      const decoded = decodeBase64UrlCommand(wrappedMatch[1]);
+    if (wrappedMatch && isVerifiedCliFilterScript(wrappedMatch[1], cwd)) {
+      const decoded = decodeBase64UrlCommand(wrappedMatch[2]);
       if (decoded !== null) {
-        return checkCommandSafety(decoded, depth + 1);
+        return checkCommandSafety(decoded, depth + 1, cwd);
       }
     }
   }
@@ -417,11 +442,11 @@ function checkCommandSafety(command, depth = 0) {
       break;
     }
 
-    // If wrapped by `cli-filter.mjs --b64 b:...`, inspect the true inner command
+    // If wrapped by verified `cli-filter.mjs --b64 b:...`, inspect the true inner command
     if (depth < 2) {
-      const unwrapped = tryUnwrapCliFilterCommand(tokens);
+      const unwrapped = tryUnwrapCliFilterCommand(tokens, cwd);
       if (unwrapped !== null) {
-        const innerRes = checkCommandSafety(unwrapped, depth + 1);
+        const innerRes = checkCommandSafety(unwrapped, depth + 1, cwd);
         if (innerRes.decision !== "allow") return innerRes;
         continue;
       }
@@ -552,12 +577,17 @@ function canonicalDir(dirPath) {
   return abs;
 }
 
+function resolvePluginDir(stateDir) {
+  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+}
+
 function isManagedHandoffFile(targetPath, cwd, stateDir) {
   if (!targetPath || !stateDir) return false;
   try {
     const absTarget = normalizeCandidatePath(targetPath, cwd);
     const candidateDirs = [
-      canonicalDir(join(stateDir, "agy-fixpack", "handoffs")),
+      canonicalDir(join(resolvePluginDir(stateDir), "handoffs")),
       canonicalDir(join(stateDir, "agy-next", "handoffs")),
     ];
     for (const handoffsDir of candidateDirs) {
@@ -647,7 +677,7 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
     : null;
 
   if (command !== null) {
-    const res = checkCommandSafety(command);
+    const res = checkCommandSafety(command, 0, primaryCwd);
     if (res.decision === "deny") {
       return { decision: "deny", reason: res.reason };
     }

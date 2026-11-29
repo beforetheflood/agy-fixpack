@@ -339,21 +339,35 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(evaluateToolUse({ toolCall: { name: "run_command", args: { CommandLine: "git tag -l" } }, cwd: "/repo" }).decision).toBe("allow");
     expect(evaluateToolUse({ toolCall: { name: "run_command", args: { CommandLine: "git tag v1.0.0" } }, cwd: "/repo" }).decision).toBe("ask");
 
+    const managedFilter = join(HOOKS_DIR, "cli-filter.mjs");
     expect(
       evaluateToolUse({
-        toolCall: { name: "run_command", args: { CommandLine: `node "/hooks/cli-filter.mjs" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("bun test")}` } },
+        toolCall: { name: "run_command", args: { CommandLine: `node "${managedFilter}" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("bun test")}` } },
         cwd: "/repo",
       }).decision,
     ).toBe("allow");
     expect(
       evaluateToolUse({
-        toolCall: { name: "run_command", args: { CommandLine: `node "/hooks/cli-filter.mjs" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("npm run deploy")}` } },
+        toolCall: { name: "run_command", args: { CommandLine: `node "${managedFilter}" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("npm run deploy")}` } },
+        cwd: "/repo",
+      }).decision,
+    ).toBe("ask");
+    // Unverified/spoofed cli-filter.mjs paths MUST NOT be unwrapped -> escalate to native `ask`
+    expect(
+      evaluateToolUse({
+        toolCall: { name: "run_command", args: { CommandLine: `node "/hooks/cli-filter.mjs" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("bun test")}` } },
         cwd: "/repo",
       }).decision,
     ).toBe("ask");
     expect(
       evaluateToolUse({
-        toolCall: { name: "run_command", args: { CommandLine: `node "/hooks/cli-filter.mjs" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("rm -rf /")}` } },
+        toolCall: { name: "run_command", args: { CommandLine: `node "./cli-filter.mjs" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("bun test")}; exit $LASTEXITCODE` } },
+        cwd: "/repo",
+      }).decision,
+    ).toBe("ask");
+    expect(
+      evaluateToolUse({
+        toolCall: { name: "run_command", args: { CommandLine: `node "${managedFilter}" --cap-bytes 7900 --b64 ${encodeBase64UrlCommand("rm -rf /")}` } },
         cwd: "/repo",
       }).decision,
     ).toBe("deny");

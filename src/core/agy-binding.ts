@@ -1,9 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { AgyStore, HerdrPane, HookInstallStatus, ModuleBChoice, ModuleDChoice } from "../shared/types.ts";
-import { getAgyFixpackState, isAgyFixpackServerInitialized } from "./state.ts";
+import { getAgyFixpackState, isAgyFixpackServerInitialized, resolveAgyFixpackPluginDir } from "./state.ts";
 
 export interface SessionStartBindingRecord {
   version: number;
@@ -37,7 +38,7 @@ export interface StatusLineInstallStatus {
 
 export function agyBindingDir(stateDir?: string): string {
   if (process.env["AGY_FIXPACK_BINDING_DIR"]) return process.env["AGY_FIXPACK_BINDING_DIR"];
-  return join(stateDir ?? getAgyFixpackState().stateDir, "agy-fixpack", "bindings");
+  return join(resolveAgyFixpackPluginDir(stateDir ?? getAgyFixpackState().stateDir), "bindings");
 }
 
 export function pluginHooksDir(): string {
@@ -203,8 +204,7 @@ function canonicalJson(val: unknown): string {
 
 function rawBackupPath(stateDir: string | undefined, kind: "hooks" | "settings"): string | null {
   if (!stateDir) return null;
-  const base = stateDir.endsWith("agy-fixpack") ? stateDir : join(stateDir, "agy-fixpack");
-  return join(base, "backups", `${kind}.orig.raw`);
+  return join(resolveAgyFixpackPluginDir(stateDir), "backups", `${kind}.orig.raw`);
 }
 
 function snapshotOriginalFileOnce(filePath: string, stateDir: string | undefined, kind: "hooks" | "settings"): void {
@@ -290,6 +290,7 @@ export interface InstallHooksOptions {
   stopGuard?: boolean;
   warnTokens?: number;
   hardLimitTokens?: number;
+  headlessCompaction?: boolean;
 }
 
 /**
@@ -298,12 +299,42 @@ export interface InstallHooksOptions {
  * - On Windows: escapes `%` as `%%` inside double quotes and strips embedded quotes/newlines.
  * - On POSIX: single-quotes with `'\''`.
  */
+function tryWindowsShortPath(absPath: string): string | null {
+  if (process.platform !== "win32" || !existsSync(absPath)) return null;
+  try {
+    const res = spawnSync("cmd.exe", ["/c", `for %I in ("${absPath}") do @echo %~sI`], {
+      encoding: "utf8",
+      timeout: 1500,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const out = (res.stdout ?? "").trim();
+    if (res.status === 0 && out && !/[\s"&|<>^()%!;,=']/.test(out) && !out.endsWith("\\") && existsSync(out)) {
+      return out;
+    }
+  } catch {
+    // 8.3 short paths may be disabled on some NTFS volumes
+  }
+  return null;
+}
+
 export function quoteShellArg(rawValue: string): string {
   const normalized = rawValue.replace(/[\r\n"]/g, "").replace(/[\\/]+$/, (m, offset, str) => {
     // Preserve drive root like `C:\` or POSIX `/`
     return offset === 0 || (offset === 2 && /^[A-Za-z]:/.test(str)) ? m[0]! : "";
   });
   if (process.platform === "win32") {
+    // Go's `exec.Command("cmd.exe", "/c", command)` (used by agy's statusline_runner on Windows)
+    // escapes embedded double-quotes as `\"`, which cmd.exe passes literally to `node` causing MODULE_NOT_FOUND.
+    // Leaving simple paths without spaces or cmd metacharacters unquoted works identically in cmd.exe, PowerShell, and sh.
+    if (normalized.length > 0 && !/[\s"&|<>^()%!;,=']/.test(normalized) && !normalized.endsWith("\\")) {
+      return normalized;
+    }
+    if (/\s/.test(normalized)) {
+      const shortPath = tryWindowsShortPath(normalized);
+      if (shortPath) return shortPath;
+    }
     // Avoid trailing `\"` CRT escape bug for Windows drive roots like `C:\` -> `"C:\\"`
     const safeWin = normalized.endsWith("\\") ? `${normalized}\\` : normalized;
     return `"${safeWin.replace(/%/g, "%%")}"`;
@@ -343,15 +374,17 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
     };
   }
 
-  if (opts.subagentGuard !== false) {
+  const needPreInvocation = opts.subagentGuard !== false || opts.headlessCompaction === true;
+  if (needPreInvocation) {
     const script = join(hooksDir, "agy-subagent-guard.mjs");
     const warn = opts.warnTokens ?? 340_000;
     const hard = opts.hardLimitTokens ?? 400_000;
+    const guardFlag = opts.subagentGuard === false ? " --subagent-guard off" : "";
     config["agy-fixpack-subagent-guard"] = {
       PreInvocation: [
         {
           type: "command",
-          command: `node ${quoteShellArg(script)} --warn ${warn} --hard-limit ${hard} --state-dir ${quoteShellArg(stateDir)}`,
+          command: `node ${quoteShellArg(script)} --warn ${warn} --hard-limit ${hard} --state-dir ${quoteShellArg(stateDir)}${guardFlag}`,
           timeout: 5,
         },
       ],
@@ -556,17 +589,19 @@ export function uninstallAgyFixpackStatusLine(opts: {
   }
   const settings = readHooksJsonStrict(settingsFilePath);
 
+  // Never overwrite or remove a statusLine that is no longer managed by agy-fixpack
+  // (e.g. if the user replaced it with their own custom statusLine after installation).
+  if (!isManagedStatusLineValue(settings["statusLine"])) {
+    return { status: getStatusLineInstallStatus(home), restored: false, removed: false };
+  }
+
   if (opts.hadPrevious && opts.previousValue !== undefined) {
     settings["statusLine"] = opts.previousValue;
     writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
     return { status: getStatusLineInstallStatus(home), restored: true, removed: false };
   }
 
-  if (isManagedStatusLineValue(settings["statusLine"])) {
-    delete settings["statusLine"];
-    writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
-    return { status: getStatusLineInstallStatus(home), restored: false, removed: true };
-  }
-
-  return { status: getStatusLineInstallStatus(home), restored: false, removed: false };
+  delete settings["statusLine"];
+  writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
+  return { status: getStatusLineInstallStatus(home), restored: false, removed: true };
 }

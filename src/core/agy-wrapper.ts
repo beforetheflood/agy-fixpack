@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   clampContextCap,
   type AgyFixpackConfig,
+  type InstalledManifest,
 } from "../shared/types.ts";
 import { extractCompactionBundleAsync } from "./compaction/extractor.ts";
 import { generatePrecomputedHandoff } from "./compaction/summarizer.ts";
@@ -521,11 +522,19 @@ export function defaultEnsureBackgroundDaemon(
   const entry = join(repoRoot, "bin", "agy-fixpack.ts");
   if (!existsSync(entry)) return false;
 
+  let logFd: number | null = null;
+  try {
+    mkdirSync(pluginDir, { recursive: true });
+    logFd = openSync(join(pluginDir, "daemon.log"), "a");
+  } catch {
+    logFd = null;
+  }
+
   try {
     const proc = Bun.spawn([process.execPath, "run", entry, "daemon", "--state-dir", stateDir], {
       stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
+      stdout: logFd !== null ? logFd : "ignore",
+      stderr: logFd !== null ? logFd : "ignore",
       env: cleanEnv(env),
       detached: true,
     } as Parameters<typeof Bun.spawn>[1]);
@@ -533,6 +542,48 @@ export function defaultEnsureBackgroundDaemon(
     return true;
   } catch {
     return false;
+  } finally {
+    if (logFd !== null) {
+      try { closeSync(logFd); } catch {}
+    }
+  }
+}
+
+function isHeadlessCompactionEnabled(pluginDir: string, config: AgyFixpackConfig): boolean {
+  if (!config.autoCompact) return false;
+  const manifestPath = join(pluginDir, "installed-manifest.json");
+  if (existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Partial<InstalledManifest>;
+      if (typeof parsed.selections?.moduleA?.contextCompaction400k === "boolean") {
+        return parsed.selections.moduleA.contextCompaction400k;
+      }
+    } catch {
+      // fall back to config.autoCompact
+    }
+  }
+  return true;
+}
+
+function parseObservedSessionFile(filePath: string): {
+  sessionId: string | null;
+  transcriptPath: string | null;
+} | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const sessionId =
+      (typeof raw["sessionId"] === "string" && raw["sessionId"].trim()) ||
+      (typeof raw["conversationId"] === "string" && raw["conversationId"].trim()) ||
+      (typeof raw["conversation_id"] === "string" && raw["conversation_id"].trim()) ||
+      null;
+    const transcriptPath =
+      (typeof raw["transcriptPath"] === "string" && raw["transcriptPath"].trim()) ||
+      (typeof raw["transcript_path"] === "string" && raw["transcript_path"].trim()) ||
+      null;
+    return sessionId ? { sessionId, transcriptPath } : null;
+  } catch {
+    return null;
   }
 }
 
@@ -680,14 +731,6 @@ export async function runAgyWrapper(
   }
 
   // Path 4: Headless `-p` / `--print` / `--prompt` outer-loop compaction relay (NO `herdr`!)
-  const maxGens = deps.maxGenerations ?? MAX_HEADLESS_GENERATIONS;
-  const contextCap = clampContextCap(config.contextCap);
-  const warnTokens = Math.max(50_000, contextCap - config.precomputeLead);
-  const sentinelDir = join(pluginDir, "headless-sentinels");
-  const handoffDir = join(pluginDir, "handoffs");
-  mkdirSync(sentinelDir, { recursive: true });
-  mkdirSync(handoffDir, { recursive: true });
-
   let logicalConversationId = classification.conversationId;
   let currentArgs = [...argv];
   if (logicalConversationId) {
@@ -697,37 +740,63 @@ export async function runAgyWrapper(
     }
   }
 
+  // If compaction is disabled, run real `agy` directly WITHOUT setting headless cap-stop sentinel env vars
+  if (!isHeadlessCompactionEnabled(pluginDir, config)) {
+    const cleanChildEnv: Record<string, string | undefined> = { ...bypassEnv };
+    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_CAP"];
+    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_WARN"];
+    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_SENTINEL"];
+    delete cleanChildEnv["AGY_FIXPACK_SESSION_FILE"];
+    const res = await spawnInherit([realAgy, ...currentArgs], { cwd, env: cleanChildEnv });
+    return res.exitCode;
+  }
+
+  const maxGens = deps.maxGenerations ?? MAX_HEADLESS_GENERATIONS;
+  const contextCap = clampContextCap(config.contextCap);
+  const warnTokens = Math.max(50_000, contextCap - config.precomputeLead);
+  const sentinelDir = join(pluginDir, "headless-sentinels");
+  const handoffDir = join(pluginDir, "handoffs");
+  mkdirSync(sentinelDir, { recursive: true });
+  mkdirSync(handoffDir, { recursive: true });
+
   const originalObjective = classification.headlessPrompt ?? "Continue the task from the handoff.";
   let lastExitCode = 0;
 
   for (let gen = 1; gen <= maxGens; gen += 1) {
-    const sentinelFile = join(sentinelDir, `cap-${process.pid}-${gen}-${randomBytes(4).toString("hex")}.json`);
+    const nonce = `${process.pid}-${gen}-${randomBytes(4).toString("hex")}`;
+    const sentinelFile = join(sentinelDir, `cap-${nonce}.json`);
+    const sessionFile = join(sentinelDir, `session-${nonce}.json`);
     try { rmSync(sentinelFile, { force: true }); } catch {}
+    try { rmSync(sessionFile, { force: true }); } catch {}
 
     const childEnv: Record<string, string | undefined> = {
       ...bypassEnv,
       AGY_FIXPACK_HEADLESS_CAP: String(contextCap),
       AGY_FIXPACK_HEADLESS_WARN: String(warnTokens),
       AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile,
+      AGY_FIXPACK_SESSION_FILE: sessionFile,
     };
 
     const res = await spawnInherit([realAgy, ...currentArgs], { cwd, env: childEnv });
     lastExitCode = res.exitCode;
 
     const sentinel = parseSentinelFile(sentinelFile);
+    const observedSession = parseObservedSessionFile(sessionFile);
     try { rmSync(sentinelFile, { force: true }); } catch {}
+    try { rmSync(sessionFile, { force: true }); } catch {}
 
-    if (!sentinel) {
-      // Normal completion (did not hit cap sentinel)
-      return lastExitCode;
+    const activeSessionId = sentinel?.sessionId ?? observedSession?.sessionId ?? null;
+    if (activeSessionId) {
+      if (!logicalConversationId) {
+        logicalConversationId = activeSessionId;
+      } else if (logicalConversationId !== activeSessionId) {
+        recordConversationMapping(pluginDir, logicalConversationId, activeSessionId, nowFn());
+      }
     }
 
-    if (sentinel.sessionId) {
-      if (!logicalConversationId) {
-        logicalConversationId = sentinel.sessionId;
-      } else if (logicalConversationId !== sentinel.sessionId) {
-        recordConversationMapping(pluginDir, logicalConversationId, sentinel.sessionId, nowFn());
-      }
+    if (!sentinel) {
+      // Normal completion (did not hit cap sentinel); any new physical session ID has already been recorded above!
+      return lastExitCode;
     }
 
     if (gen >= maxGens || !sentinel.transcriptPath || !existsSync(sentinel.transcriptPath)) {

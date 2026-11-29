@@ -16,7 +16,7 @@ import {
 } from "../core/agy-binding.ts";
 import { getAgyShimStatus, type AgyShimStatus } from "../core/shim-manager.ts";
 import { getAgyFixpackState } from "../core/state.ts";
-import type { HookInstallStatus, InstalledManifest, StatusLinePreset } from "../shared/types.ts";
+import type { HookInstallStatus, InstalledManifest, SafetyAlert, StatusLinePreset } from "../shared/types.ts";
 import { detectCliLang, tr, type CliLang } from "./i18n.ts";
 import { readInstalledManifest } from "./installer.ts";
 
@@ -102,6 +102,12 @@ export interface DoctorReport {
     findings: VolatileTaintFinding[];
   };
   cacheHistogram: CacheSurvivalHistogram;
+  safetyAlerts: {
+    count: number;
+    recent: SafetyAlert[];
+    alertsLogPath: string;
+    daemonLogPath: string;
+  };
 }
 
 export interface DoctorOptions {
@@ -719,7 +725,9 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
 
   const hooks = getHookInstallStatus(home);
   const manifestRaw = readInstalledManifest(stateDir);
-  const cfg = getAgyFixpackState(stateDir).getConfig();
+  const store = getAgyFixpackState(stateDir);
+  const cfg = store.getConfig();
+  const persistedAlerts = store.getAllAlerts();
   const slStatus = getStatusLineInstallStatus(home);
   const shimRaw = getAgyShimStatus({
     home,
@@ -769,6 +777,12 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
     prefixBudget,
     volatileHookTaint,
     cacheHistogram,
+    safetyAlerts: {
+      count: persistedAlerts.length,
+      recent: persistedAlerts.slice(-10),
+      alertsLogPath: join(store.pluginDir, "alerts.jsonl"),
+      daemonLogPath: join(store.pluginDir, "daemon.log"),
+    },
   };
 }
 
@@ -861,6 +875,24 @@ export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): 
   for (const b of report.cacheHistogram.buckets) {
     const rate = b.survivalRatePct !== null ? `${b.survivalRatePct}%` : "n/a";
     lines.push(`    * ${b.bucket.padEnd(8)} : ${String(b.survived).padStart(4)} / ${String(b.transitions).padStart(4)} (${rate})`);
+  }
+
+  lines.push(tr(lang, "\n[6] Persisted Safety Alerts & Background Daemon Log", "\n[6] 持久化安全告警记录与后台守护日志"));
+  lines.push(`  - ${tr(lang, "Alerts log", "告警日志")} : ${report.safetyAlerts.alertsLogPath}`);
+  lines.push(`  - ${tr(lang, "Daemon log", "守护日志")} : ${report.safetyAlerts.daemonLogPath}`);
+  if (report.safetyAlerts.count === 0) {
+    lines.push(tr(lang, "  - OK: 0 persisted safety alerts recorded.", "  - 正常: 暂无持久化安全告警记录。"));
+  } else {
+    lines.push(
+      tr(
+        lang,
+        `  - WARN: ${report.safetyAlerts.count} persisted safety alert(s) (showing latest ${report.safetyAlerts.recent.length}):`,
+        `  - 警告: 共记录 ${report.safetyAlerts.count} 条持久化安全告警 (显示最近 ${report.safetyAlerts.recent.length} 条):`,
+      ),
+    );
+    for (const alert of report.safetyAlerts.recent) {
+      lines.push(`    * [${alert.severity.toUpperCase()}] ${alert.detectedAt} (${alert.kind}): ${alert.message}`);
+    }
   }
 
   return lines.join("\n");

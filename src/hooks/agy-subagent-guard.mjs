@@ -42,6 +42,7 @@ const DEFAULT_STRIKE_LIMIT = parseNumArg(
   "--strike-limit",
   Number(process.env.AGY_FIXPACK_FAILURE_STRIKE_LIMIT || process.env.AGY_NEXT_FAILURE_STRIKE_LIMIT || 3),
 );
+const DEFAULT_SUBAGENT_GUARD = parseStrArg("--subagent-guard", "on").toLowerCase() !== "off";
 const TAIL_BYTES = 64 * 1024;
 const HEAD_BYTES = 8 * 1024;
 const AUDIT_TAIL_BYTES = 16 * 1024;
@@ -169,15 +170,20 @@ function warnMarkerPath(conversationId) {
   return join(dir, `${String(conversationId).replace(/[^a-zA-Z0-9._-]/g, "_")}.warned`);
 }
 
+function resolvePluginDir(stateDir) {
+  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+}
+
 function strikeMarkerPath(conversationId, stateDir) {
-  const dir = stateDir ? join(stateDir, "agy-fixpack", "strike-warned") : join(tmpdir(), "agy-fixpack-strike-warned");
+  const dir = stateDir ? join(resolvePluginDir(stateDir), "strike-warned") : join(tmpdir(), "agy-fixpack-strike-warned");
   mkdirSync(dir, { recursive: true });
   return join(dir, `${String(conversationId).replace(/[^a-zA-Z0-9._-]/g, "_")}.strike`);
 }
 
 export function checkFailureLedgerStrike(stateDir, conversationId, strikeLimit = DEFAULT_STRIKE_LIMIT) {
   if (!stateDir || !conversationId || strikeLimit <= 0) return { struck: false, tool: null, count: 0, lastTs: null };
-  const auditFile = join(stateDir, "agy-fixpack", "tool-audit.jsonl");
+  const auditFile = join(resolvePluginDir(stateDir), "tool-audit.jsonl");
   if (!existsSync(auditFile)) return { struck: false, tool: null, count: 0, lastTs: null };
   let fd;
   try {
@@ -249,10 +255,23 @@ export function evaluateSubagentBudget(payload, options = {}) {
   const hardLimitTokens = options.hardLimitTokens ?? DEFAULT_HARD_LIMIT;
   const stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
   const strikeLimit = options.strikeLimit ?? DEFAULT_STRIKE_LIMIT;
-  const convId = payload?.conversationId || payload?.conversation_id || null;
+  const subagentGuardEnabled = options.subagentGuard ?? DEFAULT_SUBAGENT_GUARD;
+  const convId = payload?.conversationId || payload?.conversation_id || payload?.sessionId || payload?.session_id || null;
   const transcriptPath = resolveTranscript(payload);
 
   if (!isSubagentPayload(payload, transcriptPath)) {
+    // Record physical sessionId for headless `-p` wrapper when AGY_FIXPACK_SESSION_FILE is provided,
+    // so clean Gen #2+ completions (that do not hit cap) still update conversation-map.json.
+    const sessionFile = String(options.headlessSessionFile ?? process.env.AGY_FIXPACK_SESSION_FILE ?? "").trim();
+    if (sessionFile && convId) {
+      writeSentinelAtomic(sessionFile, {
+        sessionId: convId,
+        transcriptPath,
+        cwd: payload?.cwd || process.cwd(),
+        updatedAt: Date.now(),
+      });
+    }
+
     // Opt-in headless `-p` cap-stop ONLY when AGY_FIXPACK_HEADLESS_SENTINEL and AGY_FIXPACK_HEADLESS_CAP are explicitly set.
     // Interactive main sessions (without these env vars) remain completely untouched!
     const headlessSentinel = String(options.headlessSentinel ?? process.env.AGY_FIXPACK_HEADLESS_SENTINEL ?? "").trim();
@@ -315,7 +334,7 @@ export function evaluateSubagentBudget(payload, options = {}) {
     }
 
     // Optional lightweight 3-strike failure-ledger advisory for main sessions when stateDir + conversationId are present
-    if (stateDir && convId && options.failureLedger !== false) {
+    if (subagentGuardEnabled && stateDir && convId && options.failureLedger !== false) {
       const strike = checkFailureLedgerStrike(stateDir, convId, strikeLimit);
       if (strike.struck) {
         const markerKey = `${strike.tool}:${strike.lastTs ?? strike.count}`;
@@ -340,6 +359,10 @@ export function evaluateSubagentBudget(payload, options = {}) {
         };
       }
     }
+    return {};
+  }
+
+  if (!subagentGuardEnabled) {
     return {};
   }
 

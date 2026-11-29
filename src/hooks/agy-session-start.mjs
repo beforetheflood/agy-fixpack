@@ -43,14 +43,19 @@ function readStdin() {
   });
 }
 
+function resolvePluginDir(stateDir) {
+  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+}
+
 function defaultBindingDir() {
   const fromArg = parseArg("--binding-dir");
   if (fromArg) return fromArg;
   if (process.env.AGY_FIXPACK_BINDING_DIR) return process.env.AGY_FIXPACK_BINDING_DIR;
   if (process.env.AGY_NEXT_BINDING_DIR) return process.env.AGY_NEXT_BINDING_DIR;
-  if (process.env.AGY_FIXPACK_STATE_DIR) return join(process.env.AGY_FIXPACK_STATE_DIR, "agy-fixpack", "bindings");
-  if (process.env.OVIS_STATE_DIR) return join(process.env.OVIS_STATE_DIR, "agy-fixpack", "bindings");
-  return join(homedir(), ".local", "state", "agy-fixpack", "agy-fixpack", "bindings");
+  if (process.env.AGY_FIXPACK_STATE_DIR) return join(resolvePluginDir(process.env.AGY_FIXPACK_STATE_DIR), "bindings");
+  if (process.env.OVIS_STATE_DIR) return join(resolvePluginDir(process.env.OVIS_STATE_DIR), "bindings");
+  return join(homedir(), ".local", "state", "agy-fixpack", "bindings");
 }
 
 function extractString(obj, keys) {
@@ -145,6 +150,23 @@ async function main() {
   }
 
   const record = buildBindingRecord(payload);
+  // If launched by Tier-2 headless relay with AGY_FIXPACK_SESSION_FILE, record the active physical sessionId
+  const sessionOut = process.env.AGY_FIXPACK_SESSION_FILE;
+  if (record && sessionOut && sessionOut.trim()) {
+    const target = sessionOut.trim();
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(
+        tmp,
+        JSON.stringify({ conversationId: record.sessionId, transcriptPath: record.transcriptPath, updatedAt: record.updatedAt }) + "\n",
+        "utf8",
+      );
+      renameSync(tmp, target);
+    } catch {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  }
   if (record && record.paneId) {
     const dir = defaultBindingDir();
     const file = `pane-${record.paneId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;

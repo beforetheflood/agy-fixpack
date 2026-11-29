@@ -209,9 +209,14 @@ function computeGitDirtyAndFingerprint(cwd) {
   }
 }
 
+function resolvePluginDir(stateDir) {
+  const clean = String(stateDir).replace(/[\\/]+$/, "");
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+}
+
 function stopStateFilePath(stateDir, conversationId) {
   const safeId = String(conversationId).replace(/[^a-zA-Z0-9._-]/g, "_");
-  return join(stateDir, "agy-fixpack", "stop-state", `${safeId}.json`);
+  return join(resolvePluginDir(stateDir), "stop-state", `${safeId}.json`);
 }
 
 function readStopState(stateDir, conversationId) {
@@ -254,7 +259,7 @@ function writeStopState(stateDir, conversationId, state) {
  */
 export function checkFailureLedger(stateDir, conversationId, strikeLimit = DEFAULT_FAILURE_STRIKE_LIMIT) {
   if (!stateDir || !conversationId || strikeLimit <= 0) return { struck: false, tool: null, count: 0 };
-  const auditFile = join(stateDir, "agy-fixpack", "tool-audit.jsonl");
+  const auditFile = join(resolvePluginDir(stateDir), "tool-audit.jsonl");
   if (!existsSync(auditFile)) return { struck: false, tool: null, count: 0 };
   let fd;
   try {

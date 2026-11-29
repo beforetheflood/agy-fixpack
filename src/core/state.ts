@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -32,8 +32,10 @@ export interface CloudSafetyState {
 
 interface PersistedState {
   version: 1;
-  config: AgyFixpackConfig;
+  /** Legacy read-only fallback; authoritative user config lives exclusively in `config.json`. */
+  config?: Partial<AgyFixpackConfig>;
   safetyLogOffsets?: Record<string, SafetyLogOffsetState>;
+  alerts?: Record<string, SafetyAlert[]>;
   panes: Record<
     string,
     {
@@ -70,8 +72,13 @@ export function defaultAgyFixpackStateDir(home: string = homedir()): string {
   return join(home, ".local", "state", "agy-fixpack");
 }
 
+export function resolveAgyFixpackPluginDir(stateDir: string): string {
+  const clean = stateDir.replace(/[\\/]+$/, "");
+  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+}
+
 function resolvePluginDir(stateDir: string): string {
-  return basename(stateDir) === "agy-fixpack" ? stateDir : join(stateDir, "agy-fixpack");
+  return resolveAgyFixpackPluginDir(stateDir);
 }
 
 const VALID_STATUSLINE_PRESETS = new Set<StatusLinePreset>(["compact", "balanced", "full"]);
@@ -237,8 +244,11 @@ export class AgyFixpackState {
   readonly stateDir: string;
   readonly pluginDir: string;
   readonly stateFile: string;
+  readonly configFile: string;
+  readonly alertsLogFile: string;
   readonly persist: boolean;
   private dirty = false;
+  private lastConfigStatSig = "";
   private config: AgyFixpackConfig;
   private panes = new Map<string, AgyFixpackPaneRuntime>();
   private precomputed = new Map<string, PrecomputedHandoff>();
@@ -261,74 +271,134 @@ export class AgyFixpackState {
     this.stateDir = stateDir;
     this.pluginDir = resolvePluginDir(stateDir);
     this.stateFile = join(this.pluginDir, "state.json");
+    this.configFile = join(this.pluginDir, "config.json");
+    this.alertsLogFile = join(this.pluginDir, "alerts.jsonl");
     this.persist = options?.persist ?? true;
     this.config = structuredClone(DEFAULT_AGY_FIXPACK_CONFIG);
     if (this.persist) this.load();
   }
 
-  private load(): void {
-    if (!existsSync(this.stateFile)) return;
+  /**
+   * Reloads user configuration strictly from `config.json` when modified on disk.
+   * Ensures a running daemon always honors live CLI config changes and never overwrites them.
+   */
+  reloadConfigFromDisk(force = false): boolean {
+    if (!this.persist) return false;
+    if (!existsSync(this.configFile)) return false;
     try {
-      const parsed = JSON.parse(readFileSync(this.stateFile, "utf8")) as Partial<PersistedState>;
-      this.config = mergeConfig(parsed.config);
-      if (parsed.safetyLogOffsets && typeof parsed.safetyLogOffsets === "object") {
-        for (const [filePath, entry] of Object.entries(parsed.safetyLogOffsets)) {
-          if (
-            entry &&
-            typeof entry.offset === "number" &&
-            Number.isFinite(entry.offset) &&
-            entry.offset >= 0
-          ) {
-            this.safetyLogOffsets.set(filePath, {
-              offset: Math.floor(entry.offset),
-              dev: typeof entry.dev === "number" ? entry.dev : 0,
-              ino: typeof entry.ino === "number" ? entry.ino : 0,
-              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
-            });
-          }
-        }
-      }
-      if (parsed.panes && typeof parsed.panes === "object") {
-        for (const [paneId, saved] of Object.entries(parsed.panes)) {
-          const runtime = this.ensurePane(paneId);
-          runtime.generation = typeof saved.generation === "number" && saved.generation >= 1 ? saved.generation : 1;
-          runtime.segments = Array.isArray(saved.segments) ? saved.segments : [];
-          runtime.keepalive.enabledOverride =
-            typeof saved.keepaliveEnabledOverride === "boolean" ? saved.keepaliveEnabledOverride : null;
-          runtime.keepalive.pingsInCurrentIdle =
-            typeof saved.keepalivePingsInCurrentIdle === "number" ? saved.keepalivePingsInCurrentIdle : 0;
-          runtime.keepalive.idleSinceMs =
-            typeof saved.keepaliveIdleSinceMs === "number" ? saved.keepaliveIdleSinceMs : null;
-          runtime.keepalive.lastPingAtMs =
-            typeof saved.keepaliveLastPingAtMs === "number" ? saved.keepaliveLastPingAtMs : null;
-          runtime.keepalive.totalPings =
-            typeof saved.keepaliveTotalPings === "number" ? saved.keepaliveTotalPings : 0;
-          runtime.keepalive.currentIntervalSec =
-            typeof saved.keepaliveCurrentIntervalSec === "number" ? saved.keepaliveCurrentIntervalSec : null;
-          runtime.keepalive.downgradedTo120s = saved.keepaliveDowngradedTo120s === true;
-          runtime.keepalive.abortedByCold120s = saved.keepaliveAbortedByCold120s === true;
-          runtime.keepalive.lastPingCacheHitRate =
-            typeof saved.keepaliveLastPingCacheHitRate === "number" ? saved.keepaliveLastPingCacheHitRate : null;
-          runtime.keepalive.lastPingStepIndex =
-            typeof saved.keepaliveLastPingStepIndex === "number" ? saved.keepaliveLastPingStepIndex : null;
-          runtime.keepalive.prevPromptTokensBeforePing =
-            typeof saved.keepalivePrevPromptTokensBeforePing === "number" ? saved.keepalivePrevPromptTokensBeforePing : null;
-          runtime.keepalive.lastNonKeepaliveStepIndex =
-            typeof saved.keepaliveLastNonKeepaliveStepIndex === "number" ? saved.keepaliveLastNonKeepaliveStepIndex : null;
-          runtime.lastCompactedAtMs = typeof saved.lastCompactedAtMs === "number" ? saved.lastCompactedAtMs : null;
-          const lastSeg = runtime.segments.at(-1);
-          if (lastSeg) {
-            runtime.sessionId = lastSeg.sessionId;
-            runtime.transcriptPath = lastSeg.transcriptPath;
-          }
-        }
-      }
-      this.dirty = false;
+      const st = statSync(this.configFile);
+      const sig = `${st.mtimeMs}:${st.size}`;
+      if (!force && sig === this.lastConfigStatSig) return false;
+      const parsed = JSON.parse(readFileSync(this.configFile, "utf8")) as Partial<AgyFixpackConfig>;
+      this.config = mergeConfig(parsed);
+      this.lastConfigStatSig = sig;
+      return true;
     } catch {
-      // Corrupt state file starts fresh without crashing host or daemon.
+      return false;
     }
   }
 
+  private saveConfig(): void {
+    if (!this.persist) return;
+    const cfgTmp = `${this.configFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(this.pluginDir, { recursive: true });
+      writeFileSync(cfgTmp, JSON.stringify(this.config, null, 2) + "\n", "utf8");
+      renameSync(cfgTmp, this.configFile);
+      try {
+        const st = statSync(this.configFile);
+        this.lastConfigStatSig = `${st.mtimeMs}:${st.size}`;
+      } catch {
+        this.lastConfigStatSig = "";
+      }
+    } catch {
+      try { rmSync(cfgTmp, { force: true }); } catch {}
+    }
+  }
+
+  private load(): void {
+    let legacyConfig: Partial<AgyFixpackConfig> | undefined;
+    if (existsSync(this.stateFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.stateFile, "utf8")) as Partial<PersistedState>;
+        if (parsed.config && typeof parsed.config === "object") {
+          legacyConfig = parsed.config;
+        }
+        if (parsed.safetyLogOffsets && typeof parsed.safetyLogOffsets === "object") {
+          for (const [filePath, entry] of Object.entries(parsed.safetyLogOffsets)) {
+            if (
+              entry &&
+              typeof entry.offset === "number" &&
+              Number.isFinite(entry.offset) &&
+              entry.offset >= 0
+            ) {
+              this.safetyLogOffsets.set(filePath, {
+                offset: Math.floor(entry.offset),
+                dev: typeof entry.dev === "number" ? entry.dev : 0,
+                ino: typeof entry.ino === "number" ? entry.ino : 0,
+                updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
+              });
+            }
+          }
+        }
+        if (parsed.alerts && typeof parsed.alerts === "object") {
+          for (const [paneId, list] of Object.entries(parsed.alerts)) {
+            if (Array.isArray(list)) {
+              this.alerts.set(paneId, list.slice(-20));
+            }
+          }
+        }
+        if (parsed.panes && typeof parsed.panes === "object") {
+          for (const [paneId, saved] of Object.entries(parsed.panes)) {
+            const runtime = this.ensurePane(paneId);
+            runtime.generation = typeof saved.generation === "number" && saved.generation >= 1 ? saved.generation : 1;
+            runtime.segments = Array.isArray(saved.segments) ? saved.segments : [];
+            runtime.keepalive.enabledOverride =
+              typeof saved.keepaliveEnabledOverride === "boolean" ? saved.keepaliveEnabledOverride : null;
+            runtime.keepalive.pingsInCurrentIdle =
+              typeof saved.keepalivePingsInCurrentIdle === "number" ? saved.keepalivePingsInCurrentIdle : 0;
+            runtime.keepalive.idleSinceMs =
+              typeof saved.keepaliveIdleSinceMs === "number" ? saved.keepaliveIdleSinceMs : null;
+            runtime.keepalive.lastPingAtMs =
+              typeof saved.keepaliveLastPingAtMs === "number" ? saved.keepaliveLastPingAtMs : null;
+            runtime.keepalive.totalPings =
+              typeof saved.keepaliveTotalPings === "number" ? saved.keepaliveTotalPings : 0;
+            runtime.keepalive.currentIntervalSec =
+              typeof saved.keepaliveCurrentIntervalSec === "number" ? saved.keepaliveCurrentIntervalSec : null;
+            runtime.keepalive.downgradedTo120s = saved.keepaliveDowngradedTo120s === true;
+            runtime.keepalive.abortedByCold120s = saved.keepaliveAbortedByCold120s === true;
+            runtime.keepalive.lastPingCacheHitRate =
+              typeof saved.keepaliveLastPingCacheHitRate === "number" ? saved.keepaliveLastPingCacheHitRate : null;
+            runtime.keepalive.lastPingStepIndex =
+              typeof saved.keepaliveLastPingStepIndex === "number" ? saved.keepaliveLastPingStepIndex : null;
+            runtime.keepalive.prevPromptTokensBeforePing =
+              typeof saved.keepalivePrevPromptTokensBeforePing === "number" ? saved.keepalivePrevPromptTokensBeforePing : null;
+            runtime.keepalive.lastNonKeepaliveStepIndex =
+              typeof saved.keepaliveLastNonKeepaliveStepIndex === "number" ? saved.keepaliveLastNonKeepaliveStepIndex : null;
+            runtime.lastCompactedAtMs = typeof saved.lastCompactedAtMs === "number" ? saved.lastCompactedAtMs : null;
+            const lastSeg = runtime.segments.at(-1);
+            if (lastSeg) {
+              runtime.sessionId = lastSeg.sessionId;
+              runtime.transcriptPath = lastSeg.transcriptPath;
+            }
+          }
+        }
+        this.dirty = false;
+      } catch {
+        // Corrupt state file starts fresh without crashing host or daemon.
+      }
+    }
+
+    // Authoritative config lives in config.json; fall back to legacy state.json.config only if config.json is absent.
+    if (!this.reloadConfigFromDisk(true) && legacyConfig) {
+      this.config = mergeConfig(legacyConfig);
+    }
+  }
+
+  /**
+   * Persists ONLY runtime state (`panes`, `safetyLogOffsets`, `alerts`) to `state.json`.
+   * Strictly NEVER writes `config.json` so background daemons cannot overwrite user config changes.
+   */
   save(force = false): void {
     if (!this.persist) return;
     if (!this.dirty && !force) return;
@@ -362,23 +432,18 @@ export class AgyFixpackState {
       for (const [filePath, entry] of sortedOffsets) {
         safetyOffsetsObj[filePath] = entry;
       }
+      const alertsObj: Record<string, SafetyAlert[]> = {};
+      for (const [paneId, list] of this.alerts.entries()) {
+        if (list.length > 0) alertsObj[paneId] = list.slice(-20);
+      }
       const payload: PersistedState = {
         version: 1,
-        config: this.config,
         safetyLogOffsets: safetyOffsetsObj,
+        alerts: alertsObj,
         panes: panesObj,
       };
       writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
       renameSync(tmp, this.stateFile);
-      // Mirror current config to config.json atomically for lightweight Tier-1 hooks (e.g. statusline)
-      const cfgFile = join(this.pluginDir, "config.json");
-      const cfgTmp = `${cfgFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      try {
-        writeFileSync(cfgTmp, JSON.stringify(this.config, null, 2) + "\n", "utf8");
-        renameSync(cfgTmp, cfgFile);
-      } catch {
-        try { rmSync(cfgTmp, { force: true }); } catch {}
-      }
       this.dirty = false;
     } catch {
       try { rmSync(tmp, { force: true }); } catch {}
@@ -390,10 +455,12 @@ export class AgyFixpackState {
   }
 
   getConfig(): AgyFixpackConfig {
+    this.reloadConfigFromDisk();
     return structuredClone(this.config);
   }
 
   updateConfig(patch: Partial<AgyFixpackConfig>): AgyFixpackConfig {
+    this.reloadConfigFromDisk();
     const merged: Partial<AgyFixpackConfig> = {
       ...this.config,
       ...patch,
@@ -401,10 +468,10 @@ export class AgyFixpackState {
       keepalive: { ...this.config.keepalive, ...(patch.keepalive ?? {}) },
       subagent: { ...this.config.subagent, ...(patch.subagent ?? {}) },
       statusline: { ...this.config.statusline, ...(patch.statusline ?? {}) },
+      autoApproveJudge: { ...this.config.autoApproveJudge, ...(patch.autoApproveJudge ?? {}) },
     };
     this.config = mergeConfig(merged);
-    this.dirty = true;
-    this.save();
+    this.saveConfig();
     return this.getConfig();
   }
 
@@ -631,6 +698,21 @@ export class AgyFixpackState {
     const list = this.alerts.get(alert.paneId) ?? [];
     list.push(alert);
     this.alerts.set(alert.paneId, list.slice(-20));
+    this.dirty = true;
+    if (this.persist) {
+      this.save();
+      try {
+        mkdirSync(this.pluginDir, { recursive: true });
+        const line = JSON.stringify(alert) + "\n";
+        if (existsSync(this.alertsLogFile) && statSync(this.alertsLogFile).size > 1_048_576) {
+          writeFileSync(this.alertsLogFile, line, "utf8");
+        } else {
+          appendFileSync(this.alertsLogFile, line, "utf8");
+        }
+      } catch {
+        // non-fatal alert log write
+      }
+    }
   }
 
   getAlerts(paneId: string): SafetyAlert[] {
@@ -640,8 +722,18 @@ export class AgyFixpackState {
     return [...paneAlerts, ...globalAlerts];
   }
 
+  getAllAlerts(): SafetyAlert[] {
+    const out: SafetyAlert[] = [];
+    for (const list of this.alerts.values()) {
+      out.push(...list);
+    }
+    return out.sort((a, b) => a.detectedAt.localeCompare(b.detectedAt));
+  }
+
   clearAlerts(paneId: string): void {
     this.alerts.delete(paneId);
+    this.dirty = true;
+    if (this.persist) this.save();
   }
 }
 
@@ -649,7 +741,6 @@ export { AgyFixpackState as AgyFixpackStateStore };
 
 const registeredStores = new Map<string, AgyFixpackState>();
 let activeStateDir: string | null = null;
-let ephemeralFallbackStore: AgyFixpackState | null = null;
 
 export function initAgyFixpackState(stateDir: string): AgyFixpackState {
   const store = new AgyFixpackState(stateDir, { persist: true });
@@ -678,8 +769,7 @@ export function getAgyFixpackState(stateDir?: string): AgyFixpackState {
     const active = registeredStores.get(activeStateDir);
     if (active) return active;
   }
-  ephemeralFallbackStore ??= new AgyFixpackState(defaultAgyFixpackStateDir(), { persist: false });
-  return ephemeralFallbackStore;
+  return new AgyFixpackState(defaultAgyFixpackStateDir(), { persist: true });
 }
 
 export function isAgyFixpackServerInitialized(): boolean {

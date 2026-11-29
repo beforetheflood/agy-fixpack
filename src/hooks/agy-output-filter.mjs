@@ -3,7 +3,7 @@
 // for agy-fixpack. Zero MCP tools, zero Turn-0 schema bloat, zero SQLite dependency.
 
 import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   compressCliOutput,
@@ -125,7 +125,8 @@ export function appendAuditEntry(payload, stateDir = STATE_DIR) {
   if (!stateDir) return;
   if (!payload?.error && !payload?.toolCall?.name) return;
   try {
-    const logDir = join(stateDir, "agy-fixpack");
+    const clean = String(stateDir).replace(/[\\/]+$/, "");
+    const logDir = basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
     mkdirSync(logDir, { recursive: true });
     const auditFile = join(logDir, "tool-audit.jsonl");
     const rawError = typeof payload.error === "string" ? payload.error.trim().slice(0, 400) : null;

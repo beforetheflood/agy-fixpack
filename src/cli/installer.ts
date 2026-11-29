@@ -25,7 +25,7 @@ import {
   uninstallAgyFixpackStatusLine,
 } from "../core/agy-binding.ts";
 import { getAgyShimStatus, installAgyShim, uninstallAgyShim } from "../core/shim-manager.ts";
-import { getAgyFixpackState, type AgyFixpackState } from "../core/state.ts";
+import { getAgyFixpackState, resolveAgyFixpackPluginDir, type AgyFixpackState } from "../core/state.ts";
 import { checksumText, removeFencedBlock, renderManagedRulesContent, upsertFencedBlock } from "./rules-templates.ts";
 
 const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap", "agy-fast", "agy-dart"]);
@@ -121,7 +121,7 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
 
 export function manifestFilePath(stateDir?: string): string {
   const root = stateDir ?? getAgyFixpackState().stateDir;
-  return join(root, "agy-fixpack", "installed-manifest.json");
+  return join(resolveAgyFixpackPluginDir(root), "installed-manifest.json");
 }
 
 function legacyManifestFilePath(stateDir?: string): string {
@@ -311,6 +311,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     stateDir,
     sessionStart: sessionBinding,
     subagentGuard: normalizedSelections.moduleA.subagentBudgetGuard,
+    headlessCompaction: normalizedSelections.moduleA.contextCompaction400k,
     moduleB: normalizedSelections.moduleB,
     outputCapBytes,
     moduleD: normalizedSelections.moduleD,
@@ -477,13 +478,62 @@ export interface UninstallResult {
   statusLineRestored: boolean;
   statusLineRemoved: boolean;
   shimRemoved: boolean;
+  stoppedDaemonPid: number | null;
   removedManifest: boolean;
+}
+
+function stopRunningDaemonIfAny(stateDir: string): number | null {
+  const pluginDir = resolveAgyFixpackPluginDir(stateDir);
+  const pidFile = join(pluginDir, "daemon.pid");
+  if (!existsSync(pidFile)) return null;
+  let pid = 0;
+  try {
+    pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+  } catch {
+    pid = 0;
+  }
+  let stoppedPid: number | null = null;
+  if (Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid) {
+    try {
+      process.kill(pid, 0);
+      try {
+        process.kill(pid, "SIGTERM");
+        stoppedPid = pid;
+      } catch {
+        try {
+          process.kill(pid);
+          stoppedPid = pid;
+        } catch {
+          // already exited or permission denied
+        }
+      }
+    } catch {
+      // stale pidfile
+    }
+  }
+  try { rmSync(pidFile, { force: true }); } catch {}
+  return stoppedPid;
 }
 
 export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
   const home = opts.home ?? homedir();
-  const stateDir = opts.stateDir ?? opts.store?.stateDir ?? getAgyFixpackState().stateDir;
+  const store = opts.store ?? getAgyFixpackState(opts.stateDir);
+  const stateDir = opts.stateDir ?? store.stateDir;
   const manifest = readInstalledManifest(stateDir);
+
+  const stoppedDaemonPid = stopRunningDaemonIfAny(stateDir);
+
+  // Disable Tier-2 background runtime flags in config.json so any leftover or restarted loop stays quiescent
+  try {
+    const currentCfg = store.getConfig();
+    store.updateConfig({
+      autoCompact: false,
+      keepalive: { ...currentCfg.keepalive, enabled: false },
+      statusline: { ...currentCfg.statusline, enabled: false },
+    });
+  } catch {
+    // non-fatal if state dir is read-only
+  }
 
   const { removedKeys } = uninstallAgyFixpackHooks(home, stateDir);
 
@@ -549,6 +599,7 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
     statusLineRestored: slRes.restored,
     statusLineRemoved: slRes.removed,
     shimRemoved: shimRes.removed,
+    stoppedDaemonPid,
     removedManifest,
   };
 }

@@ -509,13 +509,31 @@ export async function executeCompactionForPane(
         }
         return resolveAgyStoreFromHook(p, { stateDir: store.stateDir })?.session ?? null;
       });
+    let rotatedSessionId: string | null = null;
     for (let attempt = 0; attempt < 6; attempt += 1) {
       await sleep(500);
       const latestSess = await resolveSess(pane).catch(() => null);
-      if (latestSess && latestSess !== oldSessionId) break;
+      if (latestSess && latestSess !== oldSessionId) {
+        rotatedSessionId = latestSess;
+        break;
+      }
     }
 
-    // Step 2: Inject compact single-line bootstrap instruction referencing the 4-layer handoff file
+    if (!rotatedSessionId) {
+      rt.lastError = `/clear was sent, but session did not rotate away from ${oldSessionId} within confirmation window. Handoff preserved at ${handoffFile}.`;
+      return {
+        ok: false,
+        paneId: pane.pane_id,
+        strategy: "clear-splice",
+        summarizerUsed,
+        usedPrecomputed,
+        tokensBefore,
+        handoffFile,
+        message: rt.lastError,
+      };
+    }
+
+    // Step 2: Inject compact single-line bootstrap instruction ONLY after confirming new session takeover
     const bootstrapLine = `[AGY-FIXPACK HANDOFF Gen #${rt.generation + 1}] Context was compacted at ${tokensBefore?.toLocaleString() ?? "cap"} tokens. Read "${handoffFile}" immediately with read_file to restore full L0-L3 working memory and continue seamlessly.`;
     await sendLine(pane.pane_id, bootstrapLine);
 
@@ -527,7 +545,7 @@ export async function executeCompactionForPane(
       usedPrecomputed,
       tokensBefore,
       handoffFile,
-      message: `Rotated agy session via /clear (${summarizerUsed}${usedPrecomputed ? ", precomputed" : ""}).`,
+      message: `Rotated agy session via /clear (${oldSessionId} -> ${rotatedSessionId}; ${summarizerUsed}${usedPrecomputed ? ", precomputed" : ""}).`,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

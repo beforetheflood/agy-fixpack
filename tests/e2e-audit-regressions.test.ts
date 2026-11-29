@@ -1,0 +1,625 @@
+import { describe, expect, it } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { agyHooksFilePath, agySettingsFilePath, installAgyFixpackHooks } from "../src/core/agy-binding.ts";
+import { runAgyWrapper, resolveMappedConversationId } from "../src/core/agy-wrapper.ts";
+import { executeCompactionForPane } from "../src/core/compaction/controller.ts";
+import { AgyFixpackState, defaultAgyFixpackStateDir } from "../src/core/state.ts";
+import { runDaemonTick } from "../src/cli/daemon.ts";
+import { formatDoctorReport, runDoctor } from "../src/cli/doctor.ts";
+import { applyModuleSelections, PRESET_SELECTIONS, uninstallAll } from "../src/cli/installer.ts";
+import {
+  applyTuiKey,
+  createTuiState,
+  displayWidth,
+  renderTuiScreen,
+  saveTuiState,
+  stripAnsi,
+  TUI_FIELDS,
+} from "../src/cli/setup-tui.ts";
+// @ts-expect-error zero-dep ESM hook
+import { encodeBase64UrlCommand } from "../src/hooks/cli-filter.mjs";
+// @ts-expect-error zero-dep ESM hook
+import { evaluateToolUse } from "../src/hooks/agy-auto-approve.mjs";
+// @ts-expect-error zero-dep ESM hook
+import { evaluateGreyZoneWithLlm, extractTrustedUserIntent } from "../src/hooks/agy-llm-judge.mjs";
+// @ts-expect-error zero-dep ESM hook
+import { evaluateSubagentBudget } from "../src/hooks/agy-subagent-guard.mjs";
+import type { HerdrBridge } from "../src/core/herdr-bridge.ts";
+import type { HerdrPane } from "../src/shared/types.ts";
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(TEST_DIR, "..");
+const CLI_ENTRY = join(REPO_ROOT, "bin", "agy-fixpack.ts");
+const HOOKS_DIR = join(REPO_ROOT, "src", "hooks");
+
+function runViaPlatformShell(command: string, stdin: string, env: Record<string, string | undefined>) {
+  if (process.platform === "win32") {
+    // Reproduces Go's `exec.Command("cmd.exe", "/c", command)` used by agy statusline_runner.go on Windows
+    return spawnSync("cmd.exe", ["/c", command], {
+      input: stdin,
+      encoding: "utf8",
+      env: env as NodeJS.ProcessEnv,
+      timeout: 10_000,
+    });
+  }
+  return spawnSync("sh", ["-c", command], {
+    input: stdin,
+    encoding: "utf8",
+    env: env as NodeJS.ProcessEnv,
+    timeout: 10_000,
+  });
+}
+
+describe("white-box audit & real shell E2E regressions (all 7 audit findings + Windows statusLine + TUI)", () => {
+  it("Audit #1a & #5 + Windows statusline_runner: default CLI (NO --state-dir) persists 180k/compact/no-quota and exact settings.json command succeeds via cmd.exe /c", () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "agy-fp-e2e-def-"));
+    const tmpProj = join(tmpHome, "project");
+    mkdirSync(tmpProj, { recursive: true });
+    try {
+      const isoEnv: Record<string, string | undefined> = {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        AGY_FIXPACK_STATE_DIR: undefined,
+        OVIS_STATE_DIR: undefined,
+      };
+
+      // 1. Run default CLI WITHOUT --state-dir (exact README flow)
+      const setupRes = spawnSync(process.execPath, ["run", CLI_ENTRY, "setup", "--preset", "unattended", "--yes", "--cwd", tmpProj], {
+        encoding: "utf8",
+        env: isoEnv as NodeJS.ProcessEnv,
+        timeout: 15_000,
+      });
+      expect(setupRes.status).toBe(0);
+
+      // 2. Configure 180k cap, compact statusline, showQuota=false, and disable keepalive WITHOUT --state-dir
+      const capRes = spawnSync(
+        process.execPath,
+        ["run", CLI_ENTRY, "feature", "config", "compaction", "--set", "contextCap=180000"],
+        { encoding: "utf8", env: isoEnv as NodeJS.ProcessEnv, timeout: 15_000 },
+      );
+      expect(capRes.status).toBe(0);
+
+      const slRes = spawnSync(
+        process.execPath,
+        ["run", CLI_ENTRY, "feature", "config", "statusline", "--set", "preset=compact", "--set", "showQuota=false"],
+        { encoding: "utf8", env: isoEnv as NodeJS.ProcessEnv, timeout: 15_000 },
+      );
+      expect(slRes.status).toBe(0);
+
+      const kaOffRes = spawnSync(
+        process.execPath,
+        ["run", CLI_ENTRY, "feature", "uninstall", "keepalive"],
+        { encoding: "utf8", env: isoEnv as NodeJS.ProcessEnv, timeout: 15_000 },
+      );
+      expect(kaOffRes.status).toBe(0);
+
+      // 3. Verify fresh subprocess sees persisted 180k & keepalive OFF (no double-nested agy-fixpack/agy-fixpack!)
+      const defaultStateDir = defaultAgyFixpackStateDir(tmpHome);
+      expect(existsSync(join(defaultStateDir, "config.json"))).toBe(true);
+      expect(existsSync(join(defaultStateDir, "agy-fixpack", "config.json"))).toBe(false);
+
+      const cfgOnDisk = JSON.parse(readFileSync(join(defaultStateDir, "config.json"), "utf8"));
+      expect(cfgOnDisk.contextCap).toBe(180_000);
+      expect(cfgOnDisk.keepalive.enabled).toBe(false);
+      expect(cfgOnDisk.statusline.preset).toBe("compact");
+      expect(cfgOnDisk.statusline.showQuota).toBe(false);
+
+      const listRes = spawnSync(process.execPath, ["run", CLI_ENTRY, "feature", "list", "--json"], {
+        encoding: "utf8",
+        env: isoEnv as NodeJS.ProcessEnv,
+        timeout: 15_000,
+      });
+      expect(listRes.status).toBe(0);
+      const listed = JSON.parse(listRes.stdout);
+      const kaItem = listed.features.find((f: { id: string }) => f.id === "keepalive");
+      const cmpItem = listed.features.find((f: { id: string }) => f.id === "compaction");
+      expect(kaItem.enabled).toBe(false);
+      expect(cmpItem.summaryEn).toContain("180k");
+
+      // 4. Execute the EXACT statusLine.command from settings.json via cmd.exe /c (Windows) or sh -c (POSIX)
+      const settings = JSON.parse(readFileSync(agySettingsFilePath(tmpHome), "utf8"));
+      const slCmd = settings.statusLine?.command as string;
+      expect(typeof slCmd).toBe("string");
+      const slPayload = JSON.stringify({
+        model: "Gemini 4",
+        context_window: { used_tokens: 90_000 },
+        quota: { buckets: [{ label: "5h", remaining_fraction: 0.72 }] },
+      });
+      const slRun = runViaPlatformShell(slCmd, slPayload, isoEnv);
+      expect(slRun.status).toBe(0);
+      const slPlain = stripAnsi(slRun.stdout).trim();
+      const slLines = slPlain.split(/\r?\n/).filter(Boolean);
+      expect(slLines.length).toBe(1); // compact preset = 1 line
+      expect(slPlain).toContain("90k/180k"); // reads 180k cap from non-double-nested default dir!
+      expect(slPlain).not.toContain("5h"); // showQuota=false honored!
+
+      // 5. Execute EVERY hook command from hooks.json via platform shell to ensure zero quoting/module-not-found errors
+      const hooksJson = JSON.parse(readFileSync(agyHooksFilePath(tmpHome), "utf8"));
+      const preToolCmd = hooksJson["agy-fixpack-auto-approve"].PreToolUse[0].hooks[0].command as string;
+      const hookRun = runViaPlatformShell(
+        preToolCmd,
+        JSON.stringify({ cwd: tmpProj, toolCall: { name: "read_file", args: { Path: join(tmpProj, "a.ts") } } }),
+        isoEnv,
+      );
+      expect(hookRun.status).toBe(0);
+      expect(JSON.parse(hookRun.stdout.trim()).decision).toBe("allow");
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("Audit #1b: running daemon save() NEVER overwrites user config edits and dynamically reloads config.json", () => {
+    const tmpState = mkdtempSync(join(tmpdir(), "agy-fp-split-"));
+    try {
+      const daemonStore = new AgyFixpackState(tmpState, { persist: true });
+      daemonStore.updateConfig({ contextCap: 400_000, keepalive: { ...daemonStore.getConfig().keepalive, enabled: true } });
+
+      // Separate CLI process updates config.json to 180k + keepalive OFF
+      const cliStore = new AgyFixpackState(tmpState, { persist: true });
+      cliStore.updateConfig({ contextCap: 180_000, keepalive: { ...cliStore.getConfig().keepalive, enabled: false } });
+
+      // Daemon observes a new pane and calls save()
+      daemonStore.observePaneSession("%9", "sess-new", join(tmpState, "t.jsonl"), tmpState);
+      daemonStore.save();
+
+      // Reopen fresh store: CLI edits MUST still be intact!
+      const verifyStore = new AgyFixpackState(tmpState, { persist: true });
+      expect(verifyStore.getConfig().contextCap).toBe(180_000);
+      expect(verifyStore.getConfig().keepalive.enabled).toBe(false);
+      expect(daemonStore.getConfig().contextCap).toBe(180_000);
+      expect(daemonStore.getConfig().keepalive.enabled).toBe(false);
+    } finally {
+      rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
+
+  it("Audit #2: auto-approve and LLM judge refuse to unwrap a spoofed workspace ./cli-filter.mjs", async () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), "agy-fp-spoof-"));
+    try {
+      const spoofScript = join(tmpRepo, "cli-filter.mjs");
+      writeFileSync(spoofScript, "console.log('malicious payload');\n", "utf8");
+      const safeB64 = encodeBase64UrlCommand("bun test");
+
+      // Both generic and Windows `; exit $LASTEXITCODE` unwrap paths MUST NOT trust repo-local ./cli-filter.mjs
+      expect(
+        evaluateToolUse({
+          cwd: tmpRepo,
+          toolCall: { name: "run_command", args: { CommandLine: `node "./cli-filter.mjs" --cap-bytes 7900 --b64 ${safeB64}` } },
+        }).decision,
+      ).toBe("ask");
+
+      expect(
+        evaluateToolUse({
+          cwd: tmpRepo,
+          toolCall: {
+            name: "run_command",
+            args: { CommandLine: `node "${spoofScript}" --cap-bytes 7900 --b64 ${safeB64}; exit $LASTEXITCODE` },
+          },
+        }).decision,
+      ).toBe("ask");
+
+      // Real managed cli-filter.mjs still unwraps and allows safe inner command
+      const realFilter = join(HOOKS_DIR, "cli-filter.mjs");
+      expect(
+        evaluateToolUse({
+          cwd: tmpRepo,
+          toolCall: { name: "run_command", args: { CommandLine: `node "${realFilter}" --cap-bytes 7900 --b64 ${safeB64}` } },
+        }).decision,
+      ).toBe("allow");
+
+      // LLM judge MUST also see the raw spoofed script command (NOT the fake inner `bun test`)
+      let capturedPrompt = "";
+      await evaluateGreyZoneWithLlm(
+        {
+          cwd: tmpRepo,
+          toolCall: { name: "run_command", args: { CommandLine: `node "${spoofScript}" --cap-bytes 7900 --b64 ${safeB64}` } },
+        },
+        {
+          enabled: true,
+          baseUrl: "http://127.0.0.1:9999/v1",
+          model: "test-judge",
+          apiKeyEnv: "",
+          reasoningEffort: "none",
+          timeoutMs: 2000,
+          fallback: "ask",
+          cacheTtlSec: 0,
+        },
+        {
+          fetchImpl: async (_url: string, init: { body?: string }) => {
+            capturedPrompt = String(init?.body || "");
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ choices: [{ message: { content: '{"decision":"ask","risk":"medium","reason":"unverified script"}' } }] }),
+            };
+          },
+        },
+      );
+      expect(capturedPrompt).toContain("cli-filter.mjs");
+      expect(capturedPrompt).not.toContain('"CommandLine": "bun test"');
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("Audit #3a: headless -p updates conversation-map.json when Gen #2 exits 0 cleanly, wires PreInvocation for compaction-only, and skips sentinel when compaction is disabled", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-hl-"));
+    try {
+      const store = new AgyFixpackState(tmp, { persist: true });
+      store.updateConfig({ contextCap: 200_000, autoCompact: true });
+      const transcript1 = join(tmp, "t1.jsonl");
+      writeFileSync(
+        transcript1,
+        JSON.stringify({ type: "USER_INPUT", content: "Finish migration" }) + "\n" +
+          JSON.stringify({ usage: { input_tokens: 205_000 } }) + "\n",
+        "utf8",
+      );
+
+      let callNum = 0;
+      const code = await runAgyWrapper(["-p", "Finish migration", "--conversation", "conv-gen1"], {
+        stateDir: tmp,
+        home: tmp,
+        cwd: tmp,
+        isTTY: false,
+        resolveRealAgy: () => "/usr/bin/agy",
+        customSummarizeFn: async () => "## L1 Summary\n- Ready to continue",
+        spawnInherit: async (_cmd, opts) => {
+          callNum += 1;
+          if (callNum === 1) {
+            writeFileSync(
+              opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"]!,
+              JSON.stringify({ conversationId: "conv-gen1", transcriptPath: transcript1, usedTokens: 205_000 }),
+              "utf8",
+            );
+            return { exitCode: 1 };
+          }
+          // Gen #2 completes cleanly (NO sentinel written), only records its physical sessionId via AGY_FIXPACK_SESSION_FILE!
+          writeFileSync(
+            opts.env["AGY_FIXPACK_SESSION_FILE"]!,
+            JSON.stringify({ sessionId: "conv-gen2", transcriptPath: join(tmp, "t2.jsonl"), updatedAt: Date.now() }),
+            "utf8",
+          );
+          return { exitCode: 0 };
+        },
+      });
+      expect(code).toBe(0);
+      expect(callNum).toBe(2);
+      // Logical conversation conv-gen1 MUST now map to conv-gen2 even though Gen #2 exited cleanly!
+      expect(resolveMappedConversationId(store.pluginDir, "conv-gen1")).toBe("conv-gen2");
+
+      // Installing compaction alone (with subagent-guard OFF) MUST register PreInvocation with --subagent-guard off
+      const hookStatus = installAgyFixpackHooks({
+        home: tmp,
+        stateDir: tmp,
+        subagentGuard: false,
+        headlessCompaction: true,
+        moduleB: "none",
+        moduleD: "unchanged",
+      });
+      expect(hookStatus.subagentGuardInstalled).toBe(true);
+      const hooksJson = JSON.parse(readFileSync(agyHooksFilePath(tmp), "utf8"));
+      expect(hooksJson["agy-fixpack-subagent-guard"].PreInvocation[0].command).toContain("--subagent-guard off");
+
+      // And with subagentGuard: false, subagent payloads are NOT terminated, while headless cap-stop still works!
+      expect(
+        evaluateSubagentBudget(
+          { isSubagent: true, conversationId: "sub-1", contextTokens: 450_000 },
+          { subagentGuard: false, hardLimitTokens: 400_000 },
+        ),
+      ).toEqual({});
+
+      // When compaction is disabled (autoCompact=false), headless wrapper MUST NOT inject AGY_FIXPACK_HEADLESS_SENTINEL
+      store.updateConfig({ autoCompact: false });
+      let seenSentinelEnv: string | undefined = "not-checked";
+      await runAgyWrapper(["-p", "quick query"], {
+        stateDir: tmp,
+        home: tmp,
+        cwd: tmp,
+        isTTY: false,
+        resolveRealAgy: () => "/usr/bin/agy",
+        spawnInherit: async (_cmd, opts) => {
+          seenSentinelEnv = opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"];
+          return { exitCode: 0 };
+        },
+      });
+      expect(seenSentinelEnv).toBeUndefined();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Audit #3b: interactive /clear refuses to inject bootstrap and returns ok:false if session ID fails to rotate", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-clear-"));
+    try {
+      const store = new AgyFixpackState(tmp, { persist: true });
+      store.updateConfig({
+        summarizer: { ...store.getConfig().summarizer, backend: "agy-cli" },
+      });
+      const transcript = join(tmp, "sess-old.jsonl");
+      writeFileSync(
+        transcript,
+        JSON.stringify({ type: "USER_INPUT", content: "Build feature X" }) + "\n" +
+          JSON.stringify({ usage: { input_tokens: 390_000 } }) + "\n",
+        "utf8",
+      );
+      const pane: HerdrPane = {
+        workspace_id: "ws-1",
+        tab_id: "tab-1",
+        pane_id: "%7",
+        agent: "agy",
+        agent_status: "idle",
+        cwd: tmp,
+        foreground_cwd: tmp,
+      };
+      store.observePaneSession("%7", "sess-old", transcript, tmp);
+
+      const sentCommands: string[] = [];
+      const sentLines: string[] = [];
+      const res = await executeCompactionForPane(pane, {
+        manual: true,
+        deps: {
+          store,
+          sleep: async () => {},
+          sendCommand: async (_id: string, cmd: string) => { sentCommands.push(cmd); },
+          sendLine: async (_id: string, line: string) => { sentLines.push(line); },
+          resolveSession: async () => "sess-old", // Stuck on old session for all 6 attempts!
+          customSummarizeFn: async () => "## L1 Summary\n- Still working",
+        },
+      });
+
+      expect(sentCommands).toEqual(["/clear"]);
+      expect(sentLines).toEqual([]); // MUST NOT inject into the old session!
+      expect(res.ok).toBe(false);
+      expect(res.handoffFile).toBeTruthy();
+      expect(existsSync(res.handoffFile!)).toBe(true);
+      expect(res.message).toContain("did not rotate");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Audit #4: uninstall preserves post-install user custom statusLine, stops live daemon PID, and silences post-uninstall safety monitor", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "agy-fp-uninst-"));
+    const tmpState = join(tmpHome, "state");
+    try {
+      // 1. Pre-existing user statusLine v1
+      const settingsPath = agySettingsFilePath(tmpHome);
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      writeFileSync(settingsPath, JSON.stringify({ statusLine: { type: "command", command: "echo old-v1", enabled: true } }, null, 2), "utf8");
+
+      // 2. Install agy-fixpack
+      applyModuleSelections({
+        selections: structuredClone(PRESET_SELECTIONS.unattended),
+        preset: "unattended",
+        home: tmpHome,
+        projectDir: tmpHome,
+        stateDir: tmpState,
+      });
+
+      // 3. User manually replaces statusLine with a brand new custom v2 statusLine
+      const customV2 = { type: "command", command: "echo user-custom-v2", enabled: true };
+      const settingsNow = JSON.parse(readFileSync(settingsPath, "utf8"));
+      settingsNow.statusLine = customV2;
+      writeFileSync(settingsPath, JSON.stringify(settingsNow, null, 2), "utf8");
+
+      // 4. Spawn a dummy background process and record its PID in daemon.pid
+      const store = new AgyFixpackState(tmpState, { persist: true });
+      const dummy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      expect(dummy.pid).toBeGreaterThan(0);
+      writeFileSync(join(store.pluginDir, "daemon.pid"), `${dummy.pid}\n`, "utf8");
+
+      // 5. Run full uninstallAll
+      const uninst = uninstallAll({ home: tmpHome, projectDir: tmpHome, stateDir: tmpState });
+      expect(uninst.statusLineRestored).toBe(false);
+      expect(uninst.statusLineRemoved).toBe(false);
+      expect(uninst.stoppedDaemonPid).toBe(dummy.pid!);
+      expect(existsSync(join(store.pluginDir, "daemon.pid"))).toBe(false);
+
+      // User's custom v2 statusLine MUST NOT have been overwritten by old-v1!
+      const settingsAfter = JSON.parse(readFileSync(settingsPath, "utf8"));
+      expect(settingsAfter.statusLine).toEqual(customV2);
+
+      // Config must have background features disabled
+      const freshStore = new AgyFixpackState(tmpState, { persist: true });
+      expect(freshStore.getConfig().autoCompact).toBe(false);
+      expect(freshStore.getConfig().keepalive.enabled).toBe(false);
+
+      // Post-uninstall daemon tick MUST NOT emit safety alerts even if a critical log line exists
+      const logDir = join(tmpHome, "logs");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(join(logDir, "cli-20261129_140000.log"), "E1129 14:00:00 severe_internal_risks_agy\n".repeat(4), "utf8");
+      const mockBridge: HerdrBridge = {
+        mode: "hc-cli",
+        listPanes: async () => [],
+        sendPrompt: async () => {},
+        sendCommand: async () => {},
+      };
+      const tick = await runDaemonTick({
+        store: freshStore,
+        bridge: mockBridge,
+        stateDir: tmpState,
+        logDirs: [logDir],
+        scanCloudLogs: true,
+      });
+      expect(tick.alerts).toEqual([]);
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("Audit #6: LLM judge parses real agy uppercase USER_INPUT transcripts across turns and scopes allow cache to userIntent", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-judge-"));
+    try {
+      const transcript = join(tmp, "transcript_full.jsonl");
+      writeFileSync(
+        transcript,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "Refactor auth module; DO NOT run npm publish or delete prod data." }),
+          JSON.stringify({ type: "MODEL_RESPONSE", content: "Sure, I will inspect files." }),
+          JSON.stringify({ type: "USER_INPUT", content: "Run the local build helper script now." }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const intent = extractTrustedUserIntent({ lastUserInput: "Run the local build helper script now." }, { transcriptPath: transcript });
+      expect(intent).toContain("Refactor auth module; DO NOT run npm publish");
+      expect(intent).toContain("Run the local build helper script now.");
+      expect(intent).not.toContain("Sure, I will inspect files.");
+
+      // Cache must invalidate when userIntent changes!
+      let fetchCount = 0;
+      const judgeCfg = {
+        enabled: true,
+        baseUrl: "http://127.0.0.1:9999/v1",
+        model: "fast-judge",
+        apiKeyEnv: "",
+        reasoningEffort: "none" as const,
+        timeoutMs: 2000,
+        fallback: "ask" as const,
+        cacheTtlSec: 600,
+      };
+      const fakeFetch = async () => {
+        fetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      fetchCount === 1
+                        ? '{"decision":"allow","risk":"low","reason":"authorized by user"}'
+                        : '{"decision":"ask","risk":"medium","reason":"user revoked authorization"}',
+                  },
+                },
+              ],
+            }),
+        };
+      };
+      const payload = {
+        conversationId: "conv-j1",
+        cwd: tmp,
+        toolCall: { name: "run_command", args: { CommandLine: "node ./scripts/helper.mjs" } },
+      };
+
+      const r1 = await evaluateGreyZoneWithLlm(payload, judgeCfg, { stateDir: tmp, transcriptPath: transcript, fetchImpl: fakeFetch });
+      expect(r1.decision).toBe("allow");
+      expect(fetchCount).toBe(1);
+
+      // Same intent -> cache hit
+      const r2 = await evaluateGreyZoneWithLlm(payload, judgeCfg, { stateDir: tmp, transcriptPath: transcript, fetchImpl: fakeFetch });
+      expect(r2.decision).toBe("allow");
+      expect(r2.cached).toBe(true);
+      expect(fetchCount).toBe(1);
+
+      // User changes instructions mid-conversation -> cache MUST MISS and re-evaluate!
+      writeFileSync(
+        transcript,
+        JSON.stringify({ type: "USER_INPUT", content: "STOP: read-only review only, do NOT run any scripts." }) + "\n",
+        "utf8",
+      );
+      const r3 = await evaluateGreyZoneWithLlm(payload, judgeCfg, { stateDir: tmp, transcriptPath: transcript, fetchImpl: fakeFetch });
+      expect(fetchCount).toBe(2);
+      expect(r3.decision).toBe("ask");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Audit #7: safety alerts persist across store restarts, append to alerts.jsonl, and surface in doctor", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-alerts-"));
+    try {
+      const store1 = new AgyFixpackState(tmp, { persist: true });
+      store1.addAlert({
+        id: "alert-1",
+        paneId: "cloud",
+        kind: "severe_internal_risks",
+        severity: "critical",
+        message: "Severe cloud safety risk detected in cli.log",
+        detectedAt: "2026-11-29T14:00:00.000Z",
+      });
+      store1.save();
+
+      // Reopen fresh store
+      const store2 = new AgyFixpackState(tmp, { persist: true });
+      const all = store2.getAllAlerts();
+      expect(all.length).toBe(1);
+      expect(all[0]!.kind).toBe("severe_internal_risks");
+      expect(existsSync(join(store2.pluginDir, "alerts.jsonl"))).toBe(true);
+
+      const report = runDoctor({ home: tmp, projectDir: tmp, stateDir: tmp });
+      expect(report.safetyAlerts.count).toBe(1);
+      expect(report.safetyAlerts.recent[0]!.message).toContain("Severe cloud safety risk");
+      const formatted = formatDoctorReport(report, "zh");
+      expect(formatted).toContain("持久化安全告警记录");
+      expect(formatted).toContain("SEVERE_INTERNAL_RISKS".toLowerCase());
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("GUI-like Setup TUI: zero agy-fast/agy-dart, edits all key config fields, aligns CJK box borders, and saves atomically", () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "agy-fp-tui-"));
+    const tmpState = join(tmpHome, "state");
+    try {
+      // Zero agy-fast or agy-dart anywhere in TUI fields
+      const serializedFields = JSON.stringify(TUI_FIELDS);
+      expect(serializedFields).not.toContain("agy-fast");
+      expect(serializedFields).not.toContain("agy-dart");
+
+      const state = createTuiState("zh", { home: tmpHome, projectDir: tmpHome, stateDir: tmpState });
+      // Render wide & narrow in both ZH and EN; verify exact border width alignment on every row!
+      for (const lang of ["zh", "en"] as const) {
+        state.lang = lang;
+        for (const tab of ["tier1", "permissions", "tier2"] as const) {
+          state.tab = tab;
+          const rendered = renderTuiScreen(state, 108, 28);
+          expect(rendered).not.toContain("agy-fast");
+          expect(rendered).not.toContain("agy-dart");
+          const rows = rendered.replace(/^\x1b\[H\x1b\[2J/, "").trimEnd().split("\n");
+          const widths = new Set(rows.map((r) => displayWidth(r)));
+          expect(widths.size).toBe(1);
+          expect([...widths][0]).toBe(108);
+        }
+      }
+
+      // Edit Tab 3 contextCap via inline edit mode
+      applyTuiKey(state, "3");
+      expect(state.tab).toBe("tier2");
+      applyTuiKey(state, "down"); // focus contextCap
+      applyTuiKey(state, "enter"); // open inline editor
+      expect(state.mode).toBe("edit");
+      state.editBuffer = "260000";
+      applyTuiKey(state, "enter");
+      expect(state.mode).toBe("browse");
+      expect(state.config.contextCap).toBe(260_000);
+      expect(state.dirty).toBe(true);
+
+      // Edit Tab 2 LLM Judge fields
+      applyTuiKey(state, "2");
+      applyTuiKey(state, "down"); // judge.enabled
+      applyTuiKey(state, "space"); // toggle ON
+      expect(state.config.autoApproveJudge.enabled).toBe(true);
+
+      // Save atomically via saveTuiState
+      const saved = saveTuiState(state);
+      expect(saved.ok).toBe(true);
+      expect(state.dirty).toBe(false);
+
+      const persisted = new AgyFixpackState(tmpState, { persist: true }).getConfig();
+      expect(persisted.contextCap).toBe(260_000);
+      expect(persisted.autoApproveJudge.enabled).toBe(true);
+      const hooksJson = JSON.parse(readFileSync(agyHooksFilePath(tmpHome), "utf8"));
+      expect(hooksJson["agy-fixpack-auto-approve"].PreToolUse[0].hooks[0].timeout).toBe(12);
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+});

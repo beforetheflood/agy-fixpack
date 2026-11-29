@@ -54,7 +54,7 @@ export interface DaemonTickContext {
   resolveSession?: (pane: HerdrPane) => Promise<{ session: string; path: string } | null>;
 }
 
-function isSafetyMonitorEnabled(stateDir: string, pluginDir: string): boolean {
+function isSafetyMonitorEnabled(stateDir: string, pluginDir: string, store: AgyFixpackState): boolean {
   const candidates = [
     join(pluginDir, "installed-manifest.json"),
     join(stateDir, "installed-manifest.json"),
@@ -70,6 +70,11 @@ function isSafetyMonitorEnabled(stateDir: string, pluginDir: string): boolean {
     } catch {
       continue;
     }
+  }
+  // When no manifest exists (e.g. after full uninstall), stay quiescent if Tier-2 features are disabled.
+  const cfg = store.getConfig();
+  if (!cfg.autoCompact && !cfg.keepalive.enabled) {
+    return false;
   }
   return true;
 }
@@ -301,7 +306,7 @@ export async function runDaemonTick(ctx: DaemonTickContext): Promise<DaemonTickS
       : [];
 
   let alerts: SafetyAlert[] = [];
-  if (isSafetyMonitorEnabled(stateDir, store.pluginDir)) {
+  if (isSafetyMonitorEnabled(stateDir, store.pluginDir, store)) {
     alerts = tickAgySafetyMonitor(agyPanes, store, now, {
       scanCloudLogs: ctx.scanCloudLogs ?? true,
       logDirs: ctx.logDirs,
