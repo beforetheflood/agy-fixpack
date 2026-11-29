@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency 3-layer PreToolUse auto-approval gate for agy-fixpack.
+// Zero-dependency L0-L3 whitelist-escalation PreToolUse gate for agy-fixpack.
 // Follows Antigravity official PreToolUse contract:
 // - Stdin: { toolCall: { id, name, args }, stepIdx, cwd, workspacePaths, ... }
 // - Stdout: { decision: "allow" | "deny" | "ask" | "force_ask", reason?: string }
@@ -122,7 +122,7 @@ const WRITE_TOOLS = new Set([
   "multi_replace_file_content",
 ]);
 
-// Strictly read-only / non-destructive commands for Layer-2 fast allow
+// Strictly read-only / non-destructive commands for L1 safe whitelist allow
 const SAFE_READ_COMMANDS = new Set([
   "ls",
   "dir",
@@ -387,17 +387,17 @@ function tryUnwrapCliFilterCommand(tokens, cwd = process.cwd()) {
 }
 
 function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
-  // Layer 1: Static hard deny (runs on full raw command before anything else)
+  // L0: Narrow catastrophic hard-deny (runs on full raw command before anything else)
   for (const pattern of HARD_DENY_COMMAND_PATTERNS) {
     if (pattern.test(command)) {
-      return { decision: "deny", reason: "Blocked by agy-fixpack Layer-1 safety policy." };
+      return { decision: "deny", reason: "Blocked by agy-fixpack L0 safety policy." };
     }
   }
   if (SSRF_BLOCKED_URL_RE.test(command)) {
-    return { decision: "deny", reason: "Blocked SSRF metadata/credential URL by agy-fixpack Layer-1 policy." };
+    return { decision: "deny", reason: "Blocked SSRF metadata/credential URL by agy-fixpack L0 policy." };
   }
   if (SENSITIVE_COMMAND_ARG_RE.test(command)) {
-    return { decision: "deny", reason: "Blocked by agy-fixpack Layer-1 sensitive-file command policy." };
+    return { decision: "deny", reason: "Blocked by agy-fixpack L0 sensitive-file command policy." };
   }
 
   // Unwrap our exact verified cli-filter.mjs wrapper (including Windows `; exit $LASTEXITCODE`) before `$` shell-expansion rejection
@@ -413,7 +413,7 @@ function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
     }
   }
 
-  // Reject newlines, subshells, env expansion, or redirections in Layer-2 fast allow
+  // Reject newlines, subshells, env expansion, or redirections in L1 fast allow
   if (/[\r\n`$<>()]|%[^%\s]+%/.test(command)) {
     return { decision: "ask", reason: "Multiline command, shell expansion, subshell, or redirection requires review." };
   }
@@ -537,11 +537,11 @@ function checkCommandSafety(command, depth = 0, cwd = process.cwd()) {
     }
 
     if (!SAFE_READ_COMMANDS.has(head)) {
-      return { decision: "ask", reason: `Command '${head}' is outside Layer-2 allowlist.` };
+      return { decision: "ask", reason: `Command '${head}' is outside L1 safe whitelist.` };
     }
   }
 
-  return { decision: "allow", reason: "Allowed by agy-fixpack Layer-2 safe workspace command policy." };
+  return { decision: "allow", reason: "Allowed by agy-fixpack L1 safe workspace command whitelist." };
 }
 
 function collectPathCandidates(input) {
@@ -645,32 +645,32 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
   if (workspaceRoots.length === 0) workspaceRoots.push(process.cwd());
   const primaryCwd = workspaceRoots[0];
 
-  // Layer 1: Check SSRF metadata URLs on URL-reading tools
+  // L0: Check SSRF metadata URLs on URL-reading tools
   for (const urlKey of ["Url", "url", "Uri", "uri"]) {
     const rawUrl = input?.[urlKey];
     if (typeof rawUrl === "string" && SSRF_BLOCKED_URL_RE.test(rawUrl)) {
-      return { decision: "deny", reason: "Blocked SSRF metadata/credential URL by agy-fixpack Layer-1 policy." };
+      return { decision: "deny", reason: "Blocked SSRF metadata/credential URL by agy-fixpack L0 policy." };
     }
   }
 
-  // Layer 1: Check sensitive file paths on ANY tool & self-protected files on write tools
+  // L0: Check sensitive file paths on ANY tool & active global hook/git configs on write tools
   const pathCandidates = collectPathCandidates(input);
   for (const filePath of pathCandidates) {
     if (isSensitivePath(filePath, primaryCwd)) {
       return {
         decision: "deny",
-        reason: `Blocked access to sensitive path (${filePath}) by agy-fixpack Layer-1 policy.`,
+        reason: `Blocked access to sensitive path (${filePath}) by agy-fixpack L0 policy.`,
       };
     }
     if (WRITE_TOOLS.has(toolName) && isSelfProtectedWritePath(filePath, primaryCwd)) {
       return {
         decision: "deny",
-        reason: `Blocked write to agy-fixpack / git self-protected path (${filePath}).`,
+        reason: `Blocked write to agy-fixpack / git L0 self-protected path (${filePath}).`,
       };
     }
   }
 
-  // Layer 1 & 2 for command execution tools
+  // L0 & L1 for command execution tools
   const command =
     typeof input.CommandLine === "string" ? input.CommandLine
     : typeof input.command === "string" ? input.command
@@ -682,7 +682,7 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
       return { decision: "deny", reason: res.reason };
     }
     if (mode === "blacklist-only") {
-      return { decision: "allow", reason: "Allowed (blacklist-only mode passed Layer-1)" };
+      return { decision: "allow", reason: "Allowed (blacklist-only mode passed L0)" };
     }
     return { decision: res.decision, reason: res.reason };
   }
@@ -691,7 +691,7 @@ export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
     return { decision: "allow", reason: "Allowed (blacklist-only mode)" };
   }
 
-  // Layer 2: Read-only tools (inside workspace, managed handoffs, or agy transcripts) and workspace/handoff writes
+  // L1: Deterministic safe whitelist for workspace reads/writes, managed handoffs, and agy transcripts
   if (READ_ONLY_TOOLS.has(toolName)) {
     const isFileReader = toolName === "read_file" || toolName === "view_file";
     if (

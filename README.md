@@ -19,7 +19,7 @@
 > - **Zero binary patching & zero config clobbering**: Built strictly on official Antigravity extension points and an optional outer wrapper. Your existing hooks, `AGENTS.md`, `settings.json`, and other agents (`claude`, `codex`, `opencode`, `pi`, plain shells) are never overwritten — and `agy-fixpack uninstall` reverts everything cleanly.
 > - **Identical day-to-day CLI workflow**: Keep using your favorite terminal, IDE terminal, or `herdr` multiplexer with the exact same `agy` flags, slash commands, shortcuts, and exit codes — nothing to relearn.
 
-**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar, 7.9 KB command output compression, 3-layer permission gate + optional reasoning-blind LLM judge, isolated rules with 1-line progress narration, subagent/stop guards, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting).
+**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar with per-pool quotas, 7.9 KB command output compression, L0–L3 whitelist-escalation permission gate + optional reasoning-blind & output-blind LLM judge, isolated rules with 1-line progress narration, bounded stop guard, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, persisted cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting). Subagent context and compaction are left 100% native to `agy`.
 
 ---
 
@@ -29,9 +29,9 @@
 | :--- | :--- |
 | **Late, unconfigurable compaction** (~506k auto-trigger; manual `/compact` can miss) | **Customizable `100k–450k` context cap** (default `400k`) with background precompute and lossless 4-layer handoff (`git` state, commands/errors, 7-section summary, 20k verbatim user tail, archive index). |
 | **Noisy logs >10 KB spill to disk**, costing extra turns | **Transparent 7.9 KB output filter** highlights failure lines, strips progress-bar noise, preserves exact exit codes, and adds **0** startup tool-schema tokens. |
-| **Permission extremes** (`--dangerously-skip-permissions` vs constant prompts) | **3-layer smart permission gate** hard-blocks credentials, symlinks, destructive commands & metadata SSRF, fast-allows safe workspace reads/tests, and asks only on grey-zone actions. |
+| **Permission extremes** (`--dangerously-skip-permissions` vs constant prompts) | **L0–L3 whitelist-escalation gate** hard-blocks catastrophic credentials/SSRF/destructive ops (L0), fast-allows safe workspace reads/tests (L1), optionally audits grey-zone calls with a reasoning-blind/output-blind LLM judge (L2), and falls back cleanly to `ask` or `deny` (L3). |
 | **Idle prompt-cache expiry** during builds or review pauses | **Closed-loop cache keepalive** warms only above `120k` tokens (`195s` Gemini 4 / `270s` Claude, adapting to `120s` on miss and stopping cleanly if cold). |
-| **Hidden quota & loop traps** (`#1890` 4× custom agents, Turn-0 taint, runaway subagents) | **`doctor` audit + built-in guards** catch 4× custom-agent traps and Turn-0 cache busters up front, cap subagents (`340k` warn / `400k` stop), and break infinite completion loops. |
+| **Hidden quota & loop traps** (`#1890` 4× custom agents, Turn-0 taint, completion loops) | **`doctor` audit + bounded Stop guard** catch 4× custom-agent traps, Turn-0 cache busters, and persisted cloud safety alerts up front, and break infinite completion loops (while leaving subagent context 100% native to `agy`). |
 
 ---
 
@@ -44,10 +44,10 @@ flowchart TB
     subgraph T1["Tier 1 — Native agy CLI Capabilities (Zero Background Daemon)"]
         SL["Responsive Status Bar HUD (settings.json statusLine)"]
         OF["7.9 KB Output Filter (0 startup tokens)"]
-        AA["3-Layer Smart Permission Gate"]
+        AA["L0-L3 Whitelist-Escalation Permission Gate"]
         RL["Isolated Rules + 1-Line Progress Narration"]
-        SG["Subagent Guard (340k / 400k) & Bounded Stop Guard"]
-        DOC["Doctor Diagnostics & Local Cache-TTL Audit"]
+        SG["Bounded Stop Guard (Subagents Stay 100% Native)"]
+        DOC["Doctor Diagnostics, Safety Alerts & Cache-TTL Audit"]
     end
 
     subgraph T2["Tier 2 — Drop-In External Runtime (100% agy-Compatible)"]
@@ -78,19 +78,19 @@ flowchart TB
 
 **Wide terminal (`>= 110` cols — 2 lines):**
 ```text
-Gemini 4 Hydrogen (Medium) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
-Cache 88% (day 91%) · Today 1.2M tok · 5h 78% (2h14m) · 7d 64% (4d3h) · Tier2: Gen #1 · KA 195s
+Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
+Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: Gen #1 · KA 195s
 ```
 
 **Mid terminal (`80–109` cols — 2 compact lines):**
 ```text
-G4 Hydrogen (M) · ████░░░░ 184k/400k (46%) · 62.4 tok/s
-Cache 88% · Today 1.2M tok · 5h 78% · Gen #1·KA 195s
+G4 Neon·H · ████░░░░ 184k/400k (46%) · 62.4 tok/s
+Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
 ```
 
 **Narrow terminal (`< 80` cols or `preset=compact` — 1 crisp line):**
 ```text
-G4 Hydrogen (M) · ███░░░ 184k/400k (46%) · 88% cache · 5h 78%
+G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
 Configurable options include `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, and `showTier2Status`.
@@ -103,9 +103,9 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 
 ### 1. Tier 1 — Official Extension Points Only (Zero Daemon)
 - **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook wraps noisy shell commands on the fly, strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code intact, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0.
-- **3-Layer Permission Gate (+ Optional Layer 2.5 LLM Judge)**: Every tool call passes through a fast local check: **Layer 1** hard-denies sensitive credentials (`.env`, `~/.ssh`), symlink/junction escapes, cloud metadata URLs, and destructive commands (un-overridable); **Layer 2** auto-approves safe workspace reads and verification commands; **Layer 2.5 (optional, off by default)** evaluates grey-zone actions with a fast, **reasoning-blind & output-blind** LLM classifier (modeled on Claude Code Auto Mode: fed only genuine user prompts + workspace metadata + the single pending call, cached per session, strictly fail-closed to `ask` or `deny`); **Layer 3** defers remaining grey-zone actions to Antigravity's native prompt.
-- **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token/quota JSON every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
-- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while lifecycle hooks warn subagents at `340k`, halt them at `400k`, and break infinite completion retries.
+- **L0–L3 Whitelist-Escalation Permission Gate (+ Optional L2 LLM Judge)**: Every tool call flows cleanly through 4 tiers: **L0** hard-denies narrow catastrophic risks (`.env`, `~/.ssh`, symlink/junction escapes, cloud metadata SSRF, destructive commands, and active `~/.gemini/config/hooks.json` / `.git/hooks` tampering — never overridable); **L1** auto-allows verified safe workspace reads, edits, and verification commands in 0 ms; **L2 (optional, off by default)** audits escalated grey-zone calls with a fast, **reasoning-blind & output-blind** LLM classifier (modeled on Claude Code Auto Mode: fed only genuine user prompts + sanitized recent tool-call names/targets + workspace metadata + the single pending call, cached per intent, strictly fail-closed); **L3** applies your configurable fallback (`ask` for native human confirmation or `deny` for strict unattended runs).
+- **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token and per-pool quota JSON (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`, prioritizing the active model's pool) every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
+- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while the optional `stop-guard` breaks infinite completion retries. Subagent context and compaction remain 100% natively managed by `agy`.
 
 ### 2. Tier 2 — 4-Layer Compaction (`100k–450k` Custom Cap)
 Instead of waiting for native auto-compaction (~506k) or relying on a single lossy summary, Tier 2 watches session token telemetry passively, prepares a handoff early (default `60k` tokens before your cap), and resets cleanly with a **4-layer handoff**:
@@ -158,13 +158,13 @@ bun link   # exposes `agy-fixpack` globally (or run via `bun run <script>`)
 
 ### 2. Tier 1 — Setup & Diagnostics
 ```bash
-# Interactive setup wizard (Unattended Recommended, Minimal, or Custom per-feature)
+# Full-screen interactive TUI configurator (3 tabs, inline edit, presets, live EN/ZH toggle, save/uninstall)
 agy-fixpack setup
 
-# Non-interactive recommended install
+# Non-interactive install (--preset unattended | tier1-only | minimal)
 agy-fixpack setup --preset unattended --yes
 
-# Audit toolchain, statusline, agy-shim PATH order, #1890 4x custom-agent trap & cache TTL
+# Audit toolchain, statusline, agy-shim PATH order, #1890 4x trap, cache TTL & persisted safety alerts
 agy-fixpack doctor
 ```
 
@@ -201,9 +201,9 @@ agy-fixpack feature uninstall <featureId>
 | Feature ID | Tier | Default (`unattended`) | Key Configuration Options (`--set`) |
 | :--- | :---: | :---: | :--- |
 | `statusline` | T1 | Enabled | `preset=compact\|balanced\|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status` |
-| `output-filter` | T1 | Enabled | `mode=builtin-output-cap\|agy-fast\|agy-dart\|none`, `capBytes=7900` (`1024–65536`) |
-| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional Layer-2.5 judge: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec` |
-| `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `subagentIsolation`, `narrateProgress` |
+| `output-filter` | T1 | Enabled | `enabled=true\|false`, `capBytes=7900` (`512–65536`) |
+| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional L2 judge & L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec` |
+| `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `narrateProgress` |
 | `subagent-guard` | T1 | Disabled by design | `agy-fixpack` does not touch, warn, cap, or compact subagents — subagent context stays 100% native to `agy` |
 | `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |
 | `session-binding` | T1 | Enabled | `enabled=true\|false` (supports `HC_TERMINAL_ID` & `HERDR_PANE_ID`) |
@@ -216,7 +216,7 @@ agy-fixpack feature uninstall <featureId>
 
 ## Clean Uninstall
 
-Removing `agy-fixpack` cleanly restores your prior `settings.json` `statusLine`, removes only `agy-fixpack-*` hooks and managed rule blocks, deletes the PATH shim, and never touches your own hooks, `AGENTS.md` prose, or other harnesses:
+Removing `agy-fixpack` cleanly stops any running background daemon, disables Tier-2 flags, restores pre-install `hooks.json`, `settings.json` (preserving any custom `statusLine` you replaced after install), and `AGENTS.md` byte-for-byte, removes only `agy-fixpack-*` hooks and managed rule blocks, deletes the PATH shim, and never touches your own hooks or other harnesses:
 
 ```bash
 agy-fixpack uninstall

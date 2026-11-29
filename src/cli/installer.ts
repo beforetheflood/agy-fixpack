@@ -429,7 +429,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     externalHints.push("Selected external plugin: zou172866/Antigravity-agy-dart (builtin output-filter hook disabled to prevent overlap).");
   }
   if (normalizedSelections.moduleD === "herdr-skip-perms-blacklist") {
-    externalHints.push("Launch agy with `--dangerously-skip-permissions`; Layer-1 sensitive-path/destructive-command blacklist PreToolUse hook is active.");
+    externalHints.push("Launch agy with `--dangerously-skip-permissions`; L0 catastrophic sensitive-path/destructive-command blacklist PreToolUse hook is active.");
   }
 
   const nowIso = new Date().toISOString();
@@ -787,8 +787,8 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 1,
       enabled: selections.moduleD !== "unchanged",
       installed: selections.moduleD === "unchanged" ? false : hooks.autoApproveInstalled,
-      summaryEn: `Unattended PreToolUse permission gate (mode=${selections.moduleD}, llmJudge=${cfg.autoApproveJudge.enabled ? cfg.autoApproveJudge.model : "off"})`,
-      summaryZh: `无人值守工具权限审批守卫 (模式=${selections.moduleD}, 灰区LLM裁判=${cfg.autoApproveJudge.enabled ? cfg.autoApproveJudge.model : "关"})`,
+      summaryEn: `L0-L3 whitelist-escalation PreToolUse gate (mode=${selections.moduleD}, L2 judge=${cfg.autoApproveJudge.enabled ? cfg.autoApproveJudge.model : "off"}, L3=${cfg.autoApproveJudge.fallback})`,
+      summaryZh: `L0-L3 白名单逐级上抛权限门禁 (模式=${selections.moduleD}, L2裁判=${cfg.autoApproveJudge.enabled ? cfg.autoApproveJudge.model : "关"}, L3兜底=${cfg.autoApproveJudge.fallback})`,
       config: {
         mode: selections.moduleD,
         llmJudge: cfg.autoApproveJudge.enabled,

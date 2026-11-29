@@ -442,19 +442,19 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     },
   },
 
-  // ── Tab 2: Permissions & Layer-2.5 LLM Judge ──────────────────────────────
+  // ── Tab 2: Permissions (L0-L3 Whitelist Escalation & L2 LLM Judge) ────────
   {
     id: "perms.mode",
     tab: "permissions",
-    groupEn: "Permission Gate",
-    groupZh: "PreToolUse 权限门禁",
+    groupEn: "Permission Gate (L0-L3)",
+    groupZh: "PreToolUse 权限门禁 (L0-L3)",
     labelEn: "Approval Strategy",
     labelZh: "权限审批策略",
-    descEn: "smart-pretooluse-gate = Layer-1 hard-deny + Layer-2 safe fast-allow + native ask; blacklist-only = Layer-1 deny only; unchanged = native agy.",
-    descZh: "smart-pretooluse-gate = L1 硬拒绝 + L2 安全直放 + 灰区交原生审批；blacklist-only = 仅黑名单；unchanged = 纯原生审批。",
+    descEn: "smart (L0-L3) = L0 catastrophic deny + L1 safe whitelist + L2 optional LLM judge + L3 fallback (ask/deny); blacklist-only = L0 deny only; unchanged = native agy.",
+    descZh: "smart (L0-L3) = L0 灾难硬拒 + L1 安全白名单直放 + L2 可选 LLM 裁判 + L3 兜底 (ask/deny)；blacklist-only = 仅 L0 黑名单；unchanged = 纯原生审批。",
     kind: "select",
     options: [
-      { value: "smart-pretooluse-gate", labelEn: "smart (L1+L2)", labelZh: "smart 智能门禁 (推荐)" },
+      { value: "smart-pretooluse-gate", labelEn: "smart (L0-L3)", labelZh: "smart (L0-L3 推荐)" },
       { value: "herdr-skip-perms-blacklist", labelEn: "blacklist-only", labelZh: "blacklist-only 仅黑名单" },
       { value: "unchanged", labelEn: "unchanged (off)", labelZh: "unchanged (原生默认)" },
     ],
@@ -467,12 +467,12 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.enabled",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
-    labelEn: "Enable Grey-Zone LLM Judge",
-    labelZh: "启用灰区 LLM 安全裁判",
-    descEn: "Reasoning-blind & output-blind classifier that audits Layer-3 grey-zone calls against genuine user intent. Fail-closed; never overrides Layer-1 deny.",
-    descZh: "参考 Claude Code Auto Mode 的推理盲/输出盲安全裁判：仅依据用户真实意图审计灰区工具调用，失败闭环回退 ask/deny，绝不覆盖 L1 硬拒绝。",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
+    labelEn: "Enable L2 LLM Judge",
+    labelZh: "启用 L2 灰区 LLM 安全裁判",
+    descEn: "Reasoning-blind & output-blind L2 classifier (fed user intent + recent tool history, zero tool outputs) extending L1 whitelist; unapproved calls go to L3 fallback. Never overrides L0 deny.",
+    descZh: "参考 Claude Code Auto Mode 的 L2 推理盲/输出盲裁判（仅传入用户意图 + 近期工具调用轨迹，不含输出）补充放行灰区；未放行全部落入 L3 兜底，绝不覆盖 L0 硬拒。",
     kind: "bool",
     getValue: (s) => s.config.autoApproveJudge.enabled,
     setValue: (s, v) => {
@@ -483,8 +483,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.baseUrl",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "OpenAI-Compatible Base URL",
     labelZh: "OpenAI 兼容接口地址",
     descEn: "Endpoint host or /v1 base URL (e.g. http://127.0.0.1:8000/v1 or https://api.openai.com/v1).",
@@ -502,8 +502,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.model",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "Judge Model Name",
     labelZh: "裁判模型名称",
     descEn: "Fast non-thinking model recommended for low latency (<2s), e.g. gpt-4.1-mini or local fast classifier.",
@@ -519,8 +519,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.apiKeyEnv",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "API Key Env Variable",
     labelZh: "API Key 环境变量名",
     descEn: "Name of the env var holding the API key (never writes raw secrets to disk). Leave empty for unauthenticated local gateways.",
@@ -536,8 +536,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.reasoningEffort",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "Reasoning Effort",
     labelZh: "思考深度 (reasoning_effort)",
     descEn: "Keep `none` for fastest non-thinking classification; automatically retried without field if gateway rejects it.",
@@ -558,8 +558,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.fallback",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "L3 Fallback (After L2)",
     labelZh: "L3 兜底策略 (L2 未放行时)",
     descEn: "L3 fallback when L1 whitelist & L2 judge do not approve (or judge is off/errors): `ask` (native human approval) or `deny` (strict unattended block).",
@@ -578,8 +578,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.timeoutMs",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "Judge Timeout (ms)",
     labelZh: "裁判超时时间 (ms)",
     descEn: "HTTP request timeout in milliseconds (1000 - 30000, default 8000).",
@@ -600,8 +600,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "judge.cacheTtlSec",
     tab: "permissions",
-    groupEn: "Layer-2.5 LLM Security Judge (Optional)",
-    groupZh: "Layer-2.5 灰区 LLM 安全裁判 (可选)",
+    groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
+    groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
     labelEn: "Allow Cache TTL (sec)",
     labelZh: "放行缓存有效期 (秒)",
     descEn: "Caches low-risk allow verdicts scoped to (conversationId + cwd + tool + args + userIntent). 0 disables cache.",
@@ -1343,8 +1343,10 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     rightRows.push(`${C.gray}${"-".repeat(Math.min(innerR, 38))}${C.reset}`);
     const capK = Math.round(state.config.contextCap / 1000);
     const judgeTag = state.config.autoApproveJudge.enabled
-      ? `${C.green}ON${C.reset} (${truncatePlain(state.config.autoApproveJudge.model || "unset", 16)})`
-      : `${C.gray}OFF${C.reset}`;
+      ? state.selections.moduleD === "unchanged"
+        ? `${C.yellow}ON${C.reset} (${tr(state.lang, "inactive: mode=unchanged", "未生效: 策略为原生")})`
+        : `${C.green}ON${C.reset} (${truncatePlain(state.config.autoApproveJudge.model || "unset", 14)}, L3:${state.config.autoApproveJudge.fallback})`
+      : `${C.gray}OFF${C.reset} (L3:${state.config.autoApproveJudge.fallback})`;
     rightRows.push(`  Tier 1 HUD   : ${state.selections.statusline?.enabled !== false ? `${C.green}ON${C.reset} (${state.selections.statusline?.preset})` : `${C.gray}OFF${C.reset}`}`);
     rightRows.push(`  Output Filter: ${state.selections.moduleB === "builtin-output-cap" ? `${C.green}ON${C.reset} (${state.outputCapBytes}B)` : `${C.gray}OFF${C.reset}`}`);
     rightRows.push(`  Auto-Approve : ${C.cyan}${state.selections.moduleD}${C.reset}`);

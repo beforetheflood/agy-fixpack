@@ -16,7 +16,7 @@ Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 nativ
 - **Issue**:
   - Locks each UI window 1:1 to a single `conversationId`, preventing seamless multi-generation `/clear` compaction within one continuous thread.
   - Enforces a cloud small-model review pass (`sir_flash_lite`) on Auto actions that cannot be disabled, burning extra quota and still falling back to manual approvals on edge cases.
-- **Why `agy-fixpack` wins**: Keeps native CLI execution under a deterministic local 3-layer `PreToolUse` gate while monitoring `cli-*.log` for `sir_flash_lite` volume cliffs (`4,400 / 5h`) and `severe_internal_risks_agy` bursts.
+- **Why `agy-fixpack` wins**: Keeps native CLI execution under a deterministic local L0–L3 whitelist-escalation `PreToolUse` gate (with optional reasoning-blind L2 LLM judge) while monitoring `cli-*.log` for `sir_flash_lite` volume cliffs (`4,400 / 5h`) and `severe_internal_risks_agy` bursts.
 
 ---
 
@@ -44,4 +44,4 @@ Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 nativ
 
 ## 7. Bundling External MCP Output Wrappers or Non-MIT Plugins
 - **MCP Turn-0 schema bloat**: External MCP servers inject extra tool definitions into every turn's system prefix, consuming context before work even starts. `agy-fixpack`'s built-in `output-filter` rewrites noisy commands transparently via `PreToolUse` with **zero** MCP tool schemas (`0` Turn-0 tokens) and caps stdout at `<= 7,900 B` (`<= 8,800 B` inline).
-- **License hygiene**: `mksglu/context-mode` uses Elastic License 2.0 (ELv2, source-available) and `Antigravity-agy-cmd` is unlicensed, making both incompatible with a permissive MIT distribution. `agy-fixpack` ships 100% clean-room MIT code while allowing users to opt into MIT-licensed external integrations (`INK-Q/agy-fast`, `zou172866/Antigravity-agy-dart`) if desired.
+- **License hygiene**: `mksglu/context-mode` uses Elastic License 2.0 (ELv2, source-available) and `Antigravity-agy-cmd` is unlicensed, making both incompatible with a permissive MIT distribution. `agy-fixpack` ships 100% clean-room MIT code with its own zero-MCP built-in `output-filter`.

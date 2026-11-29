@@ -1,11 +1,10 @@
-// Zero-dependency Layer 2.5 Grey-Zone LLM Security Classifier for agy-fixpack.
+// Zero-dependency L2 Grey-Zone LLM Security Classifier for agy-fixpack.
 // Inspired by Claude Code Auto Mode's reasoning-blind & output-blind classifier architecture:
-// - NEVER overrides Layer-1 deterministic hard-deny rules (runs strictly AFTER Layer 1 & Layer 2).
+// - NEVER overrides L0 deterministic hard-deny rules (runs strictly AFTER L0 & L1 whitelist).
 // - Feeds ONLY (1) genuine human user intent from transcript (strictly stripping assistant thoughts,
-//   tool outputs, repo rule injections, and synthetic markers), (2) workspace environment metadata,
-//   and (3) the single pending tool call isolated inside <untrusted_tool_call>.
-// - Strictly Fail-Closed: ONLY `decision === "allow" && risk === "low"` returns allow.
-//   Any medium/high risk, ask, timeout, HTTP error, or malformed JSON falls back to `ask` or `deny`.
+//   tool outputs, repo rule injections, and synthetic markers), (2) recent tool-call names & targets
+//   only (zero outputs), (3) workspace metadata, and (4) the single pending tool call inside <untrusted_tool_call>.
+// - Strictly Fail-Closed to L3 fallback (`ask` or `deny`): ONLY `decision === "allow" && risk === "low"` returns allow.
 
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -577,8 +576,8 @@ async function callOpenAiCompatibleJudge(url, body, apiKey, timeoutMs, fetchImpl
 }
 
 /**
- * Evaluates a Layer-3 grey-zone tool call using a fast, reasoning-blind LLM security classifier.
- * Strictly fail-closed on any ambiguity, medium/high risk, timeout, HTTP error, or parse error.
+ * Evaluates a grey-zone tool call (L2) using a fast, reasoning-blind & output-blind LLM security classifier.
+ * Strictly fail-closed to L3 fallback (`ask` or `deny`) on any ambiguity, medium risk, timeout, HTTP error, or parse error.
  */
 export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   const fallbackDecision = judgeConfig?.fallback === "deny" ? "deny" : "ask";
@@ -586,7 +585,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   if (!judgeConfig?.enabled || !url || !judgeConfig?.model) {
     return {
       decision: fallbackDecision,
-      reason: "Grey-zone tool use deferred (Layer-2.5 LLM judge not configured).",
+      reason: "Grey-zone tool use deferred to L3 fallback (L2 LLM judge not configured).",
     };
   }
 
@@ -612,7 +611,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   if (cached) {
     return {
       decision: "allow",
-      reason: `Allowed by agy-fixpack Layer-2.5 LLM judge (cached): ${cached.reason || "low-risk grey-zone action"}`,
+      reason: `Allowed by agy-fixpack L2 LLM judge (cached): ${cached.reason || "low-risk grey-zone action"}`,
       cached: true,
     };
   }
@@ -657,14 +656,14 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
       decision: fallbackDecision,
-      reason: `Layer-2.5 LLM judge unavailable (${msg}); fail-closed to ${fallbackDecision}.`,
+      reason: `L2 LLM judge unavailable (${msg}); L3 fallback -> ${fallbackDecision}.`,
     };
   }
 
   if (!response.ok) {
     return {
       decision: fallbackDecision,
-      reason: `Layer-2.5 LLM judge HTTP ${response.status}; fail-closed to ${fallbackDecision}.`,
+      reason: `L2 LLM judge HTTP ${response.status}; L3 fallback -> ${fallbackDecision}.`,
     };
   }
 
@@ -675,7 +674,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   } catch {
     return {
       decision: fallbackDecision,
-      reason: `Layer-2.5 LLM judge returned invalid HTTP JSON; fail-closed to ${fallbackDecision}.`,
+      reason: `L2 LLM judge returned invalid HTTP JSON; L3 fallback -> ${fallbackDecision}.`,
     };
   }
 
@@ -683,7 +682,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   if (!verdict) {
     return {
       decision: fallbackDecision,
-      reason: `Layer-2.5 LLM judge returned unparseable verdict; fail-closed to ${fallbackDecision}.`,
+      reason: `L2 LLM judge returned unparseable verdict; L3 fallback -> ${fallbackDecision}.`,
     };
   }
 
@@ -691,19 +690,19 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     writeJudgeCache(cacheFile, cacheKey, verdict.reason, judgeConfig.cacheTtlSec ?? 600, nowMs);
     return {
       decision: "allow",
-      reason: `Allowed by agy-fixpack Layer-2.5 LLM judge (low risk): ${verdict.reason}`,
+      reason: `Allowed by agy-fixpack L2 LLM judge (low risk): ${verdict.reason}`,
     };
   }
 
   if (verdict.decision === "deny" || verdict.risk === "high") {
     return {
       decision: "deny",
-      reason: `Blocked by agy-fixpack Layer-2.5 LLM judge (${verdict.risk} risk): ${verdict.reason || "security risk detected"}`,
+      reason: `Blocked by agy-fixpack L2 LLM judge (${verdict.risk} risk): ${verdict.reason || "security risk detected"}`,
     };
   }
 
   return {
     decision: fallbackDecision,
-    reason: `Escalated by agy-fixpack Layer-2.5 LLM judge (${verdict.risk} risk): ${verdict.reason || "requires confirmation"}`,
+    reason: `Escalated by agy-fixpack L2 LLM judge (${verdict.risk} risk) to L3 (${fallbackDecision}): ${verdict.reason || "requires confirmation"}`,
   };
 }
