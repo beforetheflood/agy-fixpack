@@ -562,10 +562,32 @@ export interface UninstallResult {
   removedManifest: boolean;
 }
 
+function isPosixZombie(pid: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen !== -1) {
+        const state = stat.slice(closeParen + 2).trim()[0];
+        return state === "Z";
+      }
+    }
+    const r = spawnSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8", timeout: 1500 });
+    if (r.status === 0) {
+      const st = r.stdout.trim();
+      return st.length === 0 || st.startsWith("Z");
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 function isPidAliveNow(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
+    return !isPosixZombie(pid);
   } catch (err) {
     return (err as { code?: string } | null)?.code === "EPERM";
   }
@@ -576,13 +598,13 @@ function readProcessCommandLine(pid: number): string | null {
     if (process.platform === "win32") {
       const r = spawnSync(
         "powershell.exe",
-        ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
-        { encoding: "utf8", timeout: 2500, windowsHide: true },
+        ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
+        { encoding: "utf8", timeout: 12_000, windowsHide: true },
       );
       if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
       return null;
     }
-    const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8", timeout: 1500 });
+    const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8", timeout: 2500 });
     if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
   } catch {
     // non-fatal
@@ -642,9 +664,9 @@ function stopRunningDaemonIfAny(stateDir: string): { stoppedPid: number | null; 
     }
   }
 
-  // Wait briefly (up to 600ms) to confirm the process actually exited before deleting daemon.pid
+  // Wait briefly (up to 1500ms) to confirm the process actually exited before deleting daemon.pid
   const waitBuf = new Int32Array(new SharedArrayBuffer(4));
-  const deadline = Date.now() + 600;
+  const deadline = Date.now() + 1500;
   while (Date.now() < deadline && isPidAliveNow(pid)) {
     Atomics.wait(waitBuf, 0, 0, 50);
   }
