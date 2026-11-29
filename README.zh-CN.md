@@ -2,7 +2,7 @@
 
 # agy-fixpack
 
-**专为 Google Antigravity CLI（`agy`）打造的轻量双层增强与稳定性修复套件。**
+**专为 Google Antigravity CLI（`agy`）打造的一体化、双层非侵入式修复与增强套件——使用体验与原生 `agy` 100% 一致。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933.svg)](https://nodejs.org/)
@@ -15,7 +15,11 @@
 
 ---
 
-**一句话概览** — `agy-fixpack` 专注于解决 Google Antigravity CLI（`agy`）在长程与无人值守工程任务中的核心痛点，不修改 `agy` 二进制文件，也绝不波及 `claude`、`codex`、`opencode`、`pi` 或普通终端。**Tier 1** 基于官方原生能力零守护进程运行（响应式底部状态栏、7.9 KB 输出压缩、三层智能审批、隔离规则、子代理与收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`100k–450k` 可调 4 层压缩、闭环缓存保活、云端安全哨兵与无头 `-p` 自动压缩接力）。
+> **完全非侵入式改造 · 100% 原生 `agy-cli` 使用体验**
+> - **零二进制修改、零覆盖用户配置**：全部基于 Antigravity 官方扩展点与可选外层包装实现；绝不覆盖你原有的 Hook、`AGENTS.md`、`settings.json`，绝不波及 `claude`、`codex`、`opencode`、`pi` 或普通终端，且支持 `agy-fixpack uninstall` 一键无损还原。
+> - **命令行与交互习惯完全一致**：继续在你习惯的任何终端、IDE 内置终端或 `herdr` 中使用完全相同的 `agy` 参数、斜杠命令、快捷键与退出码，无需改变任何工作流。
+
+**一句话概览** — **Tier 1** 基于官方原生能力零守护进程运行（响应式底部状态栏、7.9 KB 输出压缩、三层智能审批 + 可选灰区 LLM 裁判、带 1 行进度播报的隔离规则、子代理与收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`100k–450k` 可调 4 层压缩、闭环缓存保活、云端安全哨兵、无头 `-p` 自动压缩接力，以及已在 `herdr` 内复用绝不套娃）。
 
 ---
 

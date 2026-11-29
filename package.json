@@ -1,7 +1,7 @@
 {
   "name": "agy-fixpack",
   "version": "1.0.0",
-  "description": "All-in-one 2-tier harness fixpack for Google Antigravity CLI (agy): 7.9 KB active output filter, smart PreToolUse permission gate, responsive status bar HUD, customizable 100k-450k 4-layer compaction, closed-loop prompt-cache keepalive, and 100% CLI-compatible agy shim.",
+  "description": "All-in-one 2-tier non-intrusive fixpack for Google Antigravity CLI (agy): identical native CLI experience with 100k-450k custom context & 4-layer compaction, responsive status bar, 7.9 KB output filter, smart permissions, and cache keepalive.",
   "license": "MIT",
   "repository": {
     "type": "git",

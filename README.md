@@ -2,7 +2,7 @@
 
 # agy-fixpack
 
-**An all-in-one, 2-tier reliability & DX harness for Google Antigravity CLI (`agy`).**
+**An all-in-one, 2-tier non-intrusive fixpack for Google Antigravity CLI (`agy`) — identical native CLI experience, upgraded reliability.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933.svg)](https://nodejs.org/)
@@ -15,7 +15,11 @@
 
 ---
 
-**TL;DR** — `agy-fixpack` fixes the rough edges of long and unattended Google Antigravity CLI (`agy`) sessions without modifying the `agy` binary or touching your other coding agents (`claude`, `codex`, `opencode`, `pi`, or plain shells). It pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar, 7.9 KB command output compression, 3-layer permission gate, isolated workflow rules, subagent/stop guards, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, cloud safety monitoring, and a 100% `agy`-compatible drop-in wrapper).
+> **100% Non-Intrusive · 100% Native `agy` Experience**
+> - **Zero binary patching & zero config clobbering**: Built strictly on official Antigravity extension points and an optional outer wrapper. Your existing hooks, `AGENTS.md`, `settings.json`, and other agents (`claude`, `codex`, `opencode`, `pi`, plain shells) are never overwritten — and `agy-fixpack uninstall` reverts everything cleanly.
+> - **Identical day-to-day CLI workflow**: Keep using your favorite terminal, IDE terminal, or `herdr` multiplexer with the exact same `agy` flags, slash commands, shortcuts, and exit codes — nothing to relearn.
+
+**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar, 7.9 KB command output compression, 3-layer permission gate + optional reasoning-blind LLM judge, isolated rules with 1-line progress narration, subagent/stop guards, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting).
 
 ---
 
