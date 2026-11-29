@@ -18,10 +18,17 @@ const ANSI = {
   bold: "\x1B[1m",
   dim: "\x1B[2m",
   gray: "\x1B[90m",
+  white: "\x1B[37m",
+  brightWhite: "\x1B[97m",
   red: "\x1B[31m",
   green: "\x1B[32m",
+  brightGreen: "\x1B[92m",
   yellow: "\x1B[33m",
+  brightYellow: "\x1B[93m",
+  blue: "\x1B[34m",
+  brightBlue: "\x1B[94m",
   cyan: "\x1B[36m",
+  brightCyan: "\x1B[96m",
   magenta: "\x1B[35m",
 };
 
@@ -306,6 +313,9 @@ export function formatQuotaSummary(quota, opts = {}) {
   const maxBuckets = opts.maxBuckets ?? (compact ? 2 : 4);
   const activePool = detectModelQuotaPool(opts.modelLabel);
 
+  const colorize = Boolean(opts.colorize);
+  const sep = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";
+
   const source = Array.isArray(quota)
     ? quota
     : Array.isArray(quota.buckets)
@@ -336,12 +346,30 @@ export function formatQuotaSummary(quota, opts = {}) {
     const valStr = pct !== null ? `${pct}%` : formatCompactTokens(amt);
     const resetSec = extractQuotaResetSec(entry, nowMs);
     const resetStr = !compact && resetSec !== null && resetSec > 0 ? ` (${formatDurationShort(resetSec)})` : "";
-    const priority = activePool && meta.poolGroup === activePool ? 0 : meta.poolGroup === "other" ? 1 : 2;
-    items.push({ text: `${meta.label} ${valStr}${resetStr}`, priority, idx });
+    const isActivePool = Boolean(activePool && meta.poolGroup === activePool);
+    const priority = isActivePool ? 0 : meta.poolGroup === "other" ? 1 : 2;
+
+    let text;
+    if (colorize) {
+      const lblColor = isActivePool ? ANSI.cyan : ANSI.white;
+      const pctColor =
+        pct === null
+          ? ANSI.brightWhite
+          : pct < 20
+            ? `${ANSI.bold}${ANSI.red}`
+            : pct < 50
+              ? ANSI.yellow
+              : ANSI.green;
+      const styledReset = resetStr ? `${ANSI.white}${resetStr}${ANSI.reset}` : "";
+      text = `${lblColor}${meta.label}${ANSI.reset} ${pctColor}${valStr}${ANSI.reset}${styledReset}`;
+    } else {
+      text = `${meta.label} ${valStr}${resetStr}`;
+    }
+    items.push({ text, priority, idx });
   }
 
   items.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
-  return items.slice(0, maxBuckets).map((it) => it.text).join(" · ");
+  return items.slice(0, maxBuckets).map((it) => it.text).join(sep);
 }
 
 function isActiveAgentState(agentState) {
@@ -537,7 +565,7 @@ function renderProgressBar(usedTokens, capTokens, width, colorize) {
     return `[${bar}] ${usedStr} (${pctStr})`;
   }
   const color = pct >= 90 ? ANSI.red : pct >= 70 ? ANSI.yellow : ANSI.green;
-  return `${color}${bar}${ANSI.reset} ${color}${usedStr}${ANSI.reset} ${ANSI.dim}(${pctStr})${ANSI.reset}`;
+  return `${color}${bar}${ANSI.reset} ${color}${usedStr}${ANSI.reset} ${ANSI.white}(${pctStr})${ANSI.reset}`;
 }
 
 function extractSubagentAndTaskBadge(payload) {
@@ -556,39 +584,62 @@ function extractSubagentAndTaskBadge(payload) {
   return parts.join(" ");
 }
 
-function formatTier2Badge(runtimeCtx, compact) {
+function formatTier2Badge(runtimeCtx, compact, colorize = false) {
   const pr = runtimeCtx.paneRuntime;
+  const style = (text, color) => (colorize ? `${color}${text}${ANSI.reset}` : text);
   if (!pr) {
-    return runtimeCtx.keepaliveEnabled ? (compact ? "T2:KA" : "Tier2: KA ready") : "";
+    if (!runtimeCtx.keepaliveEnabled) return "";
+    return compact
+      ? style("T2:KA", ANSI.brightBlue)
+      : `${style("Tier2:", ANSI.brightBlue)} ${style("KA ready", ANSI.green)}`;
   }
   const pieces = [];
   const gen = typeof pr.generation === "number" && pr.generation >= 1 ? pr.generation : 1;
-  pieces.push(`Gen #${gen}`);
+  pieces.push(style(`Gen #${gen}`, ANSI.brightCyan));
 
   const ka = pr.keepalive && typeof pr.keepalive === "object" ? pr.keepalive : null;
   if (ka) {
     if (ka.abortedByCold120s) {
-      pieces.push("KA off(cold)");
+      pieces.push(style("KA off(cold)", ANSI.red));
     } else if (ka.downgradedTo120s) {
-      pieces.push("KA 120s");
+      pieces.push(style("KA 120s", ANSI.yellow));
     } else if (typeof ka.currentIntervalSec === "number" && ka.currentIntervalSec > 0) {
-      pieces.push(`KA ${ka.currentIntervalSec}s`);
+      pieces.push(style(`KA ${ka.currentIntervalSec}s`, ANSI.green));
     } else if (runtimeCtx.keepaliveEnabled) {
-      pieces.push("KA on");
+      pieces.push(style("KA on", ANSI.green));
     }
   }
   if (pr.precompute?.phase === "ready" && !compact) {
-    pieces.push("pre:ready");
+    pieces.push(style("pre:ready", ANSI.brightGreen));
   }
-  return compact ? pieces.join("·") : `Tier2: ${pieces.join(" · ")}`;
+  const joiner = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";
+  return compact ? pieces.join(colorize ? `${ANSI.gray}·${ANSI.reset}` : "·") : `${style("Tier2:", ANSI.brightBlue)} ${pieces.join(joiner)}`;
 }
 
 function truncateVisible(line, maxWidth) {
   if (!maxWidth || maxWidth <= 0) return line;
   if (stripAnsi(line).length <= maxWidth) return line;
-  // Strip ANSI if we must hard-truncate to guarantee zero broken escape codes and zero line wrap
-  const plain = stripAnsi(line);
-  return maxWidth > 1 ? `${plain.slice(0, maxWidth - 1)}…` : plain.slice(0, maxWidth);
+  const target = maxWidth > 1 ? maxWidth - 1 : maxWidth;
+  let visible = 0;
+  let out = "";
+  let hasAnsi = false;
+  let i = 0;
+  while (i < line.length && visible < target) {
+    if (line[i] === "\x1B" && line[i + 1] === "[") {
+      const mIdx = line.indexOf("m", i + 2);
+      if (mIdx !== -1) {
+        out += line.slice(i, mIdx + 1);
+        hasAnsi = true;
+        i = mIdx + 1;
+        continue;
+      }
+    }
+    out += line[i];
+    visible += 1;
+    i += 1;
+  }
+  const suffix = maxWidth > 1 ? "…" : "";
+  return hasAnsi ? `${out}${ANSI.reset}${suffix}` : `${out}${suffix}`;
 }
 
 /**
@@ -620,67 +671,94 @@ export function formatStatusLine(payload, opts = {}) {
 
   const modelRaw = normalizeModelLabel(safePayload.model);
   const modelText = shortenModelLabel(modelRaw, isNarrow || isMid);
-  const styledModel = colorize ? `${ANSI.bold}${ANSI.cyan}${modelText}${ANSI.reset}` : modelText;
+  const styledModel = colorize ? `${ANSI.bold}${ANSI.brightCyan}${modelText}${ANSI.reset}` : modelText;
 
   const barWidth = isNarrow ? 6 : isMid ? 8 : 10;
   const barText = renderProgressBar(metrics.usedTokens, contextCap, barWidth, colorize);
 
-  const sessionCachePct = metrics.sessionCacheHitRate !== null ? `${Math.round(metrics.sessionCacheHitRate * 100)}%` : null;
-  const todayCachePct = daily.todayCacheHitRate !== null ? `${Math.round(daily.todayCacheHitRate * 100)}%` : null;
+  const sessionCacheVal = metrics.sessionCacheHitRate !== null ? Math.round(metrics.sessionCacheHitRate * 100) : null;
+  const todayCacheVal = daily.todayCacheHitRate !== null ? Math.round(daily.todayCacheHitRate * 100) : null;
+  const sessionCachePct = sessionCacheVal !== null ? `${sessionCacheVal}%` : null;
+  const todayCachePct = todayCacheVal !== null ? `${todayCacheVal}%` : null;
+  const stylePct = (val, text) => {
+    if (!colorize || val === null) return text;
+    const c = val >= 75 ? ANSI.green : val >= 40 ? ANSI.yellow : ANSI.red;
+    return `${c}${text}${ANSI.reset}`;
+  };
   const tpsText = sl.showTps && daily.tps !== null && daily.tps > 0 ? `${daily.tps.toFixed(daily.tps >= 100 ? 0 : 1)} tok/s` : "";
 
   const agentState = String(safePayload.agent_state || safePayload.agentState || "").trim();
   const stateBadge =
     agentState && agentState !== "idle"
-      ? (colorize ? `${ANSI.magenta}${agentState}${ANSI.reset}` : agentState)
+      ? (colorize ? `${ANSI.bold}${ANSI.magenta}${agentState}${ANSI.reset}` : agentState)
       : "";
   const extraBadge = extractSubagentAndTaskBadge(safePayload);
   const quotaCompact = sl.showQuota
-    ? formatQuotaSummary(safePayload.quota, { nowMs, compact: true, maxBuckets: 1, modelLabel: modelRaw })
+    ? formatQuotaSummary(safePayload.quota, { nowMs, compact: true, maxBuckets: 1, modelLabel: modelRaw, colorize })
     : "";
   const quotaFull = sl.showQuota
-    ? formatQuotaSummary(safePayload.quota, { nowMs, compact: isMid, maxBuckets: isMid ? 2 : 4, modelLabel: modelRaw })
+    ? formatQuotaSummary(safePayload.quota, { nowMs, compact: isMid, maxBuckets: isMid ? 2 : 4, modelLabel: modelRaw, colorize })
     : "";
-  const tier2Text = sl.showTier2Status ? formatTier2Badge(runtimeCtx, isMid || isNarrow) : "";
+  const tier2Text = sl.showTier2Status ? formatTier2Badge(runtimeCtx, isMid || isNarrow, colorize) : "";
 
   const sep = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";
 
   // Tier 3 (<80 cols or compact preset): single crisp line
   if (isNarrow) {
     const segs = [styledModel, barText];
-    if (sessionCachePct) segs.push(`${sessionCachePct} cache`);
-    if (tpsText && width >= 65) segs.push(tpsText);
+    if (sessionCachePct) {
+      segs.push(colorize ? `${stylePct(sessionCacheVal, sessionCachePct)} ${ANSI.white}cache${ANSI.reset}` : `${sessionCachePct} cache`);
+    }
+    if (tpsText && width >= 65) segs.push(colorize ? `${ANSI.brightCyan}${tpsText}${ANSI.reset}` : tpsText);
     if (quotaCompact) segs.push(quotaCompact);
     if (tier2Text && width >= 72) segs.push(tier2Text);
     return truncateVisible(segs.join(sep), width);
   }
 
-  // Row 1 (normal bright): Model · Context Bar · State/Subagents · TPS
+  // Row 1 (primary high-contrast): Model · Context Bar · State/Subagents · TPS
   const row1Segs = [styledModel, barText];
   if (stateBadge) row1Segs.push(stateBadge);
-  if (extraBadge) row1Segs.push(extraBadge);
-  if (tpsText) row1Segs.push(colorize ? `${ANSI.cyan}${tpsText}${ANSI.reset}` : tpsText);
+  if (extraBadge) row1Segs.push(colorize ? `${ANSI.white}${extraBadge}${ANSI.reset}` : extraBadge);
+  if (tpsText) row1Segs.push(colorize ? `${ANSI.brightCyan}${tpsText}${ANSI.reset}` : tpsText);
   const row1 = truncateVisible(row1Segs.join(sep), width);
 
-  // Row 2 (muted dim gray): Cache + Daily stats · Quota · Tier-2
+  // Row 2 (crisp semantic colors — no washed-out dim+gray!): Cache + Daily stats · Quota · Tier-2 · Cost
   const row2Parts = [];
   if (sl.showDailyStats) {
     if (sessionCachePct && todayCachePct && isWide) {
-      row2Parts.push(`Cache ${sessionCachePct} (day ${todayCachePct})`);
+      row2Parts.push(
+        colorize
+          ? `${ANSI.white}Cache${ANSI.reset} ${stylePct(sessionCacheVal, sessionCachePct)} ${ANSI.white}(day ${todayCachePct})${ANSI.reset}`
+          : `Cache ${sessionCachePct} (day ${todayCachePct})`,
+      );
     } else if (sessionCachePct) {
-      row2Parts.push(`Cache ${sessionCachePct}`);
+      row2Parts.push(
+        colorize
+          ? `${ANSI.white}Cache${ANSI.reset} ${stylePct(sessionCacheVal, sessionCachePct)}`
+          : `Cache ${sessionCachePct}`,
+      );
     } else if (todayCachePct) {
-      row2Parts.push(`Day cache ${todayCachePct}`);
+      row2Parts.push(
+        colorize
+          ? `${ANSI.white}Day cache${ANSI.reset} ${stylePct(todayCacheVal, todayCachePct)}`
+          : `Day cache ${todayCachePct}`,
+      );
     }
     if (daily.todayTotalTokens > 0) {
-      row2Parts.push(`Today ${formatCompactTokens(daily.todayTotalTokens)} tok`);
+      const tokStr = `${formatCompactTokens(daily.todayTotalTokens)} tok`;
+      row2Parts.push(colorize ? `${ANSI.white}Today${ANSI.reset} ${ANSI.brightWhite}${tokStr}${ANSI.reset}` : `Today ${tokStr}`);
     }
   } else if (sessionCachePct) {
-    row2Parts.push(`Cache ${sessionCachePct}`);
+    row2Parts.push(
+      colorize
+        ? `${ANSI.white}Cache${ANSI.reset} ${stylePct(sessionCacheVal, sessionCachePct)}`
+        : `Cache ${sessionCachePct}`,
+    );
   }
 
   if (quotaFull) {
-    row2Parts.push(isWide && sl.preset === "full" ? `Quota ${quotaFull}` : quotaFull);
+    const qPrefix = isWide && sl.preset === "full" ? (colorize ? `${ANSI.white}Quota${ANSI.reset} ` : "Quota ") : "";
+    row2Parts.push(`${qPrefix}${quotaFull}`);
   }
   if (tier2Text) {
     row2Parts.push(tier2Text);
@@ -688,7 +766,8 @@ export function formatStatusLine(payload, opts = {}) {
   if (sl.preset === "full" && isWide) {
     const costUsd = numField(safePayload.cost, ["total_cost_usd", "totalCostUsd"]);
     if (costUsd !== null && costUsd > 0) {
-      row2Parts.push(`$${costUsd.toFixed(2)}`);
+      const costStr = `$${costUsd.toFixed(2)}`;
+      row2Parts.push(colorize ? `${ANSI.yellow}${costStr}${ANSI.reset}` : costStr);
     }
   }
 
@@ -696,8 +775,7 @@ export function formatStatusLine(payload, opts = {}) {
     return row1;
   }
 
-  const row2Plain = truncateVisible(row2Parts.join(" · "), width);
-  const row2 = colorize ? `${ANSI.dim}${ANSI.gray}${row2Plain}${ANSI.reset}` : row2Plain;
+  const row2 = truncateVisible(row2Parts.join(sep), width);
   return `${row1}\n${row2}`;
 }
 

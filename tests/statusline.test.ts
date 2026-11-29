@@ -237,6 +237,66 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
     }
   }, 20_000);
 
+  it("renders high-contrast semantic ANSI colors on Row 2 (not washed-out dim+gray) and preserves ANSI on truncation", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-color-"));
+    try {
+      mkdirSync(join(tmp, "agy-fixpack"), { recursive: true });
+      writeFileSync(
+        join(tmp, "agy-fixpack", "config.json"),
+        JSON.stringify({
+          contextCap: 400_000,
+          keepalive: { enabled: true },
+          statusline: { enabled: true, preset: "full", showTps: true, showDailyStats: true, showQuota: true, showTier2Status: true },
+        }),
+      );
+
+      const payload = {
+        conversation_id: "conv-color",
+        model: { display_name: "Gemini 4 Neon", effort: "high" },
+        agent_state: "idle",
+        terminal_width: 140,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 17_000,
+          total_output_tokens: 100,
+          current_usage: { input_tokens: 17_000, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+        quota: {
+          "gemini-5h": { remaining_fraction: 0.68, reset_in_seconds: 5940 },
+          "gemini-weekly": { remaining_fraction: 0.32, reset_in_seconds: 342_000 },
+          "3p-5h": { remaining_fraction: 1.0 },
+          "3p-weekly": { remaining_fraction: 0.12, reset_in_seconds: 86_400 },
+        },
+      };
+
+      const colored = formatStatusLine(payload, { stateDir: tmp, noColor: false });
+      const [row1, row2] = colored.split("\n");
+      expect(row1).toContain("\x1B[1m\x1B[96mGemini 4 Neon (high)\x1B[0m");
+      // Row 2 must NOT be wrapped in dim+gray
+      expect(row2.startsWith("\x1B[2m\x1B[90m")).toBe(false);
+      // Today value in brightWhite, active Gem pool label in cyan, traffic-light pcts (68% green, 32% yellow, 12% bold red), Tier2 in brightBlue + KA ready in green
+      expect(row2).toContain("\x1B[97m17.1k tok\x1B[0m");
+      expect(row2).toContain("\x1B[36mGem-5h\x1B[0m \x1B[32m68%\x1B[0m");
+      expect(row2).toContain("\x1B[36mGem-wk\x1B[0m \x1B[33m32%\x1B[0m");
+      expect(row2).toContain("\x1B[37m3P-wk\x1B[0m \x1B[1m\x1B[31m12%\x1B[0m");
+      expect(row2).toContain("\x1B[94mTier2:\x1B[0m \x1B[32mKA ready\x1B[0m");
+
+      // Truncated wide line (e.g. 110 cols) still preserves ANSI colors and closes cleanly with reset
+      const truncated = formatStatusLine({ ...payload, terminal_width: 110 }, { stateDir: tmp, noColor: false });
+      const [, truncRow2] = truncated.split("\n");
+      expect(stripAnsi(truncRow2).length).toBeLessThanOrEqual(110);
+      expect(truncRow2).toContain("\x1B[36mGem-5h\x1B[0m");
+      expect(truncRow2.endsWith("\x1B[0m…") || !truncRow2.endsWith("…")).toBe(true);
+
+      // NO_COLOR strips all ANSI
+      const plain = formatStatusLine(payload, { stateDir: tmp, noColor: true });
+      expect(plain).not.toContain("\x1B[");
+      expect(plain).toContain("Today 17.1k tok · Quota Gem-5h 68% (1h39m) · Gem-wk 32% (3d23h) · 3P-5h 100% · 3P-wk 12% (1d) · Tier2: KA ready");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("agy-binding installs/backs up/restores settings.json statusLine without touching verbosity, showThinking, or other keys", () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-settings-"));
     try {

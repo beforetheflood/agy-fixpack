@@ -97,6 +97,23 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 
 ---
 
+## Design Ideas (Why It's Built This Way)
+
+Rather than a dry technical spec, here is the plain-English thinking behind the five core choices in `agy-fixpack`:
+
+1. **Why a 2-Tier non-intrusive split instead of binary patching or ACP?**
+   - Everything official `agy` extension points (`hooks.json`, `settings.json` `statusLine`, isolated rules) can handle lives in zero-daemon **Tier 1** — instant setup, byte-exact revert on uninstall. Only cross-session orchestration (custom-cap compaction, cache keepalive) sits in optional **Tier 2**, reusing your existing `herdr` pane with zero nesting or hosting plain terminals transparently so day-to-day `agy` usage feels completely native.
+2. **Custom compaction: why 4 layers (L0–L3) instead of one LLM summary?**
+   - Pure LLM summaries routinely drop exact modified paths, the last compiler error, or a strict constraint you just typed. We separate **programmatically extracted hard facts (L0)**, a **structured 7-section summary (L1)**, your **verbatim recent messages (L2)**, and the **raw transcript pointer (L3)**. Interactive compaction waits to confirm `/clear` actually rotated to a new session ID before delivering the handoff, while headless `-p` halts cleanly at your cap and relays across `--conversation` IDs. Just as importantly, we intentionally leave **subagent context and compaction 100% untouched** — cutting off a subagent without seamless handoff compensation would only degrade native reliability.
+3. **7.9 KB output trimming: why transparent command wrapping instead of an MCP server?**
+   - External MCP tools inject extra tool schemas into Turn 0 on every conversation. Instead, a lightweight `PreToolUse` hook transparently wraps noisy build/test commands on the fly, strips ANSI/progress clutter, prioritizes failure lines, stays below `agy`'s disk-spill threshold, and preserves exact exit codes on both POSIX and Windows PowerShell — with **zero** startup token overhead.
+4. **L0–L3 permission gate: why whitelist-first with progressive escalation?**
+   - All-auto is risky; prompting on every `git status` kills flow. We narrow **L0** hard-deny to genuinely catastrophic/credential/global-config actions, auto-allow safe routine workspace ops in **L1** (0 ms), and optionally let a **reasoning-blind & output-blind L2 LLM judge** (inspired by Claude Code Auto Mode — seeing only user intent + recent tool names/targets, never assistant thoughts or tool outputs) approve clearly aligned grey-zone calls. Anything not approved drops cleanly into **L3** fallback (`ask` for native human confirmation or `deny` for strict unattended runs).
+5. **Closed-loop cache keepalive: why not a dumb periodic timer?**
+   - Blind heartbeats burn quota once a cache actually expires. We warm only sessions above `120k` tokens using model-aware intervals (Gemini 4 / Claude), verify real cache-hit telemetry on every ping, tighten once to `120s` on a miss, and abort immediately if a cold miss persists.
+
+---
+
 ## How It Works
 
 `agy-fixpack` never modifies or binary-patches `agy`. Every capability is built on official Antigravity extension points and clean outer orchestration:
