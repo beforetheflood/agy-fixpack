@@ -1,6 +1,6 @@
 <div align="center">
 
-# agy-fixpack
+# AGY Fixpack
 
 **专为 Google Antigravity CLI（`agy`）打造的一体化、双层非侵入式修复与增强套件——使用体验与原生 `agy` 100% 一致。**
 

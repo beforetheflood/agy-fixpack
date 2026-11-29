@@ -1310,7 +1310,7 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
   };
 
   // Top title bar
-  const titleText = tr(state.lang, " agy-fixpack Studio Configurator ", " agy-fixpack 交互式配置面板 ");
+  const titleText = tr(state.lang, " AGY Fixpack Studio Configurator ", " AGY Fixpack 交互式配置面板 ");
   const dirtyBadge = state.dirty
     ? `${C.yellow}${C.bold}* ${tr(state.lang, "UNSAVED", "未保存")}${C.reset}`
     : `${C.green}OK ${tr(state.lang, "SYNCED", "已同步")}${C.reset}`;

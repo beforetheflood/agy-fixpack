@@ -1,4 +1,4 @@
-# `agy-fixpack` Design Ideas: The Thinking Behind Each Solution
+# AGY Fixpack Design Ideas: The Thinking Behind Each Solution
 
 [简体中文](design-ideas.zh-CN.md) | **English**
 

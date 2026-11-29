@@ -1,6 +1,6 @@
 <div align="center">
 
-# agy-fixpack
+# AGY Fixpack
 
 **An all-in-one, 2-tier non-intrusive fixpack for Google Antigravity CLI (`agy`) — identical native CLI experience, upgraded reliability.**
 

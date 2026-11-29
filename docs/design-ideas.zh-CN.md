@@ -1,4 +1,4 @@
-# `agy-fixpack` 设计思路：我们是怎么想、为什么这么做的
+# AGY Fixpack 设计思路：我们是怎么想、为什么这么做的
 
 **简体中文** | [English](design-ideas.md)
 
