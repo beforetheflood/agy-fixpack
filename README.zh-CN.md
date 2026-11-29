@@ -31,7 +31,7 @@
 | **超过 10 KB 的测试/构建日志会落盘**，额外浪费轮次 | **透明 7.9 KB 输出精简** 自动提取报错上下文、折叠进度条噪声、严格保留退出码，且启动时 **零额外工具 Schema 开销**。 |
 | **权限二选一困境**（裸跑 `--dangerously-skip-permissions` 太危险，手动确认太频繁） | **三层智能审批门禁** 硬性拦截凭据、软链接逃逸、破坏性命令与云元数据 SSRF，自动放行安全读写与测试命令，仅在灰区操作弹窗确认。 |
 | **等待构建或思考时前缀缓存过期** | **闭环前缀缓存保活** 仅在 `>= 120k` 时启用（Gemini 4 `195s` / Claude `270s`，未命中自动降级为 `120s`，冷掉自动中止）。 |
-| **额度暗坑与死循环**（自定义 Agent 4 倍扣费、动态 Hook 污染首轮缓存、子代理跑到 1M） | **`doctor` 提前体检 + 内置护栏** 一键排查 4 倍扣费与缓存污染，子代理 `340k` 提醒 / `400k` 熔断，收尾无进展自动放行防卡死。 |
+| **额度暗坑与死循环**（自定义 Agent 4 倍扣费、动态 Hook 污染首轮缓存） | **`doctor` 提前体检 + 收尾护栏** 一键排查 4 倍扣费与缓存污染，收尾无进展自动放行防卡死；子代理上下文与压缩完全交由 `agy` 原生管理，不做干涉。 |
 
 ---
 
@@ -203,7 +203,7 @@ agy-fixpack feature uninstall <功能ID>
 | `output-filter` | T1 | 开启 | `mode=builtin-output-cap\|agy-fast\|agy-dart\|none`、`capBytes=7900`（`1024–65536`） |
 | `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`，可选灰区裁判：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec` |
 | `rules` | T1 | 开启 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`subagentIsolation`、`narrateProgress` |
-| `subagent-guard` | T1 | 开启 | `enabled=true\|false`、`warnTokens=340000`、`hardLimitTokens=400000`（`<=450000`） |
+| `subagent-guard` | T1 | 按设计停用 | 不干涉子代理上下文、不做预警或压缩，子代理完全交由 `agy` 原生管理 |
 | `stop-guard` | T1 | 可选 | `enabled=true\|false`（最多 3 次重试 + 无代码进展自动放行） |
 | `session-binding` | T1 | 开启 | `enabled=true\|false`（同时兼容 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`） |
 | `agy-shim` | T2 | 可选 | `enabled=true\|false`（跨平台无损 PATH 包装器，绝不改动原生二进制） |

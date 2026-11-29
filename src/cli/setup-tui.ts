@@ -79,9 +79,9 @@ export interface TuiState {
 }
 
 const TABS: Array<{ id: TuiTabId; num: string; labelEn: string; labelZh: string }> = [
-  { id: "tier1", num: "1", labelEn: "Tier 1 · Native CLI", labelZh: "Tier 1 · 原生 CLI" },
+  { id: "tier1", num: "1", labelEn: "Tier 1 - Native CLI", labelZh: "Tier 1 - 原生 CLI" },
   { id: "permissions", num: "2", labelEn: "Permissions & Judge", labelZh: "权限 & LLM 裁判" },
-  { id: "tier2", num: "3", labelEn: "Tier 2 · Compaction", labelZh: "Tier 2 · 压缩保活" },
+  { id: "tier2", num: "3", labelEn: "Tier 2 - Compaction", labelZh: "Tier 2 - 压缩保活" },
 ];
 
 const PRESET_ORDER: TuiPresetId[] = ["unattended", "tier1-only", "minimal"];
@@ -144,22 +144,52 @@ export function displayWidth(str: string): number {
 export function truncatePlain(str: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
   if (displayWidth(str) <= maxWidth) return str;
+  if (maxWidth <= 3) return ".".repeat(maxWidth);
   let out = "";
   let w = 0;
-  const target = Math.max(0, maxWidth - 1);
+  const target = maxWidth - 3;
   for (const ch of str) {
     const cw = isWideCodePoint(ch.codePointAt(0) ?? 0) ? 2 : 1;
     if (w + cw > target) break;
     out += ch;
     w += cw;
   }
-  return `${out}…`;
+  return `${out}...`;
+}
+
+export function truncateAnsi(str: string, maxWidth: number): string {
+  if (maxWidth <= 0) return "";
+  if (displayWidth(str) <= maxWidth) return str;
+  let out = "";
+  let w = 0;
+  let i = 0;
+  let sawAnsi = false;
+  while (i < str.length) {
+    if (str[i] === "\x1b" && str[i + 1] === "[") {
+      const end = str.indexOf("m", i);
+      if (end > i) {
+        out += str.slice(i, end + 1);
+        sawAnsi = true;
+        i = end + 1;
+        continue;
+      }
+    }
+    const cp = str.codePointAt(i) ?? 0;
+    const ch = String.fromCodePoint(cp);
+    const cw = isWideCodePoint(cp) ? 2 : 1;
+    if (w + cw > maxWidth) break;
+    out += ch;
+    w += cw;
+    i += ch.length;
+  }
+  return sawAnsi ? `${out}${C.reset}` : out;
 }
 
 export function padAnsi(str: string, width: number): string {
-  const w = displayWidth(str);
-  if (w >= width) return str;
-  return str + " ".repeat(width - w);
+  const clamped = displayWidth(str) > width ? truncateAnsi(str, width) : str;
+  const w = displayWidth(clamped);
+  if (w >= width) return clamped;
+  return clamped + " ".repeat(width - w);
 }
 
 function wrapText(text: string, maxWidth: number): string[] {
@@ -408,67 +438,6 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     getValue: (s) => s.sessionBinding,
     setValue: (s, v) => {
       s.sessionBinding = Boolean(v);
-      return null;
-    },
-  },
-  {
-    id: "guards.subagentGuard",
-    tab: "tier1",
-    groupEn: "Lifecycle Guards",
-    groupZh: "生命周期守卫",
-    labelEn: "Subagent Budget Guard",
-    labelZh: "子代理预算与三振熔断",
-    descEn: "PreInvocation hook: warns subagents at warnTokens, terminates runaway subagents at hardLimitTokens, and runs 3-strike ledger.",
-    descZh: "PreInvocation 守卫：子代理达预警线注入收尾提示、达硬上限自动熔断，并提供主会话 3-strike 故障提示。",
-    kind: "bool",
-    getValue: (s) => s.selections.moduleA.subagentBudgetGuard,
-    setValue: (s, v) => {
-      s.selections.moduleA.subagentBudgetGuard = Boolean(v);
-      s.config.subagent.enabled = Boolean(v);
-      return null;
-    },
-  },
-  {
-    id: "guards.subagentWarn",
-    tab: "tier1",
-    groupEn: "Lifecycle Guards",
-    groupZh: "生命周期守卫",
-    labelEn: "Subagent Warn Tokens",
-    labelZh: "子代理软预警阈值",
-    descEn: "Token count at which subagents receive a one-time handoff warning (50,000 - 440,000, default 340,000).",
-    descZh: "子代理收到一次性收尾预警的 Token 阈值（50,000 - 440,000，默认 340,000）。",
-    kind: "number",
-    min: 50_000,
-    max: 440_000,
-    step: 10_000,
-    unit: "tok",
-    getValue: (s) => s.config.subagent.warnTokens,
-    setValue: (s, v) => {
-      const n = Number(v);
-      if (!Number.isFinite(n) || n < 50_000 || n > 440_000) return "Range: 50000 - 440000";
-      s.config.subagent.warnTokens = Math.floor(n);
-      return null;
-    },
-  },
-  {
-    id: "guards.subagentHard",
-    tab: "tier1",
-    groupEn: "Lifecycle Guards",
-    groupZh: "生命周期守卫",
-    labelEn: "Subagent Hard Limit",
-    labelZh: "子代理硬熔断上限",
-    descEn: "Token count at which runaway subagents are terminated to prevent 1M context blowup (80,000 - 450,000).",
-    descZh: "子代理硬熔断终止的 Token 上限，防止 1M 上下文失控（80,000 - 450,000）。",
-    kind: "number",
-    min: 80_000,
-    max: 450_000,
-    step: 10_000,
-    unit: "tok",
-    getValue: (s) => s.config.subagent.hardLimitTokens,
-    setValue: (s, v) => {
-      const n = Number(v);
-      if (!Number.isFinite(n) || n < 80_000 || n > 450_000) return "Range: 80000 - 450000";
-      s.config.subagent.hardLimitTokens = Math.floor(n);
       return null;
     },
   },
@@ -1253,53 +1222,55 @@ function formatFieldValueBadge(field: TuiFieldDef, state: TuiState, isSelected: 
   const val = field.getValue(state);
   if (field.kind === "bool") {
     return val
-      ? `${C.brightGreen}${C.bold}[ ● ON  ]${C.reset}`
-      : `${C.gray}[ ○ OFF ]${C.reset}`;
+      ? `${C.brightGreen}${C.bold}[ ON  ]${C.reset}`
+      : `${C.gray}[ OFF ]${C.reset}`;
   }
   if (field.kind === "select") {
     const opt = field.options?.find((o) => o.value === String(val));
     const label = opt ? (state.lang === "zh" ? opt.labelZh : opt.labelEn) : String(val);
     const color = isSelected ? `${C.brightCyan}${C.bold}` : C.cyan;
-    return `${color}‹ ${truncatePlain(label, 22)} ›${C.reset}`;
+    return `${color}< ${truncatePlain(label, 20)} >${C.reset}`;
   }
   if (field.kind === "number") {
     const numStr = `${Number(val).toLocaleString()}${field.unit ? ` ${field.unit}` : ""}`;
     const color = isSelected ? `${C.yellow}${C.bold}` : C.yellow;
-    return `${color}‹ ${numStr} ›${C.reset}`;
+    return `${color}< ${numStr} >${C.reset}`;
   }
   const txt = String(val ?? "").trim();
   if (!txt) {
-    return `${C.gray}[ ${truncatePlain(field.placeholder || "(empty)", 22)} ]${C.reset}`;
+    return `${C.gray}[ ${truncatePlain(field.placeholder || "(empty)", 20)} ]${C.reset}`;
   }
-  return `${C.yellow}[ ${truncatePlain(txt, 22)} ]${C.reset}`;
+  return `${C.yellow}[ ${truncatePlain(txt, 20)} ]${C.reset}`;
 }
 
 export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string {
-  const width = Math.max(64, Math.min(132, cols));
+  // Keep 2-column right margin + 100% pure ASCII box chrome so Chinese Windows conhost/WT NEVER wraps
+  const safeCols = Math.max(64, cols - 2);
+  const width = Math.min(124, safeCols);
   const height = Math.max(18, rows);
   const innerW = width - 2;
   const splitMode = width >= 92;
-  const leftW = splitMode ? Math.floor(innerW * 0.57) : innerW;
+  const leftW = splitMode ? Math.floor(innerW * 0.56) : innerW;
   const rightW = splitMode ? innerW - leftW - 1 : 0;
 
   const lines: string[] = [];
-  const hr = (l: string, m: string, r: string, splitAt?: number): string => {
+  const hr = (splitAt?: number): string => {
     if (splitAt !== undefined) {
-      return `${C.gray}${l}${"─".repeat(splitAt)}${m}${"─".repeat(innerW - splitAt - 1)}${r}${C.reset}`;
+      return `${C.gray}+${"-".repeat(splitAt)}+${"-".repeat(innerW - splitAt - 1)}+${C.reset}`;
     }
-    return `${C.gray}${l}${"─".repeat(innerW)}${r}${C.reset}`;
+    return `${C.gray}+${"-".repeat(innerW)}+${C.reset}`;
   };
 
   // Top title bar
   const titleText = tr(state.lang, " agy-fixpack Studio Configurator ", " agy-fixpack 交互式配置面板 ");
   const dirtyBadge = state.dirty
-    ? `${C.yellow}${C.bold}● ${tr(state.lang, "UNSAVED", "未保存")}${C.reset}`
-    : `${C.green}✓ ${tr(state.lang, "SYNCED", "已同步")}${C.reset}`;
+    ? `${C.yellow}${C.bold}* ${tr(state.lang, "UNSAVED", "未保存")}${C.reset}`
+    : `${C.green}OK ${tr(state.lang, "SYNCED", "已同步")}${C.reset}`;
   const langBadge = `${C.gray}[${state.lang === "zh" ? "中文" : "EN"}: L]${C.reset}`;
   const rightTop = ` ${dirtyBadge} ${langBadge} `;
   const fillCount = Math.max(1, innerW - displayWidth(titleText) - displayWidth(rightTop));
   lines.push(
-    `${C.gray}┌${C.reset}${C.brightCyan}${C.bold}${titleText}${C.reset}${C.gray}${"─".repeat(fillCount)}${C.reset}${rightTop}${C.gray}┐${C.reset}`,
+    `${C.gray}+${C.reset}${C.brightCyan}${C.bold}${titleText}${C.reset}${C.gray}${"-".repeat(fillCount)}${C.reset}${rightTop}${C.gray}+${C.reset}`,
   );
 
   // Tab bar
@@ -1310,8 +1281,8 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
       : `${C.dim} ${lbl} ${C.reset}`;
   });
   const tabLine = ` ${tabParts.join("  ")}`;
-  lines.push(`${C.gray}│${C.reset}${padAnsi(tabLine, innerW)}${C.gray}│${C.reset}`);
-  lines.push(hr("├", "┬", "┤", splitMode ? leftW : undefined));
+  lines.push(`${C.gray}|${C.reset}${padAnsi(tabLine, innerW)}${C.gray}|${C.reset}`);
+  lines.push(hr(splitMode ? leftW : undefined));
 
   // Build left-pane visual rows (group headers + selectable items)
   const fields = fieldsForTab(state.tab);
@@ -1328,7 +1299,7 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     if (group !== lastGroup) {
       if (visualRows.length > 0) visualRows.push({ text: "", fieldIndex: null });
       visualRows.push({
-        text: `  ${C.cyan}${C.bold}▼ ${truncatePlain(group, leftW - 5)}${C.reset}`,
+        text: `  ${C.cyan}${C.bold}== ${truncatePlain(group, leftW - 6)}${C.reset}`,
         fieldIndex: null,
       });
       lastGroup = group;
@@ -1338,11 +1309,11 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
 
     const badge = formatFieldValueBadge(f, state, isSel);
     const badgeW = displayWidth(badge);
-    const maxLblW = Math.max(12, leftW - badgeW - 6);
+    const maxLblW = Math.max(10, leftW - badgeW - 6);
     const rawLbl = state.lang === "zh" ? f.labelZh : f.labelEn;
     const lbl = truncatePlain(rawLbl, maxLblW);
     const gap = Math.max(1, leftW - 4 - displayWidth(lbl) - badgeW - 1);
-    const pointer = isSel ? `${C.brightCyan}${C.bold}❯${C.reset}` : " ";
+    const pointer = isSel ? `${C.brightCyan}${C.bold}>${C.reset}` : " ";
     const styledLbl = isSel ? `${C.white}${C.bold}${lbl}${C.reset}` : lbl;
     visualRows.push({
       text: ` ${pointer} ${styledLbl}${" ".repeat(gap)}${badge} `,
@@ -1368,15 +1339,16 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     const activeTitle = state.lang === "zh" ? activeField.labelZh : activeField.labelEn;
     const activeDesc = state.lang === "zh" ? activeField.descZh : activeField.descEn;
     rightRows.push(`${C.brightCyan}${C.bold}${truncatePlain(activeTitle, innerR)}${C.reset}`);
-    rightRows.push(`${C.gray}${"─".repeat(Math.min(innerR, 38))}${C.reset}`);
+    rightRows.push(`${C.gray}${"-".repeat(Math.min(innerR, 38))}${C.reset}`);
     for (const wl of wrapText(activeDesc, innerR)) {
       rightRows.push(wl);
     }
     if (activeField.kind === "number" && activeField.min !== undefined && activeField.max !== undefined) {
       rightRows.push("");
-      rightRows.push(
-        `${C.dim}${tr(state.lang, "Range", "取值范围")}: ${activeField.min.toLocaleString()} - ${activeField.max.toLocaleString()} (${tr(state.lang, "←/→ step, Enter edit", "←/→ 步进，回车手输")})${C.reset}`,
-      );
+      const rangeLine = `${tr(state.lang, "Range", "取值范围")}: ${activeField.min.toLocaleString()} - ${activeField.max.toLocaleString()} (${tr(state.lang, "Left/Right step, Enter edit", "左右键步进，回车手输")})`;
+      for (const wl of wrapText(rangeLine, innerR)) {
+        rightRows.push(`${C.dim}${wl}${C.reset}`);
+      }
     } else if (activeField.kind === "text") {
       rightRows.push("");
       rightRows.push(`${C.dim}${tr(state.lang, "Press Enter to edit text", "按 Enter 编辑文本")}${C.reset}`);
@@ -1384,7 +1356,7 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
 
     rightRows.push("");
     rightRows.push(`${C.cyan}${C.bold}${tr(state.lang, "Summary / Live Config", "当前配置摘要")}${C.reset}`);
-    rightRows.push(`${C.gray}${"─".repeat(Math.min(innerR, 38))}${C.reset}`);
+    rightRows.push(`${C.gray}${"-".repeat(Math.min(innerR, 38))}${C.reset}`);
     const capK = Math.round(state.config.contextCap / 1000);
     const judgeTag = state.config.autoApproveJudge.enabled
       ? `${C.green}ON${C.reset} (${truncatePlain(state.config.autoApproveJudge.model || "unset", 16)})`
@@ -1394,7 +1366,7 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     rightRows.push(`  Auto-Approve : ${C.cyan}${state.selections.moduleD}${C.reset}`);
     rightRows.push(`  LLM Judge    : ${judgeTag}`);
     rightRows.push(`  Compaction   : ${state.selections.moduleA.contextCompaction400k ? `${C.green}ON${C.reset} (${capK}k)` : `${C.gray}OFF${C.reset}`}`);
-    rightRows.push(`  Keepalive    : ${state.selections.moduleA.keepaliveCacheWarm ? `${C.green}ON${C.reset}` : `${C.gray}OFF${C.reset}`}  ·  Shim: ${state.selections.agyShim ? `${C.green}ON${C.reset}` : `${C.gray}OFF${C.reset}`}`);
+    rightRows.push(`  Keepalive    : ${state.selections.moduleA.keepaliveCacheWarm ? `${C.green}ON${C.reset}` : `${C.gray}OFF${C.reset}`}  |  Shim: ${state.selections.agyShim ? `${C.green}ON${C.reset}` : `${C.gray}OFF${C.reset}`}`);
   }
 
   for (let r = 0; r < bodyH; r += 1) {
@@ -1403,19 +1375,19 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     if (splitMode) {
       const rText = rightRows[r] ?? "";
       lines.push(
-        `${C.gray}│${C.reset}${padAnsi(leftText, leftW)}${C.gray}│${C.reset} ${padAnsi(rText, rightW - 2)} ${C.gray}│${C.reset}`,
+        `${C.gray}|${C.reset}${padAnsi(leftText, leftW)}${C.gray}|${C.reset} ${padAnsi(rText, rightW - 2)} ${C.gray}|${C.reset}`,
       );
     } else {
-      lines.push(`${C.gray}│${C.reset}${padAnsi(leftText, innerW)}${C.gray}│${C.reset}`);
+      lines.push(`${C.gray}|${C.reset}${padAnsi(leftText, innerW)}${C.gray}|${C.reset}`);
     }
   }
 
-  lines.push(hr("├", "┴", "┤", splitMode ? leftW : undefined));
+  lines.push(hr(splitMode ? leftW : undefined));
 
   // Compact-mode active description row
   if (!splitMode) {
     const desc = state.lang === "zh" ? activeField.descZh : activeField.descEn;
-    lines.push(`${C.gray}│${C.reset} ${padAnsi(`${C.dim}${truncatePlain(desc, innerW - 2)}${C.reset}`, innerW - 2)} ${C.gray}│${C.reset}`);
+    lines.push(`${C.gray}|${C.reset} ${padAnsi(`${C.dim}${truncatePlain(desc, innerW - 2)}${C.reset}`, innerW - 2)} ${C.gray}|${C.reset}`);
   }
 
   // Status / modal / inline editor row
@@ -1423,15 +1395,15 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
   if (state.mode === "edit") {
     const lbl = state.lang === "zh" ? activeField.labelZh : activeField.labelEn;
     const errPart = state.editError ? `  ${C.red}(${state.editError})${C.reset}` : "";
-    statusLine = `${C.yellow}${C.bold}✎ ${lbl}:${C.reset} ${C.white}${state.editBuffer}${C.brightCyan}█${C.reset}${errPart}  ${C.gray}[Enter ${tr(state.lang, "OK", "确认")} / Esc ${tr(state.lang, "Cancel", "取消")}]${C.reset}`;
+    statusLine = `${C.yellow}${C.bold}[EDIT] ${lbl}:${C.reset} ${C.white}${state.editBuffer}${C.brightCyan}_${C.reset}${errPart}  ${C.gray}[Enter ${tr(state.lang, "OK", "确认")} / Esc ${tr(state.lang, "Cancel", "取消")}]${C.reset}`;
   } else if (state.mode === "confirm-uninstall") {
-    statusLine = `${C.red}${C.bold}⚠ ${tr(state.lang, "Uninstall all agy-fixpack hooks, rules, statusLine, shim & stop daemon? [Y] Confirm / [N] Cancel", "确认完整卸载所有 Hook、规则、状态栏、Shim 并停止后台守护进程？[Y] 确认 / [N] 取消")}${C.reset}`;
+    statusLine = `${C.red}${C.bold}[!] ${tr(state.lang, "Uninstall all agy-fixpack hooks, rules, statusLine, shim & stop daemon? [Y] Confirm / [N] Cancel", "确认完整卸载所有 Hook、规则、状态栏、Shim 并停止后台守护进程？[Y] 确认 / [N] 取消")}${C.reset}`;
   } else if (state.mode === "confirm-quit") {
-    statusLine = `${C.yellow}${C.bold}⚠ ${tr(state.lang, "You have unsaved changes. [S] Save & Exit  [D] Discard & Exit  [Esc] Stay", "您有尚未保存的修改：[S] 保存并退出  [D] 放弃并退出  [Esc] 返回")}${C.reset}`;
+    statusLine = `${C.yellow}${C.bold}[!] ${tr(state.lang, "You have unsaved changes. [S] Save & Exit  [D] Discard & Exit  [Esc] Stay", "您有尚未保存的修改：[S] 保存并退出  [D] 放弃并退出  [Esc] 返回")}${C.reset}`;
   } else if (state.toast) {
     const color = state.toast.kind === "ok" ? C.brightGreen : state.toast.kind === "err" ? C.red : C.brightCyan;
-    const icon = state.toast.kind === "ok" ? "✓" : state.toast.kind === "err" ? "✗" : "ℹ";
-    statusLine = `${color}${icon} ${truncatePlain(state.toast.text, innerW - 4)}${C.reset}`;
+    const icon = state.toast.kind === "ok" ? "[OK]" : state.toast.kind === "err" ? "[ERR]" : "[i]";
+    statusLine = `${color}${icon} ${truncatePlain(state.toast.text, innerW - 8)}${C.reset}`;
   } else {
     statusLine = `${C.dim}${tr(
       state.lang,
@@ -1439,16 +1411,16 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
       "提示：按 [P] 快速切换预设（推荐 / 仅 Tier-1 / 极简），按 [S] 保存并立即生效。",
     )}${C.reset}`;
   }
-  lines.push(`${C.gray}│${C.reset} ${padAnsi(statusLine, innerW - 2)} ${C.gray}│${C.reset}`);
+  lines.push(`${C.gray}|${C.reset} ${padAnsi(statusLine, innerW - 2)} ${C.gray}|${C.reset}`);
 
-  // Hotkey legend bar
+  // Hotkey legend bar (100% ASCII arrows/labels for CJK conhost alignment)
   const keysBar = tr(
     state.lang,
-    " ↑↓ Move   Space/Enter Toggle/Edit   ←→ Adjust   Tab/1-3 Tabs   P Preset   L 中文/EN   S Save   U Uninstall   Q Quit",
-    " ↑↓ 移动   Space/Enter 切换/编辑   ←→ 步进   Tab/1-3 切页   P 预设   L 语言   S 保存   U 卸载   Q 退出",
+    " Up/Dn Move  Space/Enter Edit  L/R Step  Tab/1-3 Tabs  P Preset  L ZH/EN  S Save  U Uninstall  Q Quit",
+    " 上下键移动  Space/Enter 切换/编辑  左右键步进  Tab/1-3 切页  P 预设  L 语言  S 保存  U 卸载  Q 退出",
   );
-  lines.push(`${C.gray}│${C.reset}${padAnsi(`${C.cyan}${truncatePlain(keysBar, innerW)}${C.reset}`, innerW)}${C.gray}│${C.reset}`);
-  lines.push(hr("└", "─", "┘"));
+  lines.push(`${C.gray}|${C.reset}${padAnsi(`${C.cyan}${truncatePlain(keysBar, innerW)}${C.reset}`, innerW)}${C.gray}|${C.reset}`);
+  lines.push(hr());
 
   return `\x1b[H\x1b[2J${lines.join("\n")}\n`;
 }

@@ -569,13 +569,15 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     const tmpHome = mkdtempSync(join(tmpdir(), "agy-fp-tui-"));
     const tmpState = join(tmpHome, "state");
     try {
-      // Zero agy-fast or agy-dart anywhere in TUI fields
+      // Zero agy-fast/agy-dart/1M/hard-kill anywhere in TUI fields
       const serializedFields = JSON.stringify(TUI_FIELDS);
       expect(serializedFields).not.toContain("agy-fast");
       expect(serializedFields).not.toContain("agy-dart");
+      expect(serializedFields).not.toContain("1M");
+      expect(serializedFields).not.toContain("subagentHard");
 
       const state = createTuiState("zh", { home: tmpHome, projectDir: tmpHome, stateDir: tmpState });
-      // Render wide & narrow in both ZH and EN; verify exact border width alignment on every row!
+      // Render wide & narrow in both ZH and EN; verify exact border width alignment AND zero East-Asian-Ambiguous symbols!
       for (const lang of ["zh", "en"] as const) {
         state.lang = lang;
         for (const tab of ["tier1", "permissions", "tier2"] as const) {
@@ -583,10 +585,11 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           const rendered = renderTuiScreen(state, 108, 28);
           expect(rendered).not.toContain("agy-fast");
           expect(rendered).not.toContain("agy-dart");
+          expect(rendered).not.toMatch(/[●○▼❯‹›…·✓✗ℹ⚠✎█┌─┐│└┘↑↓←→]/);
           const rows = rendered.replace(/^\x1b\[H\x1b\[2J/, "").trimEnd().split("\n");
           const widths = new Set(rows.map((r) => displayWidth(r)));
           expect(widths.size).toBe(1);
-          expect([...widths][0]).toBe(108);
+          expect([...widths][0]).toBe(106); // cols - 2 safety margin against Windows terminal auto-wrap
         }
       }
 

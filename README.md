@@ -204,7 +204,7 @@ agy-fixpack feature uninstall <featureId>
 | `output-filter` | T1 | Enabled | `mode=builtin-output-cap\|agy-fast\|agy-dart\|none`, `capBytes=7900` (`1024–65536`) |
 | `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional Layer-2.5 judge: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec` |
 | `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `subagentIsolation`, `narrateProgress` |
-| `subagent-guard` | T1 | Enabled | `enabled=true\|false`, `warnTokens=340000`, `hardLimitTokens=400000` (`<=450000`) |
+| `subagent-guard` | T1 | Disabled by design | `agy-fixpack` does not touch, warn, cap, or compact subagents — subagent context stays 100% native to `agy` |
 | `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |
 | `session-binding` | T1 | Enabled | `enabled=true\|false` (supports `HC_TERMINAL_ID` & `HERDR_PANE_ID`) |
 | `agy-shim` | T2 | Optional | `enabled=true\|false` (cross-platform non-destructive PATH wrapper) |

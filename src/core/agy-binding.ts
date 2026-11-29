@@ -374,17 +374,18 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
     };
   }
 
-  const needPreInvocation = opts.subagentGuard !== false || opts.headlessCompaction === true;
+  // Never interfere with subagent context or native subagent compaction:
+  // register PreInvocation ONLY for main-session headless `-p` compaction relay (always with `--subagent-guard off`).
+  const needPreInvocation = opts.headlessCompaction === true || opts.subagentGuard === true;
   if (needPreInvocation) {
     const script = join(hooksDir, "agy-subagent-guard.mjs");
     const warn = opts.warnTokens ?? 340_000;
     const hard = opts.hardLimitTokens ?? 400_000;
-    const guardFlag = opts.subagentGuard === false ? " --subagent-guard off" : "";
     config["agy-fixpack-subagent-guard"] = {
       PreInvocation: [
         {
           type: "command",
-          command: `node ${quoteShellArg(script)} --warn ${warn} --hard-limit ${hard} --state-dir ${quoteShellArg(stateDir)}${guardFlag}`,
+          command: `node ${quoteShellArg(script)} --warn ${warn} --hard-limit ${hard} --state-dir ${quoteShellArg(stateDir)} --subagent-guard off`,
           timeout: 5,
         },
       ],

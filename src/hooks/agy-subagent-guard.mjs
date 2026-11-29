@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 // Zero-dependency PreInvocation hook for agy-fixpack.
-// Follows Antigravity official PreInvocation contract:
-// - Soft warn (>= warnTokens, default 340k, injected once per conversation):
-//   `{ injectSteps: [{ systemMessage: { systemMessage: "..." } }], terminationBehavior: "" }`
-// - Hard stop (>= hardLimitTokens, default 400k):
-//   `{ injectSteps: [{ errorMessage: { userMessage: "..." } }], terminationBehavior: "terminate" }`
+// - Leaves subagent context and compaction 100% untouched (immediately returns `{}` for all subagents).
+// - Handles opt-in headless `-p` main-session cap-stop sentinel ONLY when AGY_FIXPACK_HEADLESS_SENTINEL
+//   is explicitly set by `agy-wrapper.ts` (which performs lossless 4-layer compaction + Gen #2 relaunch).
+// - Optionally emits non-destructive 3-strike failure-ledger advisory for main sessions.
 
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -362,53 +361,8 @@ export function evaluateSubagentBudget(payload, options = {}) {
     return {};
   }
 
-  if (!subagentGuardEnabled) {
-    return {};
-  }
-
-  const usedTokens = resolveUsedTokens(payload, transcriptPath);
-
-  if (usedTokens === null || usedTokens < warnTokens) {
-    return {};
-  }
-
-  if (usedTokens >= hardLimitTokens) {
-    return {
-      terminationBehavior: "terminate",
-      injectSteps: [
-        {
-          errorMessage: {
-            userMessage: `[agy-fixpack subagent budget hard stop] Subagent reached ${usedTokens.toLocaleString()} tokens (cap ${hardLimitTokens.toLocaleString()}). Terminated to prevent 1M context runaway.`,
-          },
-        },
-      ],
-    };
-  }
-
-  // Deduplicate persistent systemMessage warning so we inject at most once per subagent conversation
-  if (convId && options.dedupe !== false) {
-    try {
-      const marker = warnMarkerPath(convId);
-      if (existsSync(marker)) return {};
-      writeFileSync(marker, String(usedTokens), "utf8");
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  return {
-    terminationBehavior: "",
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: [
-            `[AGY-FIXPACK SUBAGENT BUDGET WARNING] Current subagent context is ${usedTokens.toLocaleString()} tokens (soft limit ${warnTokens.toLocaleString()}, hard stop at ${hardLimitTokens.toLocaleString()}).`,
-            "Do NOT start new broad searches or multi-file reads. Immediately synthesize a structured handoff (Completed, Active/Blocked, Exact File Paths & Symbols, Next Move) and return to your parent agent now.",
-          ].join("\n"),
-        },
-      },
-    ],
-  };
+  // Completely hands-off on subagent context & compaction: never warn, cap, or terminate subagents.
+  return {};
 }
 
 function isMainModule() {

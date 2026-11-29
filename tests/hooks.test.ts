@@ -90,23 +90,12 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     }
   }, 20_000);
 
-  it("agy-subagent-guard warns at 340k, terminates at 400k, ignores main agent, and supports 3-strike failure ledger", () => {
+  it("agy-subagent-guard leaves subagents 100% untouched when --subagent-guard off is set, ignores main agent, and supports opt-in headless cap-stop", () => {
     expect(evaluateSubagentBudget({ contextTokens: 500_000 })).toEqual({});
-    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 200_000 })).toEqual({});
-
-    const warn = evaluateSubagentBudget({ isSubagent: true, contextTokens: 350_000 }) as {
-      terminationBehavior?: string;
-      injectSteps?: Array<{ systemMessage?: { systemMessage: string } }>;
-    };
-    expect(warn.terminationBehavior).toBe("");
-    expect(warn.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("BUDGET WARNING");
-
-    const stop = evaluateSubagentBudget({ isSubagent: true, contextTokens: 405_000 }) as {
-      terminationBehavior?: string;
-      injectSteps?: Array<{ errorMessage?: { userMessage: string } }>;
-    };
-    expect(stop.terminationBehavior).toBe("terminate");
-    expect(stop.injectSteps?.[0]?.errorMessage?.userMessage).toContain("hard stop");
+    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 200_000 }, { subagentGuard: false })).toEqual({});
+    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 350_000 }, { subagentGuard: false })).toEqual({});
+    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 450_000 }, { subagentGuard: false })).toEqual({});
+    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 600_000 }, { subagentGuard: false })).toEqual({});
 
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-strike-"));
     try {
@@ -622,7 +611,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
 
       // Uninstall removes all agy-fixpack-* (and any legacy agy-next-*) while preserving user hook
       const un = uninstallAgyFixpackHooks(home);
-      expect(un.removedKeys.length).toBeGreaterThanOrEqual(4);
+      expect(un.removedKeys.length).toBeGreaterThanOrEqual(3);
       expect(getHookInstallStatus(home).installed).toBe(false);
       const afterCfg = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, unknown>;
       expect(afterCfg["user-custom-hook"]).toBeDefined();

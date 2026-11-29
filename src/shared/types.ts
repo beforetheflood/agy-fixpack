@@ -397,7 +397,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
     jitterSec: 12,
   },
   subagent: {
-    enabled: true,
+    enabled: false,
     warnTokens: 340_000,
     hardLimitTokens: CONTEXT_CAP_DEFAULT_TOKENS,
   },
@@ -410,7 +410,7 @@ export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {
     contextCompaction400k: true,
     summarizerMode: "in-session-cached",
     summarizerModel: "Gemini 4 Hydrogen (Medium)",
-    subagentBudgetGuard: true,
+    subagentBudgetGuard: false,
     keepaliveCacheWarm: false,
   },
   moduleB: "builtin-output-cap",
