@@ -35,7 +35,7 @@ import { getAgyShimStatus, installAgyShim, uninstallAgyShim } from "../core/shim
 import { getAgyFixpackState, resolveAgyFixpackPluginDir, type AgyFixpackState } from "../core/state.ts";
 import { checksumText, removeFencedBlock, renderManagedRulesContent, upsertFencedBlock } from "./rules-templates.ts";
 
-const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap", "agy-fast", "agy-dart"]);
+const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap"]);
 const VALID_MODULE_D = new Set<ModuleDChoice>(["unchanged", "smart-pretooluse-gate", "herdr-skip-perms-blacklist"]);
 const VALID_RULES_TARGETS = new Set<RulesTargetChoice>(["global-rule", "project-rule", "fenced-agents-md"]);
 const VALID_SUMMARIZER_MODES = new Set(["in-session-cached", "agy-cli", "openai-compatible"]);
@@ -79,7 +79,6 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
       target: "global-rule",
       fastIo: true,
       unattendedDiscipline: false,
-      subagentIsolation: false,
       narrateProgress: false,
     },
     moduleD: "unchanged",
@@ -106,7 +105,6 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
       target: "global-rule",
       fastIo: true,
       unattendedDiscipline: true,
-      subagentIsolation: false,
       narrateProgress: true,
     },
     moduleD: "smart-pretooluse-gate",
@@ -161,7 +159,7 @@ export function validateModuleSelections(selections: unknown): string[] {
     if (!VALID_RULES_TARGETS.has(s.moduleC.target)) {
       errors.push(`Invalid moduleC.target '${String(s.moduleC.target)}'.`);
     }
-    for (const k of ["fastIo", "unattendedDiscipline", "subagentIsolation"] as const) {
+    for (const k of ["fastIo", "unattendedDiscipline"] as const) {
       if (typeof s.moduleC[k] !== "boolean") errors.push(`moduleC.${k} must be a boolean.`);
     }
     if (s.moduleC.narrateProgress !== undefined && typeof s.moduleC.narrateProgress !== "boolean") {
@@ -480,13 +478,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     });
 
     const externalIntegrations: string[] = [];
-    if (normalizedSelections.moduleB === "agy-fast") {
-      externalIntegrations.push("INK-Q/agy-fast");
-      externalHints.push("Selected external MCP: INK-Q/agy-fast (builtin output-filter hook disabled to prevent overlap).");
-    } else if (normalizedSelections.moduleB === "agy-dart") {
-      externalIntegrations.push("zou172866/Antigravity-agy-dart");
-      externalHints.push("Selected external plugin: zou172866/Antigravity-agy-dart (builtin output-filter hook disabled to prevent overlap).");
-    }
     if (normalizedSelections.moduleD === "herdr-skip-perms-blacklist") {
       externalHints.push("Launch agy with `--dangerously-skip-permissions`; L0 catastrophic sensitive-path/destructive-command blacklist PreToolUse hook is active.");
     }
@@ -824,7 +815,6 @@ export function normalizeModuleSelections(raw: unknown): ModuleSelections {
     if (VALID_RULES_TARGETS.has(s.moduleC.target)) base.moduleC.target = s.moduleC.target;
     if (typeof s.moduleC.fastIo === "boolean") base.moduleC.fastIo = s.moduleC.fastIo;
     if (typeof s.moduleC.unattendedDiscipline === "boolean") base.moduleC.unattendedDiscipline = s.moduleC.unattendedDiscipline;
-    if (typeof s.moduleC.subagentIsolation === "boolean") base.moduleC.subagentIsolation = s.moduleC.subagentIsolation;
     if (typeof s.moduleC.narrateProgress === "boolean") base.moduleC.narrateProgress = s.moduleC.narrateProgress;
   }
   if (VALID_MODULE_D.has(s.moduleD as ModuleDChoice)) {
@@ -896,7 +886,6 @@ function buildNeutralBaseSelections(): ModuleSelections {
       target: "global-rule",
       fastIo: false,
       unattendedDiscipline: false,
-      subagentIsolation: false,
       narrateProgress: false,
     },
     moduleD: "unchanged",
@@ -946,7 +935,6 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
   const rulesEnabled =
     selections.moduleC.fastIo ||
     selections.moduleC.unattendedDiscipline ||
-    selections.moduleC.subagentIsolation ||
     selections.moduleC.narrateProgress === true;
   const rulesInstalled = Boolean(manifest?.rulesFilePath && existsSync(manifest.rulesFilePath));
   const slStatus = getStatusLineInstallStatus(home);
@@ -1112,7 +1100,6 @@ export function installSingleFeature(featureId: FeatureId, opts: FeatureOpOption
       if (
         !next.moduleC.fastIo &&
         !next.moduleC.unattendedDiscipline &&
-        !next.moduleC.subagentIsolation &&
         !next.moduleC.narrateProgress
       ) {
         next.moduleC.fastIo = true;
@@ -1178,7 +1165,6 @@ export function uninstallSingleFeature(featureId: FeatureId, opts: FeatureOpOpti
     case "rules":
       next.moduleC.fastIo = false;
       next.moduleC.unattendedDiscipline = false;
-      next.moduleC.subagentIsolation = false;
       next.moduleC.narrateProgress = false;
       break;
     case "stop-guard":
@@ -1337,7 +1323,7 @@ export function configureFeature(
           const val = String(rawVal);
           if (!VALID_RULES_TARGETS.has(val as RulesTargetChoice)) errors.push(`Invalid rules target '${val}'`);
           else next.moduleC.target = val as RulesTargetChoice;
-        } else if (k === "fastIo" || k === "unattendedDiscipline" || k === "subagentIsolation" || k === "narrateProgress") {
+        } else if (k === "fastIo" || k === "unattendedDiscipline" || k === "narrateProgress") {
           const b = parseBool(rawVal);
           if (b === null) errors.push(`Invalid boolean for ${k}`);
           else next.moduleC[k] = b;

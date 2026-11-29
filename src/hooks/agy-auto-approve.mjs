@@ -9,7 +9,14 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { decodeBase64UrlCommand } from "./cli-filter.mjs";
-import { evaluateGreyZoneWithLlm, loadJudgeConfig } from "./agy-llm-judge.mjs";
+
+let _judgeModulePromise = null;
+async function loadJudgeModule() {
+  if (!_judgeModulePromise) {
+    _judgeModulePromise = import("./agy-llm-judge.mjs").catch(() => null);
+  }
+  return _judgeModulePromise;
+}
 
 const MANAGED_CLI_FILTER_PATH = (() => {
   const candidate = resolve(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
@@ -959,7 +966,11 @@ export async function evaluateToolUseWithJudge(payload, mode = DEFAULT_MODE, opt
     return syncResult;
   }
   const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
-  const judgeConfig = opts.judgeConfig ?? loadJudgeConfig(stateDir, opts.env ?? process.env);
+  const judgeMod = await loadJudgeModule();
+  if (!judgeMod) {
+    return syncResult;
+  }
+  const judgeConfig = opts.judgeConfig ?? judgeMod.loadJudgeConfig(stateDir, opts.env ?? process.env);
   const l3Fallback = judgeConfig?.fallback === "deny" ? "deny" : "ask";
   if (!judgeConfig?.enabled) {
     if (l3Fallback === "deny") {
@@ -970,7 +981,7 @@ export async function evaluateToolUseWithJudge(payload, mode = DEFAULT_MODE, opt
     }
     return syncResult;
   }
-  const judged = await evaluateGreyZoneWithLlm(payload, judgeConfig, {
+  const judged = await judgeMod.evaluateGreyZoneWithLlm(payload, judgeConfig, {
     stateDir,
     home: opts.home,
     env: opts.env,

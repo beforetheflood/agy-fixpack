@@ -22,12 +22,6 @@ const UNATTENDED_DISCIPLINE_RULE = `### Unattended Engineering Discipline
 - If the same error or test fails 3 consecutive times, stop editing immediately: switch to read-only root-cause diagnosis before touching code again.
 - Never claim work is done based on assumptions; cite observed command output.`;
 
-const SUBAGENT_ISOLATION_RULE = `### Subagent Context Isolation
-- Delegate broad multi-file exploration and changes exceeding ~50 lines to focused subagents when available.
-- Prefer built-in \`research\`/\`self\` over custom agents to avoid \`agy 1.5.17+\` #1890 4x quota multiplier.
-- Yield your turn with zero tool calls after \`invoke_subagent\` (never poll with \`manage_subagents(list)\`).
-- Require subagents to return structured summaries (exact file paths, symbols, commands, and blockers) instead of raw dumps so the main context stays lean.`;
-
 const NARRATE_PROGRESS_RULE = `### Progress Narration
 - Before complex multi-step work, state a 1-sentence plan; at each phase shift (investigate -> edit -> verify) or after 3-4 consecutive tool calls, emit 1 concise line covering what finished and what comes next (no verbose filler).
 - Pair progress updates with Antigravity's native checklist/focus tools (\`update_steps\` / \`update_focus\`) to keep live phase status current.`;
@@ -36,7 +30,6 @@ export function renderManagedRulesContent(selections: ModuleSelections["moduleC"
   const blocks: string[] = [];
   if (selections.fastIo) blocks.push(FAST_IO_RULE);
   if (selections.unattendedDiscipline) blocks.push(UNATTENDED_DISCIPLINE_RULE);
-  if (selections.subagentIsolation) blocks.push(SUBAGENT_ISOLATION_RULE);
   if (selections.narrateProgress !== false) blocks.push(NARRATE_PROGRESS_RULE);
 
   if (blocks.length === 0) return "";

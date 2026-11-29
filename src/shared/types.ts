@@ -242,7 +242,7 @@ export interface HookInstallStatus {
   installedKeys: string[];
 }
 
-export type ModuleBChoice = "none" | "builtin-output-cap" | "agy-fast" | "agy-dart";
+export type ModuleBChoice = "none" | "builtin-output-cap";
 export type ModuleDChoice = "unchanged" | "smart-pretooluse-gate" | "herdr-skip-perms-blacklist";
 export type RulesTargetChoice = "global-rule" | "project-rule" | "fenced-agents-md";
 
@@ -258,7 +258,6 @@ export interface ModuleSelections {
     target: RulesTargetChoice;
     fastIo: boolean;
     unattendedDiscipline: boolean;
-    subagentIsolation: boolean;
     narrateProgress?: boolean;
   };
   moduleD: ModuleDChoice;
@@ -404,7 +403,6 @@ export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {
     target: "global-rule",
     fastIo: true,
     unattendedDiscipline: true,
-    subagentIsolation: false,
     narrateProgress: true,
   },
   moduleD: "smart-pretooluse-gate",

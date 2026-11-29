@@ -214,11 +214,11 @@ function wrapText(text: string, maxWidth: number): string[] {
   return lines;
 }
 
-// ── Field definitions (clean, complete, zero agy-fast/agy-dart clutter) ─────
+// ── Field definitions ──────────────────────────────────────────────────────
 
 function rulesAreDisabled(sel: ModuleSelections): boolean {
   const c = sel.moduleC;
-  return !c.fastIo && !c.unattendedDiscipline && !c.subagentIsolation && c.narrateProgress === false;
+  return !c.fastIo && !c.unattendedDiscipline && c.narrateProgress === false;
 }
 
 export const TUI_FIELDS: TuiFieldDef[] = [

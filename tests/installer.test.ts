@@ -104,7 +104,6 @@ describe("installer: 2-tier 10-feature lifecycle, statusLine backup/restore, agy
           target: "fenced-agents-md",
           fastIo: true,
           unattendedDiscipline: true,
-          subagentIsolation: false,
           narrateProgress: true,
         },
         moduleD: "smart-pretooluse-gate",
@@ -297,13 +296,10 @@ describe("installer: 2-tier 10-feature lifecycle, statusLine backup/restore, agy
       target: "global-rule",
       fastIo: true,
       unattendedDiscipline: true,
-      subagentIsolation: true,
       narrateProgress: true,
     });
     expect(withNarrate).toContain("edit_file");
     expect(withNarrate).toContain(">150k");
-    expect(withNarrate).toContain("invoke_subagent");
-    expect(withNarrate).toContain("#1890");
     expect(withNarrate).toContain("Progress Narration");
     expect(withNarrate).not.toMatch(/\bnever use rg\b|\bban rg\b|\bgrep -rn\b/i);
 
@@ -311,7 +307,6 @@ describe("installer: 2-tier 10-feature lifecycle, statusLine backup/restore, agy
       target: "global-rule",
       fastIo: true,
       unattendedDiscipline: false,
-      subagentIsolation: false,
       narrateProgress: false,
     });
     expect(withoutNarrate).not.toContain("Progress Narration");
@@ -494,7 +489,6 @@ describe("doctor: #1890 custom-agent check, CJK Turn-0 prefix audit, volatile ho
           target: "fenced-agents-md",
           fastIo: true,
           unattendedDiscipline: true,
-          subagentIsolation: false,
           narrateProgress: true,
         },
         moduleD: "smart-pretooluse-gate",
