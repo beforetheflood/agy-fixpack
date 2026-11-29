@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 // @ts-expect-error zero-dep ESM hook script
 import { buildBindingRecord, resolveFullTranscriptPath } from "../src/hooks/agy-session-start.mjs";
 // @ts-expect-error zero-dep ESM hook script
-import { checkFailureLedgerStrike, evaluateSubagentBudget } from "../src/hooks/agy-subagent-guard.mjs";
+import { checkFailureLedgerStrike, evaluateHeadlessCap } from "../src/hooks/agy-headless-cap.mjs";
 // @ts-expect-error zero-dep ESM hook script
 import { evaluateToolUse } from "../src/hooks/agy-auto-approve.mjs";
 // @ts-expect-error zero-dep ESM hook script
@@ -90,12 +90,8 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     }
   }, 20_000);
 
-  it("agy-subagent-guard leaves subagents 100% untouched when --subagent-guard off is set, ignores main agent, and supports opt-in headless cap-stop", () => {
-    expect(evaluateSubagentBudget({ contextTokens: 500_000 })).toEqual({});
-    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 200_000 }, { subagentGuard: false })).toEqual({});
-    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 350_000 }, { subagentGuard: false })).toEqual({});
-    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 450_000 }, { subagentGuard: false })).toEqual({});
-    expect(evaluateSubagentBudget({ isSubagent: true, contextTokens: 600_000 }, { subagentGuard: false })).toEqual({});
+  it("agy-headless-cap leaves interactive sessions untouched and enforces opt-in headless cap-stop + 3-strike ledger", () => {
+    expect(evaluateHeadlessCap({ contextTokens: 500_000 })).toEqual({});
 
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-strike-"));
     try {
@@ -103,15 +99,15 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
         appendAuditEntry({ conversationId: "conv-s1", stepIdx: i, toolCall: { name: "run_command" }, error: "exit status 1" }, tmp);
       }
       expect(checkFailureLedgerStrike(tmp, "conv-s1", 3).struck).toBe(true);
-      const firstWarn = evaluateSubagentBudget({ conversationId: "conv-s1" }, { stateDir: tmp }) as {
+      const firstWarn = evaluateHeadlessCap({ conversationId: "conv-s1" }, { stateDir: tmp, failureLedger: true }) as {
         injectSteps?: Array<{ systemMessage?: { systemMessage: string } }>;
       };
       expect(firstWarn.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("3-STRIKE FAILURE LEDGER");
-      expect(evaluateSubagentBudget({ conversationId: "conv-s1" }, { stateDir: tmp })).toEqual({});
+      expect(evaluateHeadlessCap({ conversationId: "conv-s1" }, { stateDir: tmp, failureLedger: true })).toEqual({});
 
       // Opt-in headless `-p` cap-stop: soft warn at headlessWarn, hard terminate + atomic sentinel at >= headlessCap
       const sentinelPath = join(tmp, "headless-sentinel.json");
-      const warnRes = evaluateSubagentBudget(
+      const warnRes = evaluateHeadlessCap(
         { conversationId: "conv-hl-1", contextTokens: 170_000, cwd: tmp },
         { headlessSentinel: sentinelPath, headlessCap: 200_000, headlessWarn: 160_000 },
       ) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage: string } }> };
@@ -121,7 +117,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
 
       // Deduplicated soft warn does not repeat
       expect(
-        evaluateSubagentBudget(
+        evaluateHeadlessCap(
           { conversationId: "conv-hl-1", contextTokens: 175_000, cwd: tmp },
           { headlessSentinel: sentinelPath, headlessCap: 200_000, headlessWarn: 160_000 },
         ),
@@ -129,7 +125,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
 
       // Hard terminate + atomic sentinel JSON write at >= cap (via real node subprocess)
       const capProc = runNodeHook(
-        "agy-subagent-guard.mjs",
+        "agy-headless-cap.mjs",
         [],
         { conversationId: "conv-hl-2", contextTokens: 205_000, transcriptPath: join(tmp, "t.jsonl"), cwd: tmp },
         {
@@ -159,7 +155,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
 
       // Interactive main session without AGY_FIXPACK_HEADLESS_* env vars remains completely untouched
       const normalProc = runNodeHook(
-        "agy-subagent-guard.mjs",
+        "agy-headless-cap.mjs",
         [],
         { conversationId: "conv-main-normal", contextTokens: 450_000, cwd: tmp },
         { AGY_FIXPACK_HEADLESS_SENTINEL: "", AGY_FIXPACK_HEADLESS_CAP: "" },

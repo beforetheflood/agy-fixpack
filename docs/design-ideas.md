@@ -50,8 +50,6 @@ Our custom compaction (configurable anywhere from `100k` to `450k`) solves this 
 - **Safe rotation for both interactive and headless (`-p`) sessions**:
   - In interactive sessions, after sending `/clear`, Tier 2 **waits to verify that `agy` actually rotated to a brand-new session ID** before injecting the handoff — never blindly pasting into an un-cleared conversation.
   - In headless `-p` runs, a lightweight pre-invocation sentinel halts cleanly at your cap so the outer wrapper can launch Generation #2/#3 and keep your `--conversation` mapping pointing to the active generation.
-- **A deliberate non-goal: 100% hands-off on subagents**:
-  Earlier iterations experimented with nudging or capping subagents. Real-world testing made the flaw obvious: **we can cleanly rotate and hand off the main session from the outside, but subagents don't have an equivalent seamless handoff compensation**. Interrupting or pressuring a subagent mid-task only degrades reliability. So we intentionally leave subagent context and compaction 100% natively managed by `agy`.
 
 ---
 
@@ -127,7 +125,6 @@ So keepalive is built as a **self-verifying closed loop**:
 Knowing what *not* to build keeps the tool predictable:
 
 - **Never patch `agy` binaries or private SQLite databases** — upgrades stay safe and uninstall stays reversible.
-- **Never interfere with subagent context or compaction** — let native orchestration do its job without brittle interruptions.
 - **Never make outbound LLM calls by default** — both the L2 judge and custom compaction summarizer are opt-in only.
 - **Never clobber user config or hooks** — only `agy-fixpack-*` entries are touched, and preflight JSON validation aborts cleanly before modifying anything if an existing config file is malformed.
 

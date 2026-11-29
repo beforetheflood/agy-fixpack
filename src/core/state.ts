@@ -115,20 +115,6 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
   const maxLeadForCap = Math.max(10_000, Math.min(contextCap - 20_000, Math.floor(contextCap * 0.3)));
   const precomputeLead = Math.min(rawLead, maxLeadForCap);
 
-  const hardLimitTokens =
-    typeof partial.subagent?.hardLimitTokens === "number" &&
-    Number.isFinite(partial.subagent.hardLimitTokens) &&
-    partial.subagent.hardLimitTokens >= 60_000
-      ? Math.floor(partial.subagent.hardLimitTokens)
-      : base.subagent.hardLimitTokens;
-  const rawWarn =
-    typeof partial.subagent?.warnTokens === "number" &&
-    Number.isFinite(partial.subagent.warnTokens) &&
-    partial.subagent.warnTokens >= 50_000
-      ? Math.floor(partial.subagent.warnTokens)
-      : base.subagent.warnTokens;
-  const warnTokens = Math.min(rawWarn, hardLimitTokens);
-
   const intervalsSec =
     Array.isArray(partial.keepalive?.intervalsSec) &&
     partial.keepalive.intervalsSec.length > 0 &&
@@ -199,11 +185,6 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
         partial.keepalive.jitterSec <= 60
           ? Math.floor(partial.keepalive.jitterSec)
           : base.keepalive.jitterSec,
-    },
-    subagent: {
-      enabled: typeof partial.subagent?.enabled === "boolean" ? partial.subagent.enabled : base.subagent.enabled,
-      warnTokens,
-      hardLimitTokens,
     },
     statusline: {
       enabled: typeof sl?.enabled === "boolean" ? sl.enabled : DEFAULT_STATUSLINE_CONFIG.enabled,
@@ -482,7 +463,6 @@ export class AgyFixpackState {
       ...patch,
       summarizer: { ...this.config.summarizer, ...(patch.summarizer ?? {}) },
       keepalive: { ...this.config.keepalive, ...(patch.keepalive ?? {}) },
-      subagent: { ...this.config.subagent, ...(patch.subagent ?? {}) },
       statusline: { ...this.config.statusline, ...(patch.statusline ?? {}) },
       autoApproveJudge: { ...this.config.autoApproveJudge, ...(patch.autoApproveJudge ?? {}) },
     };

@@ -46,7 +46,6 @@ export const TIER1_FEATURE_IDS = [
   "output-filter",
   "auto-approve",
   "rules",
-  "subagent-guard",
   "stop-guard",
   "session-binding",
 ] as const;
@@ -73,7 +72,6 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
       contextCompaction400k: true,
       summarizerMode: "in-session-cached",
       summarizerModel: "Gemini 4 Hydrogen (Medium)",
-      subagentBudgetGuard: false,
       keepaliveCacheWarm: false,
     },
     moduleB: "none",
@@ -101,7 +99,6 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
       contextCompaction400k: true,
       summarizerMode: "in-session-cached",
       summarizerModel: "Gemini 4 Hydrogen (Medium)",
-      subagentBudgetGuard: false,
       keepaliveCacheWarm: true,
     },
     moduleB: "builtin-output-cap",
@@ -145,7 +142,7 @@ export function validateModuleSelections(selections: unknown): string[] {
   if (!s.moduleA || typeof s.moduleA !== "object") {
     errors.push("moduleA is required.");
   } else {
-    for (const k of ["contextCompaction400k", "subagentBudgetGuard", "keepaliveCacheWarm"] as const) {
+    for (const k of ["contextCompaction400k", "keepaliveCacheWarm"] as const) {
       if (typeof s.moduleA[k] !== "boolean") errors.push(`moduleA.${k} must be a boolean.`);
     }
     if (s.moduleA.summarizerMode !== undefined && !VALID_SUMMARIZER_MODES.has(s.moduleA.summarizerMode)) {
@@ -348,7 +345,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       ...cfgPatch,
       summarizer: { ...baseCfg.summarizer, ...(cfgPatch.summarizer ?? {}) },
       keepalive: { ...baseCfg.keepalive, ...(cfgPatch.keepalive ?? {}) },
-      subagent: { ...baseCfg.subagent, ...(cfgPatch.subagent ?? {}) },
       statusline: { ...baseCfg.statusline, ...(cfgPatch.statusline ?? {}) },
       autoApproveJudge: { ...baseCfg.autoApproveJudge, ...(cfgPatch.autoApproveJudge ?? {}) },
     };
@@ -362,7 +358,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       home,
       stateDir,
       sessionStart: sessionBinding,
-      subagentGuard: normalizedSelections.moduleA.subagentBudgetGuard,
       headlessCompaction: normalizedSelections.moduleA.contextCompaction400k,
       moduleB: normalizedSelections.moduleB,
       outputCapBytes,
@@ -370,8 +365,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
       llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
       stopGuard: normalizedSelections.moduleE.stopTestGate,
-      warnTokens: currentCfg.subagent.warnTokens,
-      hardLimitTokens: currentCfg.subagent.hardLimitTokens,
     });
 
     // 2. Write new Module C rules
@@ -477,10 +470,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       keepalive: {
         ...currentCfg.keepalive,
         enabled: normalizedSelections.moduleA.keepaliveCacheWarm,
-      },
-      subagent: {
-        ...currentCfg.subagent,
-        enabled: normalizedSelections.moduleA.subagentBudgetGuard,
       },
       statusline: {
         ...currentCfg.statusline,
@@ -824,7 +813,6 @@ export function normalizeModuleSelections(raw: unknown): ModuleSelections {
     if (typeof s.moduleA.summarizerModel === "string" && s.moduleA.summarizerModel.trim().length > 0) {
       base.moduleA.summarizerModel = s.moduleA.summarizerModel.trim();
     }
-    if (typeof s.moduleA.subagentBudgetGuard === "boolean") base.moduleA.subagentBudgetGuard = s.moduleA.subagentBudgetGuard;
     if (typeof s.moduleA.keepaliveCacheWarm === "boolean") base.moduleA.keepaliveCacheWarm = s.moduleA.keepaliveCacheWarm;
   }
   if ((s.moduleB as string) === "context-mode") {
@@ -901,7 +889,6 @@ function buildNeutralBaseSelections(): ModuleSelections {
       contextCompaction400k: false,
       summarizerMode: "in-session-cached",
       summarizerModel: "Gemini 4 Hydrogen (Medium)",
-      subagentBudgetGuard: false,
       keepaliveCacheWarm: false,
     },
     moduleB: "none",
@@ -1013,17 +1000,6 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       summaryEn: `Isolated rules (target=${selections.moduleC.target}, narrateProgress=${selections.moduleC.narrateProgress !== false})`,
       summaryZh: `隔离规则注入 (目标=${selections.moduleC.target}, 进度播报=${selections.moduleC.narrateProgress !== false})`,
       config: { ...selections.moduleC },
-    },
-    {
-      id: "subagent-guard",
-      tier: 1,
-      enabled: selections.moduleA.subagentBudgetGuard,
-      installed: hooks.subagentGuardInstalled,
-      summaryEn: "Hands-off by design: agy-fixpack does not touch subagent context or compaction",
-      summaryZh: "按设计不干涉子代理上下文与压缩，完全交由 agy 原生管理",
-      config: {
-        enabled: selections.moduleA.subagentBudgetGuard,
-      },
     },
     {
       id: "stop-guard",
@@ -1144,9 +1120,6 @@ export function installSingleFeature(featureId: FeatureId, opts: FeatureOpOption
         next.moduleC.narrateProgress = true;
       }
       break;
-    case "subagent-guard":
-      next.moduleA.subagentBudgetGuard = true;
-      break;
     case "stop-guard":
       next.moduleE.stopTestGate = true;
       break;
@@ -1207,9 +1180,6 @@ export function uninstallSingleFeature(featureId: FeatureId, opts: FeatureOpOpti
       next.moduleC.unattendedDiscipline = false;
       next.moduleC.subagentIsolation = false;
       next.moduleC.narrateProgress = false;
-      break;
-    case "subagent-guard":
-      next.moduleA.subagentBudgetGuard = false;
       break;
     case "stop-guard":
       next.moduleE.stopTestGate = false;
@@ -1371,18 +1341,6 @@ export function configureFeature(
           const b = parseBool(rawVal);
           if (b === null) errors.push(`Invalid boolean for ${k}`);
           else next.moduleC[k] = b;
-        } else {
-          errors.push(`Unknown key '${k}' for ${featureId}`);
-        }
-        break;
-      }
-      case "subagent-guard": {
-        if (k === "enabled") {
-          const b = parseBool(rawVal);
-          if (b === null) errors.push(`Invalid boolean for ${k}`);
-          else next.moduleA.subagentBudgetGuard = b;
-        } else if (k === "warnTokens" || k === "hardLimitTokens") {
-          errors.push(`Key '${k}' for subagent-guard is retired: subagent context and compaction are 100% natively managed by agy.`);
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }

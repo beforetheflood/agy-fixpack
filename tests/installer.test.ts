@@ -45,7 +45,7 @@ describe("i18n: CLI language auto-detection", () => {
   });
 });
 
-describe("installer: 2-tier 11-feature lifecycle, statusLine backup/restore, agy-shim, narrateProgress & 100k-450k cap", () => {
+describe("installer: 2-tier 10-feature lifecycle, statusLine backup/restore, agy-shim, narrateProgress & 100k-450k cap", () => {
   it("installs hooks + statusLine preserving user settings, cleans legacy agy-next rules/hooks, and restores everything on uninstall", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-inst-"));
     const home = join(dir, "home");
@@ -168,7 +168,7 @@ describe("installer: 2-tier 11-feature lifecycle, statusLine backup/restore, agy
     }
   }, 20_000);
 
-  it("supports per-feature install, configure, and uninstall independently across all 11 features + validates 100k-450k contextCap", () => {
+  it("supports per-feature install, configure, and uninstall independently across all 10 features + validates 100k-450k contextCap", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-feat-"));
     const home = join(dir, "home");
     const stateDir = join(dir, "state");
@@ -179,8 +179,8 @@ describe("installer: 2-tier 11-feature lifecycle, statusLine backup/restore, agy
       mkdirSync(projectDir, { recursive: true });
       const opts = { home, stateDir, projectDir, shimDir };
 
-      expect(FEATURE_IDS.length).toBe(11);
-      expect(TIER1_FEATURE_IDS.length).toBe(7);
+      expect(FEATURE_IDS.length).toBe(10);
+      expect(TIER1_FEATURE_IDS.length).toBe(6);
       expect(TIER2_FEATURE_IDS.length).toBe(4);
       expect(listFeaturesStatus(opts).map((f) => f.id)).toEqual([...FEATURE_IDS]);
 
@@ -437,7 +437,7 @@ describe("doctor: #1890 custom-agent check, CJK Turn-0 prefix audit, volatile ho
       expect(cli.status).toBe(0);
       const parsed = JSON.parse(cli.stdout) as { ok: boolean; features: Array<{ id: string }> };
       expect(parsed.ok).toBe(true);
-      expect(parsed.features.length).toBe(11);
+      expect(parsed.features.length).toBe(10);
 
       // Verify `agy-fixpack agy --help --version --lang zh` forwards raw args verbatim without intercepting
       const mockAgy = join(dir, process.platform === "win32" ? "mock-agy.cmd" : "mock-agy");

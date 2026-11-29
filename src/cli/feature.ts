@@ -109,7 +109,7 @@ Options:
   --lang <en|zh>       CLI language
   --json               JSON output`,
       `用法: agy-fixpack feature <list|install|uninstall|config> [功能ID] [选项]
-支持的功能 ID (共 11 项): ${FEATURE_IDS.join(", ")}
+支持的功能 ID (共 10 项): ${FEATURE_IDS.join(", ")}
 选项:
   --set key=val        配置键值对 (可重复，用于 config)
   --home <dir>         指定 Home 目录 (默认系统 Home)
@@ -154,7 +154,7 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
       console.log(JSON.stringify({ ok: true, features }, null, 2));
       return 0;
     }
-    console.log(tr(lang, "\n=== agy-fixpack Features (2-Tier, 11 Features) ===", "\n=== agy-fixpack 功能列表 (双层架构，共 11 项) ==="));
+    console.log(tr(lang, "\n=== agy-fixpack Features (2-Tier, 10 Features) ===", "\n=== agy-fixpack 功能列表 (双层架构，共 10 项) ==="));
     for (const tier of [1, 2] as const) {
       console.log(
         tier === 1

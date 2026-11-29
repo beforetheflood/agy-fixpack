@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-// Zero-dependency PreInvocation hook for agy-fixpack.
-// - Leaves subagent context and compaction 100% untouched (immediately returns `{}` for all subagents).
+// Zero-dependency PreInvocation hook for agy-fixpack headless `-p` compaction relay.
 // - Handles opt-in headless `-p` main-session cap-stop sentinel ONLY when AGY_FIXPACK_HEADLESS_SENTINEL
 //   is explicitly set by `agy-wrapper.ts` (which performs lossless 4-layer compaction + Gen #2 relaunch).
-// - Optionally emits non-destructive 3-strike failure-ledger advisory for main sessions.
+// - Optionally emits non-destructive 3-strike failure-ledger advisory for main sessions when enabled.
 
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -25,14 +24,6 @@ function parseStrArg(flag, fallback = "") {
   return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : fallback;
 }
 
-const DEFAULT_WARN_TOKENS = parseNumArg(
-  "--warn",
-  Number(process.env.AGY_FIXPACK_SUBAGENT_WARN_TOKENS || process.env.AGY_NEXT_SUBAGENT_WARN_TOKENS || 340_000),
-);
-const DEFAULT_HARD_LIMIT = parseNumArg(
-  "--hard-limit",
-  Number(process.env.AGY_FIXPACK_SUBAGENT_HARD_LIMIT || process.env.AGY_NEXT_SUBAGENT_HARD_LIMIT || 400_000),
-);
 const DEFAULT_STATE_DIR = parseStrArg(
   "--state-dir",
   process.env.AGY_FIXPACK_STATE_DIR || process.env.OVIS_STATE_DIR || "",
@@ -41,7 +32,6 @@ const DEFAULT_STRIKE_LIMIT = parseNumArg(
   "--strike-limit",
   Number(process.env.AGY_FIXPACK_FAILURE_STRIKE_LIMIT || process.env.AGY_NEXT_FAILURE_STRIKE_LIMIT || 3),
 );
-const DEFAULT_SUBAGENT_GUARD = parseStrArg("--subagent-guard", "on").toLowerCase() !== "off";
 const TAIL_BYTES = 64 * 1024;
 const HEAD_BYTES = 8 * 1024;
 const AUDIT_TAIL_BYTES = 16 * 1024;
@@ -89,7 +79,7 @@ function resolveTranscript(payload) {
   return join(appDataDir, "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 
-function transcriptIndicatesSubagent(transcriptPath) {
+function transcriptIndicatesChildSession(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return false;
   let fd;
   try {
@@ -107,7 +97,7 @@ function transcriptIndicatesSubagent(transcriptPath) {
   }
 }
 
-function isSubagentPayload(payload, transcriptPath) {
+function isChildSessionPayload(payload, transcriptPath) {
   if (!payload || typeof payload !== "object") return false;
   if (payload.isSubagent === true || payload.is_subagent === true) return true;
   if (typeof payload.parentConversationId === "string" && payload.parentConversationId.length > 0) return true;
@@ -115,14 +105,13 @@ function isSubagentPayload(payload, transcriptPath) {
   if (typeof payload.agentRole === "string" && /subagent/i.test(payload.agentRole)) return true;
   if (typeof payload.agent_role === "string" && /subagent/i.test(payload.agent_role)) return true;
   if (process.env.AGY_IS_SUBAGENT === "1" || Boolean(process.env.AGY_PARENT_CONVERSATION_ID)) return true;
-  return transcriptIndicatesSubagent(transcriptPath);
+  return transcriptIndicatesChildSession(transcriptPath);
 }
 
 function parseUsageTotalFromLines(lines) {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
     if (!line || !line.startsWith("{")) continue;
-    // Fast prefilter to skip huge tool-output lines without JSON.parse overhead
     if (!/usage|input_tokens|prompt_tokens|promptTokens|inputTokens/i.test(line)) continue;
     try {
       const entry = JSON.parse(line);
@@ -155,13 +144,10 @@ function estimateTokensFromTranscript(transcriptPath) {
   try {
     fd = openSync(transcriptPath, "r");
     const fileSize = statSync(transcriptPath).size;
-    // Progressively widen tail window (64 KB -> 512 KB -> 4 MB) when a huge tool output sits at the end
-    // so we still find the real planner `usage` instead of falling back to rough fileSize/4 estimation.
     const windows = [TAIL_BYTES, 512 * 1024, 4 * 1024 * 1024];
     let prevStart = fileSize;
     for (const winBytes of windows) {
       const start = Math.max(0, fileSize - winBytes);
-      // Overlap slightly across window boundaries so a usage line straddling -64KB is never split in half
       const end = prevStart === fileSize ? fileSize : Math.min(fileSize, prevStart + 8192);
       if (end <= start) break;
       const len = end - start;
@@ -169,7 +155,6 @@ function estimateTokensFromTranscript(transcriptPath) {
       const bytesRead = len > 0 ? readSync(fd, buf, 0, len, start) : 0;
       const raw = buf.subarray(0, bytesRead).toString("utf8");
       const lines = raw.split("\n");
-      // Drop potentially truncated first line if we did not start at byte 0
       if (start > 0 && lines.length > 1) lines.shift();
       const found = parseUsageTotalFromLines(lines);
       if (found !== null) return found;
@@ -182,12 +167,6 @@ function estimateTokensFromTranscript(transcriptPath) {
   } finally {
     if (fd !== undefined) try { closeSync(fd); } catch {}
   }
-}
-
-function warnMarkerPath(conversationId) {
-  const dir = join(tmpdir(), "agy-fixpack-subagent-warned");
-  mkdirSync(dir, { recursive: true });
-  return join(dir, `${String(conversationId).replace(/[^a-zA-Z0-9._-]/g, "_")}.warned`);
 }
 
 function resolvePluginDir(stateDir) {
@@ -281,119 +260,115 @@ function resolveUsedTokens(payload, transcriptPath) {
   return estimateTokensFromTranscript(transcriptPath);
 }
 
-export function evaluateSubagentBudget(payload, options = {}) {
-  const warnTokens = options.warnTokens ?? DEFAULT_WARN_TOKENS;
-  const hardLimitTokens = options.hardLimitTokens ?? DEFAULT_HARD_LIMIT;
+export function evaluateHeadlessCap(payload, options = {}) {
   const stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
   const strikeLimit = options.strikeLimit ?? DEFAULT_STRIKE_LIMIT;
-  const subagentGuardEnabled = options.subagentGuard ?? DEFAULT_SUBAGENT_GUARD;
   const convId = payload?.conversationId || payload?.conversation_id || payload?.sessionId || payload?.session_id || null;
   const transcriptPath = resolveTranscript(payload);
 
-  if (!isSubagentPayload(payload, transcriptPath)) {
-    // Record physical sessionId for headless `-p` wrapper when AGY_FIXPACK_SESSION_FILE is provided,
-    // so clean Gen #2+ completions (that do not hit cap) still update conversation-map.json.
-    const sessionFile = String(options.headlessSessionFile ?? process.env.AGY_FIXPACK_SESSION_FILE ?? "").trim();
-    if (sessionFile && convId) {
-      writeSentinelAtomic(sessionFile, {
-        sessionId: convId,
+  if (isChildSessionPayload(payload, transcriptPath)) {
+    return {};
+  }
+
+  // Record physical sessionId for headless `-p` wrapper when AGY_FIXPACK_SESSION_FILE is provided,
+  // so clean Gen #2+ completions (that do not hit cap) still update conversation-map.json.
+  const sessionFile = String(options.headlessSessionFile ?? process.env.AGY_FIXPACK_SESSION_FILE ?? "").trim();
+  if (sessionFile && convId) {
+    writeSentinelAtomic(sessionFile, {
+      sessionId: convId,
+      transcriptPath,
+      cwd: payload?.cwd || process.cwd(),
+      updatedAt: Date.now(),
+    });
+  }
+
+  // Opt-in headless `-p` cap-stop ONLY when AGY_FIXPACK_HEADLESS_SENTINEL and AGY_FIXPACK_HEADLESS_CAP are explicitly set.
+  // Interactive main sessions (without these env vars) remain completely untouched!
+  const headlessSentinel = String(options.headlessSentinel ?? process.env.AGY_FIXPACK_HEADLESS_SENTINEL ?? "").trim();
+  const headlessCap = Number(options.headlessCap ?? process.env.AGY_FIXPACK_HEADLESS_CAP ?? 0);
+  if (headlessSentinel && Number.isFinite(headlessCap) && headlessCap > 0) {
+    const usedTokens = resolveUsedTokens(payload, transcriptPath);
+    const rawWarn = Number(options.headlessWarn ?? process.env.AGY_FIXPACK_HEADLESS_WARN ?? 0);
+    const headlessWarn = Number.isFinite(rawWarn) && rawWarn > 0 ? rawWarn : 0;
+
+    if (usedTokens !== null && usedTokens >= headlessCap) {
+      writeSentinelAtomic(headlessSentinel, {
+        reason: "context_cap_reached",
+        conversationId: convId,
         transcriptPath,
+        usedTokens,
+        capTokens: headlessCap,
         cwd: payload?.cwd || process.cwd(),
-        updatedAt: Date.now(),
+        timestamp: new Date().toISOString(),
       });
-    }
-
-    // Opt-in headless `-p` cap-stop ONLY when AGY_FIXPACK_HEADLESS_SENTINEL and AGY_FIXPACK_HEADLESS_CAP are explicitly set.
-    // Interactive main sessions (without these env vars) remain completely untouched!
-    const headlessSentinel = String(options.headlessSentinel ?? process.env.AGY_FIXPACK_HEADLESS_SENTINEL ?? "").trim();
-    const headlessCap = Number(options.headlessCap ?? process.env.AGY_FIXPACK_HEADLESS_CAP ?? 0);
-    if (headlessSentinel && Number.isFinite(headlessCap) && headlessCap > 0) {
-      const usedTokens = resolveUsedTokens(payload, transcriptPath);
-      const rawWarn = Number(options.headlessWarn ?? process.env.AGY_FIXPACK_HEADLESS_WARN ?? 0);
-      const headlessWarn = Number.isFinite(rawWarn) && rawWarn > 0 ? rawWarn : 0;
-
-      if (usedTokens !== null && usedTokens >= headlessCap) {
-        writeSentinelAtomic(headlessSentinel, {
-          reason: "context_cap_reached",
-          conversationId: convId,
-          transcriptPath,
-          usedTokens,
-          capTokens: headlessCap,
-          cwd: payload?.cwd || process.cwd(),
-          timestamp: new Date().toISOString(),
-        });
-        return {
-          terminationBehavior: "terminate",
-          injectSteps: [
-            {
-              errorMessage: {
-                userMessage: `[agy-fixpack headless cap-stop] Context reached ${usedTokens.toLocaleString()} tokens (cap ${headlessCap.toLocaleString()}). Terminating generation for 4-layer compaction relay.`,
-              },
+      return {
+        terminationBehavior: "terminate",
+        injectSteps: [
+          {
+            errorMessage: {
+              userMessage: `[agy-fixpack headless cap-stop] Context reached ${usedTokens.toLocaleString()} tokens (cap ${headlessCap.toLocaleString()}). Terminating generation for 4-layer compaction relay.`,
             },
-          ],
-        };
-      }
-
-      if (usedTokens !== null && headlessWarn > 0 && usedTokens >= headlessWarn) {
-        let shouldWarn = true;
-        if (convId && options.dedupe !== false) {
-          try {
-            const safeConv = String(convId).replace(/[^a-zA-Z0-9._-]/g, "_");
-            const markerDir = dirname(headlessSentinel);
-            mkdirSync(markerDir, { recursive: true });
-            const marker = join(markerDir, `.headless-warned-${safeConv}`);
-            if (existsSync(marker)) {
-              shouldWarn = false;
-            } else {
-              writeFileSync(marker, String(usedTokens), "utf8");
-            }
-          } catch {}
-        }
-        if (shouldWarn) {
-          return {
-            terminationBehavior: "",
-            injectSteps: [
-              {
-                systemMessage: {
-                  systemMessage: `[AGY-FIXPACK HEADLESS CONTEXT WARNING] Context reached ${usedTokens.toLocaleString()} tokens (soft limit ${headlessWarn.toLocaleString()}, compaction cap ${headlessCap.toLocaleString()}). Wrap up the current step cleanly; automatic 4-layer compaction relay will trigger at the cap.`,
-                },
-              },
-            ],
-          };
-        }
-      }
+          },
+        ],
+      };
     }
 
-    // Optional lightweight 3-strike failure-ledger advisory for main sessions when stateDir + conversationId are present
-    if (subagentGuardEnabled && stateDir && convId && options.failureLedger !== false) {
-      const strike = checkFailureLedgerStrike(stateDir, convId, strikeLimit);
-      if (strike.struck) {
-        const markerKey = `${strike.tool}:${strike.lastTs ?? strike.count}`;
-        if (options.dedupe !== false) {
-          try {
-            const marker = strikeMarkerPath(convId, stateDir);
-            if (existsSync(marker) && readFileSync(marker, "utf8").trim() === markerKey) {
-              return {};
-            }
-            writeFileSync(marker, markerKey, "utf8");
-          } catch {}
-        }
+    if (usedTokens !== null && headlessWarn > 0 && usedTokens >= headlessWarn) {
+      let shouldWarn = true;
+      if (convId && options.dedupe !== false) {
+        try {
+          const safeConv = String(convId).replace(/[^a-zA-Z0-9._-]/g, "_");
+          const markerDir = dirname(headlessSentinel);
+          mkdirSync(markerDir, { recursive: true });
+          const marker = join(markerDir, `.headless-warned-${safeConv}`);
+          if (existsSync(marker)) {
+            shouldWarn = false;
+          } else {
+            writeFileSync(marker, String(usedTokens), "utf8");
+          }
+        } catch {}
+      }
+      if (shouldWarn) {
         return {
           terminationBehavior: "",
           injectSteps: [
             {
               systemMessage: {
-                systemMessage: `[AGY-FIXPACK 3-STRIKE FAILURE LEDGER] Tool \`${strike.tool}\` failed ${strike.count} consecutive times in this session. Stop repeating the same failing call; inspect the root cause, change strategy, or report the blocker to the user.`,
+                systemMessage: `[AGY-FIXPACK HEADLESS CONTEXT WARNING] Context reached ${usedTokens.toLocaleString()} tokens (soft limit ${headlessWarn.toLocaleString()}, compaction cap ${headlessCap.toLocaleString()}). Wrap up the current step cleanly; automatic 4-layer compaction relay will trigger at the cap.`,
               },
             },
           ],
         };
       }
     }
-    return {};
   }
 
-  // Completely hands-off on subagent context & compaction: never warn, cap, or terminate subagents.
+  // Optional lightweight 3-strike failure-ledger advisory when explicitly enabled by caller
+  if (options.failureLedger === true && stateDir && convId) {
+    const strike = checkFailureLedgerStrike(stateDir, convId, strikeLimit);
+    if (strike.struck) {
+      const markerKey = `${strike.tool}:${strike.lastTs ?? strike.count}`;
+      if (options.dedupe !== false) {
+        try {
+          const marker = strikeMarkerPath(convId, stateDir);
+          if (existsSync(marker) && readFileSync(marker, "utf8").trim() === markerKey) {
+            return {};
+          }
+          writeFileSync(marker, markerKey, "utf8");
+        } catch {}
+      }
+      return {
+        terminationBehavior: "",
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: `[AGY-FIXPACK 3-STRIKE FAILURE LEDGER] Tool \`${strike.tool}\` failed ${strike.count} consecutive times in this session. Stop repeating the same failing call; inspect the root cause, change strategy, or report the blocker to the user.`,
+            },
+          },
+        ],
+      };
+    }
+  }
   return {};
 }
 
@@ -421,7 +396,7 @@ async function main() {
   } catch {
     // ignore
   }
-  const result = evaluateSubagentBudget(payload);
+  const result = evaluateHeadlessCap(payload);
   process.stdout.write(JSON.stringify(result) + "\n");
 }
 

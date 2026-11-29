@@ -276,7 +276,7 @@ export function getHookInstallStatus(home: string = homedir()): HookInstallStatu
   const installedKeys = collectManagedKeys(config);
   const keySet = new Set(installedKeys);
   const sessionStartInstalled = keySet.has("agy-fixpack-session-start");
-  const subagentGuardInstalled = keySet.has("agy-fixpack-subagent-guard");
+  const headlessCapInstalled = keySet.has("agy-fixpack-headless-cap");
   const autoApproveInstalled = keySet.has("agy-fixpack-auto-approve");
   const outputFilterInstalled = keySet.has("agy-fixpack-output-filter");
   const stopGuardInstalled = keySet.has("agy-fixpack-stop-guard");
@@ -285,7 +285,7 @@ export function getHookInstallStatus(home: string = homedir()): HookInstallStatu
     hooksFilePath,
     installed: installedKeys.length > 0,
     sessionStartInstalled,
-    subagentGuardInstalled,
+    headlessCapInstalled,
     autoApproveInstalled,
     outputFilterInstalled,
     stopGuardInstalled,
@@ -297,15 +297,12 @@ export interface InstallHooksOptions {
   home?: string;
   stateDir?: string;
   sessionStart?: boolean;
-  subagentGuard?: boolean;
   moduleB?: ModuleBChoice;
   outputCapBytes?: number;
   moduleD?: ModuleDChoice;
   llmJudgeEnabled?: boolean;
   llmJudgeTimeoutMs?: number;
   stopGuard?: boolean;
-  warnTokens?: number;
-  hardLimitTokens?: number;
   headlessCompaction?: boolean;
 }
 
@@ -390,18 +387,13 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
     };
   }
 
-  // Never interfere with subagent context or native subagent compaction:
-  // register PreInvocation ONLY for main-session headless `-p` compaction relay (always with `--subagent-guard off`).
-  const needPreInvocation = opts.headlessCompaction === true || opts.subagentGuard === true;
-  if (needPreInvocation) {
-    const script = join(hooksDir, "agy-subagent-guard.mjs");
-    const warn = opts.warnTokens ?? 340_000;
-    const hard = opts.hardLimitTokens ?? 400_000;
-    config["agy-fixpack-subagent-guard"] = {
+  if (opts.headlessCompaction === true) {
+    const script = join(hooksDir, "agy-headless-cap.mjs");
+    config["agy-fixpack-headless-cap"] = {
       PreInvocation: [
         {
           type: "command",
-          command: `node ${quoteShellArg(script)} --warn ${warn} --hard-limit ${hard} --state-dir ${quoteShellArg(stateDir)} --subagent-guard off`,
+          command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
           timeout: 5,
         },
       ],

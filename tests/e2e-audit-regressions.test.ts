@@ -27,7 +27,7 @@ import { evaluateToolUse } from "../src/hooks/agy-auto-approve.mjs";
 // @ts-expect-error zero-dep ESM hook
 import { evaluateGreyZoneWithLlm, extractTrustedUserIntent } from "../src/hooks/agy-llm-judge.mjs";
 // @ts-expect-error zero-dep ESM hook
-import { evaluateSubagentBudget } from "../src/hooks/agy-subagent-guard.mjs";
+import { evaluateHeadlessCap } from "../src/hooks/agy-headless-cap.mjs";
 import type { HerdrBridge } from "../src/core/herdr-bridge.ts";
 import type { HerdrPane } from "../src/shared/types.ts";
 
@@ -292,25 +292,21 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       // Logical conversation conv-gen1 MUST now map to conv-gen2 even though Gen #2 exited cleanly!
       expect(resolveMappedConversationId(store.pluginDir, "conv-gen1")).toBe("conv-gen2");
 
-      // Installing compaction alone (with subagent-guard OFF) MUST register PreInvocation with --subagent-guard off
+      // Installing compaction alone MUST register PreInvocation headless cap hook
       const hookStatus = installAgyFixpackHooks({
         home: tmp,
         stateDir: tmp,
-        subagentGuard: false,
         headlessCompaction: true,
         moduleB: "none",
         moduleD: "unchanged",
       });
-      expect(hookStatus.subagentGuardInstalled).toBe(true);
+      expect(hookStatus.headlessCapInstalled).toBe(true);
       const hooksJson = JSON.parse(readFileSync(agyHooksFilePath(tmp), "utf8"));
-      expect(hooksJson["agy-fixpack-subagent-guard"].PreInvocation[0].command).toContain("--subagent-guard off");
+      expect(hooksJson["agy-fixpack-headless-cap"].PreInvocation[0].command).toContain("agy-headless-cap.mjs");
 
-      // And with subagentGuard: false, subagent payloads are NOT terminated, while headless cap-stop still works!
+      // Child-session payloads are ignored while headless main-session cap-stop still works
       expect(
-        evaluateSubagentBudget(
-          { isSubagent: true, conversationId: "sub-1", contextTokens: 450_000 },
-          { subagentGuard: false, hardLimitTokens: 400_000 },
-        ),
+        evaluateHeadlessCap({ isSubagent: true, conversationId: "sub-1", contextTokens: 450_000 }),
       ).toEqual({});
 
       // When compaction is disabled (autoCompact=false), headless wrapper MUST NOT inject AGY_FIXPACK_HEADLESS_SENTINEL
@@ -926,7 +922,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       expect(String(tuiState.mode)).toBe("browse");
       expect(tuiState.toast?.text).toContain("cancelled");
 
-      // P2-4, P2-5, P2-6: --lang=zh, doctor --help, leading --state-dir before subcommand, feature unknown flag, retired subagent-guard key
+      // P2-4, P2-5, P2-6: --lang=zh, doctor --help, leading --state-dir before subcommand, feature unknown flag
       const runCli = (args: string[]) =>
         spawnSync(process.execPath, ["run", CLI_ENTRY, ...args], {
           encoding: "utf8",
@@ -949,10 +945,6 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
 
       const rFeatTypo = runCli(["feature", "list", "--unknown-typo"]);
       expect(rFeatTypo.status).toBe(1);
-
-      const rRetired = runCli(["feature", "config", "subagent-guard", "--set", "warnTokens=100000"]);
-      expect(rRetired.status).toBe(1);
-      expect(rRetired.stderr + rRetired.stdout).toContain("retired");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -1287,9 +1279,9 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           JSON.stringify({ type: "TOOL_RESULT", output: "z".repeat(110_000) }) + "\n",
         "utf8",
       );
-      const sentinelHook = resolve(REPO_ROOT, "src", "hooks", "agy-subagent-guard.mjs");
+      const sentinelHook = resolve(REPO_ROOT, "src", "hooks", "agy-headless-cap.mjs");
       const sentinelFile = join(tmp, "headless-sentinel.json");
-      const sentRun = spawnSync("node", [sentinelHook, "--subagent-guard", "off", "--state-dir", stateDir], {
+      const sentRun = spawnSync("node", [sentinelHook, "--state-dir", stateDir], {
         input: JSON.stringify({ conversationId: "headless-big", transcriptPath: bigTx }),
         encoding: "utf8",
         env: { ...process.env, AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile, AGY_FIXPACK_HEADLESS_CAP: "100000" },

@@ -28,7 +28,7 @@ Usage:
 
 Commands:
   setup       Interactive or preset setup wizard (--preset unattended|minimal --yes)
-  feature     Install, uninstall, list, or configure any of the 11 features
+  feature     Install, uninstall, list, or configure any of the 10 features
   agy         Drop-in agy CLI wrapper (smart herdr reuse + headless -p compaction)
   daemon      Start Tier-2 headless daemon (100k-450k compaction, Keepalive, Safety)
   doctor      Audit toolchain, statusline, agy-shim, #1890 quota trap & cache TTL
@@ -45,7 +45,7 @@ Global options (for agy-fixpack commands; 'agy' forwards all flags verbatim):
 
 子命令:
   setup       交互式或一键安装向导 (--preset unattended|minimal --yes)
-  feature     独立安装、卸载、查看或配置全部 11 项功能模块
+  feature     独立安装、卸载、查看或配置全部 10 项功能模块
   agy         100% 兼容原生 agy 的增强启动包装器 (智能复用 herdr + 无头 -p 压缩接力)
   daemon      启动 Tier-2 无头守护进程 (100k-450k 可调压缩、闭环保活、安全哨兵)
   doctor      诊断工具链、状态栏、agy-shim、#1890 4倍配额陷阱与缓存存活率

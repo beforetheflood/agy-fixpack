@@ -19,7 +19,7 @@
 > - **Zero binary patching & zero config clobbering**: Built strictly on official Antigravity extension points and an optional outer wrapper. Your existing hooks, `AGENTS.md`, `settings.json`, and other agents (`claude`, `codex`, `opencode`, `pi`, plain shells) are never overwritten — and `agy-fixpack uninstall` reverts everything cleanly.
 > - **Identical day-to-day CLI workflow**: Keep using your favorite terminal, IDE terminal, or `herdr` multiplexer with the exact same `agy` flags, slash commands, shortcuts, and exit codes — nothing to relearn.
 
-**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar with per-pool quotas, 7.9 KB command output compression, L0–L3 whitelist-escalation permission gate + optional reasoning-blind & output-blind LLM judge, isolated rules with 1-line progress narration, bounded stop guard, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, persisted cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting). Subagent context and compaction are left 100% native to `agy`.
+**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar with per-pool quotas, 7.9 KB command output compression, L0–L3 whitelist-escalation permission gate + optional two-stage reasoning-blind & output-blind LLM judge, isolated rules with 1-line progress narration, bounded stop guard, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, persisted cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting).
 
 <p align="center">
   <img src="docs/assets/setup-tui-en.gif" alt="agy-fixpack interactive setup configurator demo" width="820" />
@@ -35,7 +35,7 @@
 | **Noisy logs >10 KB spill to disk**, costing extra turns | **Transparent 7.9 KB output filter** highlights failure lines, strips progress-bar noise, preserves exact exit codes, and adds **0** startup tool-schema tokens. |
 | **Permission extremes** (`--dangerously-skip-permissions` vs constant prompts) | **L0–L3 whitelist-escalation gate** hard-blocks catastrophic credentials/SSRF/destructive ops (L0), fast-allows safe workspace reads/tests (L1), optionally audits grey-zone calls with a reasoning-blind/output-blind LLM judge (L2), and falls back cleanly to `ask` or `deny` (L3). |
 | **Idle prompt-cache expiry** during builds or review pauses | **Closed-loop cache keepalive** warms only above `120k` tokens (`195s` Gemini 4 / `270s` Claude, adapting to `120s` on miss and stopping cleanly if cold). |
-| **Hidden quota & loop traps** (`#1890` 4× custom agents, Turn-0 taint, completion loops) | **`doctor` audit + bounded Stop guard** catch 4× custom-agent traps, Turn-0 cache busters, and persisted cloud safety alerts up front, and break infinite completion loops (while leaving subagent context 100% native to `agy`). |
+| **Hidden quota & loop traps** (`#1890` 4× custom agents, Turn-0 taint, completion loops) | **`doctor` audit + bounded Stop guard** catch 4× custom-agent traps, Turn-0 cache busters, and persisted cloud safety alerts up front, and break infinite completion loops. |
 
 ---
 
@@ -50,7 +50,7 @@ flowchart TB
         OF["7.9 KB Output Filter (0 startup tokens)"]
         AA["L0-L3 Whitelist-Escalation Permission Gate"]
         RL["Isolated Rules + 1-Line Progress Narration"]
-        SG["Bounded Stop Guard (Subagents Stay 100% Native)"]
+        SG["Bounded Stop Guard (3-Retry + Stall Release)"]
         DOC["Doctor Diagnostics, Safety Alerts & Cache-TTL Audit"]
     end
 
@@ -123,7 +123,7 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 - **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook wraps noisy shell commands on the fly, strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code intact, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0.
 - **L0–L3 Whitelist-Escalation Permission Gate (+ Optional Two-Stage L2 LLM Judge)**: Every tool call flows cleanly through 4 tiers: **L0** hard-denies narrow catastrophic risks (`.env`, `~/.ssh`, symlink/junction targets pointing to sensitive paths, cloud metadata SSRF, destructive commands, and active `~/.gemini/config/hooks.json` / `.git/hooks` tampering — never overridable, covering both file tools and shell commands); **L1** auto-allows built-in read-only/meta tools (`update_focus`, `search_web`, `manage_task(list|status)`, etc.), verified safe workspace reads/edits (excluding workflow/hook/`package.json` entrypoints), and workspace-bounded read/verification commands (including harmless `2>&1`/`2>/dev/null`/`2>$null` stderr redirects) in 0 ms (non-sensitive symlink escapes outside the workspace still escalate); **L2 (optional, off by default)** audits escalated grey-zone calls with a **reasoning-blind & output-blind, two-stage LLM classifier** modeled on Claude Code Auto Mode: fed only `<session_context>` (user, platform, cwd, workspaces, git branch), genuine user intent, an append-only chronological tool-call `<transcript>` (zero assistant thoughts, zero tool outputs, prefix-cache friendly), and the single pending call — using a Default-Allow + `HARD BLOCK` / `SOFT BLOCK` / `ALLOW` exceptions taxonomy where Stage 1 outputs a fast `<block>no|yes</block>` screen and Stage 2 runs CoT verification (`stage2ReasoningEffort`, default `low`) ONLY when Stage 1 flags `<block>yes</block>`, routing `hard` blocks to `deny` and `soft` blocks/errors fail-closed to **L3** (`ask` for native human confirmation or `deny` for strict unattended runs).
 - **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token and per-pool quota JSON (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`, prioritizing the active model's pool) every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
-- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while the optional `stop-guard` breaks infinite completion retries. Subagent context and compaction remain 100% natively managed by `agy`.
+- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while the optional `stop-guard` breaks infinite completion retries.
 
 ### 2. Tier 2 — 4-Layer Compaction (`100k–450k` Custom Cap)
 Instead of waiting for native auto-compaction (~506k) or relying on a single lossy summary, Tier 2 watches session token telemetry passively, prepares a handoff early (default `60k` tokens before your cap), and resets cleanly with a **4-layer handoff**:
@@ -205,7 +205,7 @@ agy-fixpack daemon --once --json
 
 ---
 
-## Per-Feature Install, Configure & Uninstall (11 Independent Features)
+## Per-Feature Install, Configure & Uninstall (10 Independent Features)
 
 Every single feature in both tiers can be inspected, installed, configured, or removed independently:
 
@@ -222,7 +222,6 @@ agy-fixpack feature uninstall <featureId>
 | `output-filter` | T1 | Enabled | `enabled=true\|false`, `capBytes=7900` (`512–65536`) |
 | `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional L2 judge & L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec` |
 | `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `narrateProgress` |
-| `subagent-guard` | T1 | Disabled by design | `agy-fixpack` does not touch, warn, cap, or compact subagents — subagent context stays 100% native to `agy` |
 | `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |
 | `session-binding` | T1 | Enabled | `enabled=true\|false` (supports `HC_TERMINAL_ID` & `HERDR_PANE_ID`) |
 | `agy-shim` | T2 | Optional | `enabled=true\|false` (cross-platform non-destructive PATH wrapper) |

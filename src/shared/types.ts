@@ -58,12 +58,6 @@ export interface AgyFixpackKeepaliveConfig {
 
 export type KeepaliveModelFamily = "gemini-4" | "claude" | "unsupported" | "unknown";
 
-export interface AgyFixpackSubagentConfig {
-  enabled: boolean;
-  warnTokens: number;
-  hardLimitTokens: number;
-}
-
 export type StatusLinePreset = "compact" | "balanced" | "full";
 
 export interface AgyFixpackStatusLineConfig {
@@ -110,7 +104,6 @@ export interface AgyFixpackConfig {
   strategy: CompactionStrategy;
   summarizer: AgyFixpackSummarizerConfig;
   keepalive: AgyFixpackKeepaliveConfig;
-  subagent: AgyFixpackSubagentConfig;
   statusline: AgyFixpackStatusLineConfig;
   autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
 }
@@ -242,7 +235,7 @@ export interface HookInstallStatus {
   hooksFilePath: string;
   installed: boolean;
   sessionStartInstalled: boolean;
-  subagentGuardInstalled: boolean;
+  headlessCapInstalled: boolean;
   autoApproveInstalled: boolean;
   outputFilterInstalled: boolean;
   stopGuardInstalled: boolean;
@@ -258,7 +251,6 @@ export interface ModuleSelections {
     contextCompaction400k: boolean;
     summarizerMode: SummarizerBackend;
     summarizerModel: string;
-    subagentBudgetGuard: boolean;
     keepaliveCacheWarm: boolean;
   };
   moduleB: ModuleBChoice;
@@ -396,11 +388,6 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
     minTokensRoi: 120_000,
     jitterSec: 12,
   },
-  subagent: {
-    enabled: false,
-    warnTokens: 340_000,
-    hardLimitTokens: CONTEXT_CAP_DEFAULT_TOKENS,
-  },
   statusline: { ...DEFAULT_STATUSLINE_CONFIG },
   autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },
 };
@@ -410,7 +397,6 @@ export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {
     contextCompaction400k: true,
     summarizerMode: "in-session-cached",
     summarizerModel: "Gemini 4 Hydrogen (Medium)",
-    subagentBudgetGuard: false,
     keepaliveCacheWarm: false,
   },
   moduleB: "builtin-output-cap",

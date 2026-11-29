@@ -947,7 +947,6 @@ export function applyPresetToTuiState(state: TuiState, presetId: TuiPresetId): v
   }
   state.config.autoCompact = state.selections.moduleA.contextCompaction400k;
   state.config.keepalive.enabled = state.selections.moduleA.keepaliveCacheWarm;
-  state.config.subagent.enabled = state.selections.moduleA.subagentBudgetGuard;
   state.config.statusline.enabled = state.selections.statusline?.enabled !== false;
   state.config.statusline.preset = state.selections.statusline?.preset ?? "balanced";
   state.config.statusline.stackWithDefault = Boolean(state.selections.statusline?.stackWithDefault);
@@ -980,10 +979,6 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
       keepalive: {
         ...state.config.keepalive,
         enabled: state.selections.moduleA.keepaliveCacheWarm,
-      },
-      subagent: {
-        ...state.config.subagent,
-        enabled: state.selections.moduleA.subagentBudgetGuard,
       },
       statusline: {
         ...state.config.statusline,

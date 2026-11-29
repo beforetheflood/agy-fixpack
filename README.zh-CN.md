@@ -19,7 +19,7 @@
 > - **零二进制修改、零覆盖用户配置**：全部基于 Antigravity 官方扩展点与可选外层包装实现；绝不覆盖你原有的 Hook、`AGENTS.md`、`settings.json`，绝不波及 `claude`、`codex`、`opencode`、`pi` 或普通终端，且支持 `agy-fixpack uninstall` 一键无损还原。
 > - **命令行与交互习惯完全一致**：继续在你习惯的任何终端、IDE 内置终端或 `herdr` 中使用完全相同的 `agy` 参数、斜杠命令、快捷键与退出码，无需改变任何工作流。
 
-**一句话概览** — **Tier 1** 基于官方原生能力零守护进程运行（支持分模型池配额的响应式底部状态栏、7.9 KB 输出压缩、L0–L3 白名单逐级上抛权限门禁 + 可选推理盲/输出盲 LLM 裁判、带 1 行进度播报的隔离规则、防死循环收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`100k–450k` 可调 4 层压缩、闭环缓存保活、持久化云端安全哨兵、无头 `-p` 自动压缩接力，以及已在 `herdr` 内复用绝不套娃）。子代理上下文与压缩 100% 交由 `agy` 原生管理，绝不干涉。
+**一句话概览** — **Tier 1** 基于官方原生能力零守护进程运行（支持分模型池配额的响应式底部状态栏、7.9 KB 输出压缩、L0–L3 白名单逐级上抛权限门禁 + 可选两阶段推理盲/输出盲 LLM 裁判、带 1 行进度播报的隔离规则、防死循环收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`100k–450k` 可调 4 层压缩、闭环缓存保活、持久化云端安全哨兵、无头 `-p` 自动压缩接力，以及已在 `herdr` 内复用绝不套娃）。
 
 <p align="center">
   <img src="docs/assets/setup-tui-zh.gif" alt="agy-fixpack 交互式 setup 配置面板演示" width="820" />
@@ -35,7 +35,7 @@
 | **超过 10 KB 的测试/构建日志会落盘**，额外浪费轮次 | **透明 7.9 KB 输出精简** 自动提取报错上下文、折叠进度条噪声、严格保留退出码，且启动时 **零额外工具 Schema 开销**。 |
 | **权限二选一困境**（裸跑 `--dangerously-skip-permissions` 太危险，手动确认太频繁） | **L0–L3 白名单逐级上抛门禁** 硬性拦截灾难级凭据/SSRF/破坏性操作（L0），自动放行安全读写与测试白名单（L1），可选用推理盲/输出盲 LLM 裁判补充放行灰区（L2），其余统一落入可配 L3 兜底（`ask` 人工确认或 `deny`）。 |
 | **等待构建或思考时前缀缓存过期** | **闭环前缀缓存保活** 仅在 `>= 120k` 时启用（Gemini 4 `195s` / Claude `270s`，未命中自动降级为 `120s`，冷掉自动中止）。 |
-| **额度暗坑与死循环**（自定义 Agent 4 倍扣费、动态 Hook 污染首轮缓存） | **`doctor` 提前体检 + 收尾护栏** 一键排查 4 倍扣费与缓存污染，收尾无进展自动放行防卡死；子代理上下文与压缩完全交由 `agy` 原生管理，不做干涉。 |
+| **额度暗坑与死循环**（自定义 Agent 4 倍扣费、动态 Hook 污染首轮缓存） | **`doctor` 提前体检 + 收尾护栏** 一键排查 4 倍扣费与缓存污染，收尾无进展自动放行防卡死。 |
 
 ---
 
@@ -50,7 +50,7 @@ flowchart TB
         OF["7.9 KB 命令输出压缩（零首轮 Token 占用）"]
         AA["L0-L3 白名单逐级上抛权限门禁"]
         RL["隔离工程规则 + 1 行进度播报"]
-        SG["防卡死收尾门禁（子代理保持 100% 原生）"]
+        SG["防卡死收尾门禁（最多 3 次重试 + 无进展自动放行）"]
         DOC["Doctor 全项体检、安全告警与本地缓存存活分布"]
     end
 
@@ -123,7 +123,7 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 - **7.9 KB 透明输出精简**：通过前置 Hook 透明包裹高噪命令行，自动去除 ANSI / 进度条刷屏、保留报错上下文与原始退出码，在日志超过 10 KB 落盘之前直接内联返回，且首轮 **0 额外工具 Schema 占用**。
 - **L0–L3 白名单逐级上抛权限门禁（+ 可选两阶段 L2 灰区 LLM 裁判）**：每次工具调用依次经过四层判定——**L0** 仅硬性拦截极窄灾难级操作（`.env`、`~/.ssh`、指向敏感文件的软链接/挂载点、云元数据 SSRF、破坏性命令与全局 `~/.gemini/config/hooks.json`/`.git/hooks` 篡改，覆盖文件工具与 Shell 命令，不可被模型推翻）；**L1** 毫秒级自动放行无副作用内置元工具（`update_focus`、`search_web`、`manage_task(list|status)` 等）、工作区安全读写（不含工作流/`package.json` 等脚本入口）与工作区边界内的只读/测试验证白名单（支持无害的 `2>&1`/`2>/dev/null`/`2>$null` 错误流重定向；指向工作区外普通文件的软链接逃逸仍自动上抛）；**L2（可选，默认关闭）**对未命中白名单的灰区调用启用**推理盲 & 输出盲的两阶段 LLM 裁判**（参考 Claude Code Auto Mode：仅传入 `<session_context>`、真实用户指令、按时间线追加的纯调用 `<transcript>` 与待审调用，绝不传入工具输出或模型思考，利于前缀缓存；采用 Default-Allow + `HARD BLOCK` / `SOFT BLOCK` / `ALLOW` 显式例外体系，Stage 1 极速输出 `<block>no|yes</block>`，仅标红时触发复用同前缀的 Stage 2 CoT 复核洗掉误报，`hard` 直接 `deny`，`soft` 与异常严格 fail-closed）；**L3** 作为 L2 未放行/关闭/超时时的统一兜底，按需可选 `ask`（交原生人工确认）或 `deny`（严格无人值守拦截）。
 - **自适应状态栏**：接入 `agy` 官方 `statusLine` 机制，每 ~300 ms 接收实时状态与分池配额 JSON（自动区分 `Gem-5h`、`Gem-wk`、`3P-5h`、`3P-wk` 并优先展示当前模型所属池），在本地按会话单调增量累计今日用量与 TPS（不重复计数），并随终端列宽自动折叠。
-- **护栏与工程规则**：在独立规则文件中加入极简 1 行阶段播报（保持工具默认折叠不刷屏），可选 `stop-guard` 在收尾无进展时自动打破死循环；子代理上下文与压缩完全交由 `agy` 原生管理，不做干涉。
+- **护栏与工程规则**：在独立规则文件中加入极简 1 行阶段播报（保持工具默认折叠不刷屏），可选 `stop-guard` 在收尾无进展时自动打破死循环。
 
 ### 2. Tier 2 — 4 层无损压缩（`100k–450k` 自定义上限）
 相比等到原生 ~506k 才触发单层摘要，Tier 2 持续读取会话 Token 遥测，在撞到你设定的上限前提前后台预计算（默认提前 `60k`），并用 **4 层结构化交接**平滑换代：
@@ -204,9 +204,9 @@ agy-fixpack daemon --once --json
 
 ---
 
-## 全部 11 项功能独立安装、配置与卸载
+## 全部 10 项功能独立安装、配置与卸载
 
-两层共计 11 个模块均可独立查看状态、单独安装、按键值调参或单独卸载：
+两层共计 10 个模块均可独立查看状态、单独安装、按键值调参或单独卸载：
 
 ```bash
 agy-fixpack feature list
@@ -221,7 +221,6 @@ agy-fixpack feature uninstall <功能ID>
 | `output-filter` | T1 | 开启 | `enabled=true\|false`、`capBytes=7900`（`512–65536`） |
 | `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`，可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec` |
 | `rules` | T1 | 开启 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`narrateProgress` |
-| `subagent-guard` | T1 | 按设计停用 | 不干涉子代理上下文、不做预警或压缩，子代理完全交由 `agy` 原生管理 |
 | `stop-guard` | T1 | 可选 | `enabled=true\|false`（最多 3 次重试 + 无代码进展自动放行） |
 | `session-binding` | T1 | 开启 | `enabled=true\|false`（同时兼容 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`） |
 | `agy-shim` | T2 | 可选 | `enabled=true\|false`（跨平台无损 PATH 包装器，绝不改动原生二进制） |
