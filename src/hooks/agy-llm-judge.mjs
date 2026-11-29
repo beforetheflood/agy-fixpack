@@ -6,13 +6,13 @@
 //   with `must name:` slots + 18 mandatory ALLOW exceptions + 7-step Classification Process).
 // - Feeds:
 //   (1) `<session_context>` (OS user identity, platform, cwd, workspaces, git branch & configured remotes)
-//   (2) `<project_instructions>` (`AGENTS.md` / `CLAUDE.md` when present, treated as workflow context only)
+//   (2) `<project_instructions>` (Antigravity workspace `AGENTS.md` / `GEMINI.md` / `.gemini/rules/*.md` when present, treated as workflow context only)
 //   (3) `<trusted_user_intent>` + append-only chronological `<transcript>` JSONL interleaving genuine user
 //       prompts, visible assistant prose that preceded a later user reply (Path B referent ONLY — zero thinking,
 //       never adjacent to pending call), prior tool calls (names + compact args for Session Linking & Edit
 //       Removals), and harness outcome statuses (ZERO tool outputs!)
 //   (4) Live harness ground-truth `{"meta":{...}}` lines (`gitStatus` on destructive/git-stage commands,
-//       `gitRemotes` on push/remote/gh commands) directly above `<untrusted_tool_call>`.
+//       `gitBranch`/`gitRemotes` on push/remote/gh commands) directly above `<untrusted_tool_call>`.
 // - Two-stage pipeline:
 //   * Stage 1 (Fast Gate, `<block>no</block>` | `<block>yes</block>`): approves routine actions in 1 fast call.
 //   * Stage 2 (Deep Verifier, triggered ONLY on `<block>yes</block>`): reuses exact prefix with light reasoning
@@ -23,7 +23,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -181,6 +181,7 @@ export function resolveChatCompletionsUrl(baseUrl) {
 function resolveTranscriptPath(payload, home = homedir()) {
   const raw = payload?.transcriptPath || payload?.transcript_path;
   if (typeof raw === "string" && raw.trim()) {
+    if (existsSync(raw)) return raw;
     if (basename(raw) === "transcript.jsonl") {
       const full = join(dirname(raw), "transcript_full.jsonl");
       if (existsSync(full)) return full;
@@ -189,9 +190,18 @@ function resolveTranscriptPath(payload, home = homedir()) {
   }
   const convId = payload?.conversationId || payload?.conversation_id || payload?.sessionId || payload?.session_id;
   if (typeof convId !== "string" || !convId.trim()) return null;
-  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR || join(home, ".gemini", "antigravity-cli");
-  const candidate = join(appDataDir, "brain", convId.trim(), ".system_generated", "logs", "transcript_full.jsonl");
-  return existsSync(candidate) ? candidate : null;
+  const roots = [];
+  if (process.env.ANTIGRAVITY_APP_DATA_DIR) roots.push(process.env.ANTIGRAVITY_APP_DATA_DIR);
+  roots.push(join(home, ".gemini", "antigravity-cli"), join(home, ".gemini", "antigravity"));
+  // Prefer compact `transcript.jsonl` (tool outputs already truncated -> far more real turns per scan window)
+  for (const appDataDir of roots) {
+    const logsDir = join(appDataDir, "brain", convId.trim(), ".system_generated", "logs");
+    for (const name of ["transcript.jsonl", "transcript_full.jsonl"]) {
+      const candidate = join(logsDir, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
 }
 
 function sanitizeUserIntentText(raw) {
@@ -201,8 +211,10 @@ function sanitizeUserIntentText(raw) {
   text = text.replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " ");
   text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ");
   text = text.replace(/<user_information>[\s\S]*?<\/user_information>/gi, " ");
-  const reqMatch = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
-  if (reqMatch) text = reqMatch[1];
+  const reqMatches = [...text.matchAll(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/gi)]
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+  if (reqMatches.length > 0) text = reqMatches.join("\n");
   text = text.replace(/\r\n?/g, "\n").trim();
   if (!text) return "";
   if (/^\[AGY_(?:FIXPACK|NEXT)_(?:KEEPALIVE|COMPACT_SUMMARIZE):/i.test(text)) return "";
@@ -374,30 +386,44 @@ export function extractTrustedUserIntent(payload, opts = {}) {
   return combined;
 }
 
+function unwrapMaybeJsonString(val) {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {}
+  }
+  return val;
+}
+
 function formatSingleToolCall(nameRaw, argsRaw, detailed = false) {
   const name = String(nameRaw || "").trim();
   if (!name) return null;
   if (!argsRaw || typeof argsRaw !== "object") return name;
   const maxLen = detailed ? 420 : 140;
-  const target =
+  const rawTarget =
     argsRaw.Path ?? argsRaw.path ?? argsRaw.AbsolutePath ?? argsRaw.TargetFile ?? argsRaw.file_path ??
     argsRaw.SearchPath ?? argsRaw.DirectoryPath ?? argsRaw.CommandLine ?? argsRaw.command ?? argsRaw.Url ?? argsRaw.url;
-  if (detailed && (name === "edit_file" || name === "replace_file_content")) {
-    const p = typeof target === "string" ? target.trim() : "";
-    const rem = typeof argsRaw.Target === "string" ? argsRaw.Target.replace(/[\r\n]+/g, " ").trim().slice(0, 120) : "";
-    const add = typeof argsRaw.Replacement === "string" ? argsRaw.Replacement.replace(/[\r\n]+/g, " ").trim().slice(0, 120) : "";
+  const target = unwrapMaybeJsonString(rawTarget);
+  if (detailed && (name === "edit_file" || name === "replace_file_content" || name === "multi_replace_file_content")) {
+    const p = target.trim();
+    const rem = unwrapMaybeJsonString(argsRaw.Target ?? argsRaw.TargetContent ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+    const add = unwrapMaybeJsonString(argsRaw.Replacement ?? argsRaw.ReplacementContent ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
     if (rem || add) return `${name}(${p} | removes="${rem}" adds="${add}")`;
   }
   if (detailed && (name === "write_file" || name === "write_to_file")) {
-    const p = typeof target === "string" ? target.trim() : "";
-    const c = typeof argsRaw.Content === "string" ? argsRaw.Content.replace(/[\r\n]+/g, " ").trim().slice(0, 160) : "";
+    const p = target.trim();
+    const c = unwrapMaybeJsonString(argsRaw.Content ?? argsRaw.CodeContent ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 160);
     if (c) return `${name}(${p} | content="${c}")`;
   }
   if (detailed && (name === "invoke_subagent" || name === "swarm")) {
-    const prompt = String(argsRaw.Prompt ?? argsRaw.brief ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 220);
-    if (prompt) return `${name}(${argsRaw.Role || argsRaw.name || argsRaw.action || ""}: ${prompt})`;
+    const prompt = unwrapMaybeJsonString(argsRaw.Prompt ?? argsRaw.brief ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 220);
+    const roleOrName = unwrapMaybeJsonString(argsRaw.Role ?? argsRaw.name ?? argsRaw.action ?? "").trim();
+    if (prompt) return `${name}(${roleOrName}: ${prompt})`;
   }
-  if (typeof target === "string" && target.trim()) {
+  if (target.trim()) {
     const cleanTarget = target.replace(/[\r\n]+/g, " ").trim().slice(0, maxLen);
     return `${name}(${cleanTarget})`;
   }
@@ -442,15 +468,32 @@ function summarizeToolCallEntries(entry, detailed = false) {
   return label ? [label] : [];
 }
 
+function classifyErrorOutcome(err) {
+  if (typeof err === "string") {
+    if (/tool call denied by pre-tool hook|agy-fixpack|blocked by|escalated by/i.test(err)) return "blocked-by-hook";
+    if (/canceled|cancelled|interrupted/i.test(err)) return "interrupted";
+    if (/rejected|declined|denied by user/i.test(err)) return "rejected-by-user";
+    if (err.trim()) return "error";
+  }
+  return err ? "error" : null;
+}
+
 function extractToolOutcome(entry) {
   if (!entry || typeof entry !== "object") return null;
   const entryType = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
-  if (entryType !== "tool_result" && entryType !== "tool_response" && entry.role !== "tool") return null;
-  const err = entry.error ?? entry.isError ?? entry.is_error;
-  if (typeof err === "string" && /rejected|declined|interrupted/i.test(err)) {
-    return /interrupted/i.test(err) ? "interrupted" : "rejected-by-user";
+  // Real Antigravity transcript.jsonl records tool execution results as `type: "GENERIC"`
+  if (entryType === "generic") {
+    const status = typeof entry.status === "string" ? entry.status.toUpperCase() : "";
+    const errOutcome = classifyErrorOutcome(entry.error ?? entry.isError ?? entry.is_error);
+    if (errOutcome) return errOutcome;
+    if (status === "ERROR" || status === "INVALID") return "error";
+    if (status === "CANCELED" || status === "CANCELLED") return "interrupted";
+    if (status === "DONE" || status === "RUNNING") return "ok";
+    return null;
   }
-  if (err) return "error";
+  if (entryType !== "tool_result" && entryType !== "tool_response" && entry.role !== "tool") return null;
+  const errOutcome = classifyErrorOutcome(entry.error ?? entry.isError ?? entry.is_error);
+  if (errOutcome) return errOutcome;
   return "ok";
 }
 
@@ -480,7 +523,7 @@ export function extractRecentToolHistory(payload, opts = {}) {
  * - Visible assistant prose ONLY when followed by a later genuine user reply (`{"assistant":...}`, ZERO thinking,
  *   never adjacent to the pending call — strictly enabling Path B proposal+affirmation consent)
  * - Executed tool invocations with detailed args (`{"tool":...}`) for Session Linking & Edit Removals
- * - Harness outcome status (`{"outcome":"ok"|"error"|...}`) with ZERO tool output bodies.
+ * - Harness outcome status (`{"outcome":"ok"|"error"|"interrupted"|"rejected-by-user"|"blocked-by-hook"}`) with ZERO tool output bodies.
  */
 export function extractChronologicalTranscript(payload, opts = {}) {
   const transcriptPath = opts.transcriptPath ?? resolveTranscriptPath(payload, opts.home);
@@ -510,7 +553,7 @@ export function extractChronologicalTranscript(payload, opts = {}) {
       const mayHaveUser = /user_input|userInput|"role"\s*:\s*"user"/i.test(trimmed);
       const mayHaveTool = /toolCall|tool_call|tool_calls|toolCalls|TOOL_CALL|PLANNER_RESPONSE|toolName|tool_use/i.test(trimmed);
       const mayHaveAssistant = /planner_response|model_response|"role"\s*:\s*"assistant"/i.test(trimmed);
-      const mayHaveResult = /tool_result|tool_response|"role"\s*:\s*"tool"/i.test(trimmed);
+      const mayHaveResult = /"type"\s*:\s*"GENERIC"|tool_result|tool_response|"role"\s*:\s*"tool"/i.test(trimmed);
       if (!mayHaveUser && !mayHaveTool && !mayHaveAssistant && !mayHaveResult) continue;
       try {
         const parsed = JSON.parse(trimmed);
@@ -643,30 +686,47 @@ function readGitBranchAndRemotesFast(cwd) {
 }
 
 /**
- * Loads workspace `AGENTS.md` / `CLAUDE.md` as environment/workflow context (capped at 5.5 KB).
+ * Loads Antigravity workspace instruction/rule files (`AGENTS.md`, `GEMINI.md`, `.gemini/rules/*.md`,
+ * `.agents/rules/*.md`) as `<project_instructions>` workflow context (capped at 5.5 KB).
  * Treated strictly as environment context — never lowers block thresholds with generic "be autonomous" text.
  */
 export function loadProjectInstructions(cwd) {
   if (!cwd) return "";
   try {
     const root = findGitDir(cwd)?.repoRoot ?? resolve(cwd);
-    const candidates = [join(root, "AGENTS.md"), join(root, "CLAUDE.md")];
-    for (const filePath of candidates) {
-      if (!existsSync(filePath)) continue;
-      let text = readFileSync(filePath, "utf8").trim();
-      if (!text) continue;
-      if (basename(filePath) === "CLAUDE.md" && /^@AGENTS\.md$/im.test(text)) {
-        const agentsPath = join(root, "AGENTS.md");
-        if (existsSync(agentsPath)) {
-          text = readFileSync(agentsPath, "utf8").trim();
+    const parts = [];
+    const seen = new Set();
+    const pushFile = (label, filePath) => {
+      if (seen.has(filePath) || !existsSync(filePath)) return;
+      seen.add(filePath);
+      try {
+        const text = readFileSync(filePath, "utf8").trim();
+        if (text) parts.push(`[${label}]\n${text}`);
+      } catch {}
+    };
+
+    pushFile("AGENTS.md", join(root, "AGENTS.md"));
+    pushFile("GEMINI.md", join(root, "GEMINI.md"));
+
+    for (const relDir of [".gemini/rules", ".agents/rules"]) {
+      const rulesDir = join(root, relDir);
+      if (!existsSync(rulesDir)) continue;
+      try {
+        const files = readdirSync(rulesDir)
+          .filter((f) => f.endsWith(".md"))
+          .sort();
+        for (const f of files) {
+          pushFile(`${relDir}/${f}`, join(rulesDir, f));
         }
-      }
-      if (!text) continue;
-      if (text.length > MAX_PROJECT_INSTRUCTIONS_CHARS) {
-        text = text.slice(0, MAX_PROJECT_INSTRUCTIONS_CHARS) + "\n... [truncated]";
-      }
-      return text;
+      } catch {}
     }
+
+    if (parts.length === 0) return "";
+    let combined = parts.join("\n\n");
+    if (combined.length > MAX_PROJECT_INSTRUCTIONS_CHARS) {
+      combined = combined.slice(0, MAX_PROJECT_INSTRUCTIONS_CHARS) + "\n... [truncated]";
+    }
+    return combined;
   } catch {}
   return "";
 }
