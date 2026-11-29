@@ -29,7 +29,8 @@ const SUBAGENT_ISOLATION_RULE = `### Subagent Context Isolation
 - Require subagents to return structured summaries (exact file paths, symbols, commands, and blockers) instead of raw dumps so the main context stays lean.`;
 
 const NARRATE_PROGRESS_RULE = `### Progress Narration
-- State a 1-line plan before complex edits and a 1-line status note at phase shifts (or every 3-4 tool calls); never ask the user to expand tool logs.`;
+- Before complex multi-step work, state a 1-sentence plan; at each phase shift (investigate -> edit -> verify) or after 3-4 consecutive tool calls, emit 1 concise line covering what finished and what comes next (no verbose filler).
+- Pair progress updates with Antigravity's native checklist/focus tools (\`update_steps\` / \`update_focus\`) to keep live phase status current.`;
 
 export function renderManagedRulesContent(selections: ModuleSelections["moduleC"]): string {
   const blocks: string[] = [];

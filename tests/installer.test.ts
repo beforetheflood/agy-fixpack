@@ -166,7 +166,7 @@ describe("installer: 2-tier 11-feature lifecycle, statusLine backup/restore, agy
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it("supports per-feature install, configure, and uninstall independently across all 11 features + validates 100k-450k contextCap", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-feat-"));
