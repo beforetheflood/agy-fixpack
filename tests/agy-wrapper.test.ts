@@ -19,13 +19,16 @@ import {
 import { AgyFixpackState } from "../src/core/state.ts";
 
 describe("state: 100k-450k contextCap clamping, adaptive precomputeLead & statusline config", () => {
-  it("clamps contextCap to 100k-450k, scales precomputeLead for small caps, and mirrors config.json", () => {
+  it("clamps contextCap to 30k-450k, scales precomputeLead and the raw user tail for small caps, and mirrors config.json", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-state-cap-"));
     try {
       const store = new AgyFixpackState(dir);
-      const low = store.updateConfig({ contextCap: 40_000, precomputeLead: 60_000 });
-      expect(low.contextCap).toBe(100_000);
-      expect(low.precomputeLead).toBe(30_000);
+      const tooLow = store.updateConfig({ contextCap: 20_000, precomputeLead: 60_000 });
+      expect(tooLow.contextCap).toBe(30_000);
+      const low = store.updateConfig({ contextCap: 40_000, precomputeLead: 60_000, rawUserTailTokens: 20_000 });
+      expect(low.contextCap).toBe(40_000);
+      expect(low.precomputeLead).toBe(12_000);
+      expect(low.rawUserTailTokens).toBe(10_000);
 
       const high = store.updateConfig({ contextCap: 900_000 });
       expect(high.contextCap).toBe(450_000);
@@ -363,7 +366,7 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
       // Verify headless env vars injected properly
       expect(calls[0]?.env["AGY_FIXPACK_BYPASS"]).toBe("1");
       expect(calls[0]?.env["AGY_FIXPACK_HEADLESS_CAP"]).toBe("200000");
-      expect(calls[0]?.env["AGY_FIXPACK_HEADLESS_WARN"]).toBe("160000");
+      expect(calls[0]?.env["AGY_FIXPACK_HEADLESS_WARN"]).toBeUndefined(); // soft "Wrap up" warning removed (F2)
 
       // Gen #2 received compact handoff prompt without --conversation
       expect(calls[1]?.cmd).not.toContain("--conversation");
@@ -371,12 +374,13 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
       const gen2PromptIdx = calls[1]!.cmd.indexOf("-p") + 1;
       const gen2Prompt = calls[1]!.cmd[gen2PromptIdx]!;
       expect(gen2Prompt).toContain("[AGY-FIXPACK HANDOFF Gen #2]");
-      const handoffPathMatch = /Read "([^"]+)" immediately/.exec(gen2Prompt);
+      const handoffPathMatch = /read "([^"]+)" with read_file/i.exec(gen2Prompt);
       expect(handoffPathMatch?.[1]).toBeTruthy();
       const handoffBody = readFileSync(handoffPathMatch![1]!, "utf8");
       expect(handoffBody).toContain("Finish parser refactor.");
       expect(handoffBody).toContain("src/parser.ts");
-      expect(handoffBody).toContain("Refactor parser cleanly");
+      expect(handoffBody).toContain("# Original Task (verbatim)");
+      expect(handoffBody.trimEnd().endsWith("Refactor parser cleanly")).toBe(true);
 
       // Conversation map updated so resuming by original logical ID resolves to latest physical ID!
       expect(resolveMappedConversationId(store.pluginDir, "conv-logical-1")).toBe("conv-phys-gen2");
@@ -394,6 +398,52 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
       });
       expect(code2).toBe(0);
       expect(followUpCalls[0]).toEqual(["/usr/bin/agy", "--conversation", "conv-phys-gen2", "-p", "Final check"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("Path 4 relays with the in-session summary when the model writes it and ends its turn (F2)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-fp-wrap-insession-"));
+    try {
+      const stateDir = join(dir, "state");
+      const store = new AgyFixpackState(stateDir);
+      store.updateConfig({ contextCap: 30_000 });
+      const tx = join(dir, "tx.jsonl");
+      writeFileSync(tx, JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "Read the four modules" }) + "\n");
+      const longTask = "Read the four modules and write REPORT.md. " + "Constraint ".repeat(120);
+      const calls: Array<{ cmd: string[]; env: Record<string, string | undefined> }> = [];
+      let externalSummarizerUsed = false;
+      const code = await runAgyWrapper(["-p", longTask], {
+        env: {},
+        cwd: dir,
+        stateDir,
+        isTTY: false,
+        resolveRealAgy: () => "/usr/bin/agy",
+        spawnInherit: async (cmd, opts) => {
+          calls.push({ cmd, env: opts.env });
+          const sentinel = opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"]!;
+          if (calls.length === 1) {
+            // PreInvocation step 1 wrote the request; the model wrote the summary and replied SUMMARY_WRITTEN (no step 2).
+            const summaryFile = join(dir, ".agy-fixpack-summary-x.tmp.md");
+            writeFileSync(summaryFile, "## Objective\nIN-SESSION-SUMMARY-MARKER " + "detail ".repeat(30));
+            writeFileSync(`${sentinel}.summary-request.json`, JSON.stringify({ conversationId: "c1", transcriptPath: tx, usedTokens: 31_000, summaryFile }));
+            return { exitCode: 0 };
+          }
+          return { exitCode: 0 };
+        },
+      });
+      expect(code).toBe(0);
+      expect(calls.length).toBe(2);
+      expect(externalSummarizerUsed).toBe(false);
+      const prompt = calls[1]!.cmd[calls[1]!.cmd.indexOf("-p") + 1]!;
+      const handoffPath = /read "([^"]+)" with read_file/i.exec(prompt)![1]!;
+      const body = readFileSync(handoffPath, "utf8");
+      expect(body).toContain("IN-SESSION-SUMMARY-MARKER");
+      expect(body).toContain("# Original Task (verbatim)");
+      expect(body).toContain(longTask.trim()); // never truncated to 500 chars
+      expect(prompt.length).toBeLessThan(600); // bootstrap stays short; the task lives in the handoff file
+      expect(existsSync(join(dir, ".agy-fixpack-summary-x.tmp.md"))).toBe(false); // temp summary cleaned up
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

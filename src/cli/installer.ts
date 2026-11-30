@@ -1030,8 +1030,8 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 2,
       enabled: selections.moduleA.contextCompaction400k,
       installed: selections.moduleA.contextCompaction400k,
-      summaryEn: `4-layer compaction (cap=${capK}, range 100k-450k, summarizer=${cfg.summarizer.backend})`,
-      summaryZh: `四层无损压缩 (上限=${capK}, 可调 100k-450k, 摘要器=${cfg.summarizer.backend})`,
+      summaryEn: `4-layer compaction (cap=${capK}, range 30k-450k, summarizer=${cfg.summarizer.backend})`,
+      summaryZh: `四层无损压缩 (上限=${capK}, 可调 30k-450k, 摘要器=${cfg.summarizer.backend})`,
       config: {
         enabled: selections.moduleA.contextCompaction400k,
         contextCap: cfg.contextCap,
@@ -1395,7 +1395,7 @@ export function configureFeature(
           const n = parsePositiveInt(rawVal);
           if (!n || n < CONTEXT_CAP_MIN_TOKENS || n > CONTEXT_CAP_MAX_TOKENS) {
             errors.push(
-              `contextCap must be between ${CONTEXT_CAP_MIN_TOKENS.toLocaleString()} and ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()} tokens (100k-450k, default 400k).`,
+              `contextCap must be between ${CONTEXT_CAP_MIN_TOKENS.toLocaleString()} and ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()} tokens (30k-450k, default 400k).`,
             );
           } else {
             cfgPatch.contextCap = n;

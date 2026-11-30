@@ -8,7 +8,7 @@ import {
   type InstalledManifest,
 } from "../shared/types.ts";
 import { extractCompactionBundleAsync } from "./compaction/extractor.ts";
-import { generatePrecomputedHandoff } from "./compaction/summarizer.ts";
+import { assembleFourLayerHandoff, generatePrecomputedHandoff } from "./compaction/summarizer.ts";
 import { resolveHcBinary } from "./herdr-bridge.ts";
 import { defaultShimDir, resolveRealAgyBinary } from "./shim-manager.ts";
 import { AgyFixpackState, defaultAgyFixpackStateDir } from "./state.ts";
@@ -594,10 +594,32 @@ function parseObservedSessionFile(filePath: string): {
   }
 }
 
+function parseSummaryRequestFile(filePath: string): {
+  sessionId: string | null;
+  transcriptPath: string;
+  usedTokens: number | null;
+  summaryFile: string | null;
+} | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const raw = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!raw || typeof raw.transcriptPath !== "string") return null;
+    return {
+      sessionId: typeof raw.conversationId === "string" ? raw.conversationId : null,
+      transcriptPath: raw.transcriptPath,
+      usedTokens: typeof raw.usedTokens === "number" ? raw.usedTokens : null,
+      summaryFile: typeof raw.summaryFile === "string" ? raw.summaryFile : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function parseSentinelFile(filePath: string): {
   sessionId: string | null;
   transcriptPath: string | null;
   usedTokens: number | null;
+  summaryFile?: string | null;
 } | null {
   if (!existsSync(filePath)) return null;
   try {
@@ -617,7 +639,8 @@ function parseSentinelFile(filePath: string): {
         : typeof raw.used_tokens === "number" && Number.isFinite(raw.used_tokens)
           ? raw.used_tokens
           : null;
-    return { sessionId, transcriptPath, usedTokens };
+    const summaryFile = typeof (raw as { summaryFile?: unknown }).summaryFile === "string" ? ((raw as { summaryFile?: string }).summaryFile as string) : null;
+    return { sessionId, transcriptPath, usedTokens, summaryFile };
   } catch {
     return null;
   }
@@ -751,7 +774,7 @@ export async function runAgyWrapper(
   if (!isHeadlessCompactionEnabled(pluginDir, config)) {
     const cleanChildEnv: Record<string, string | undefined> = { ...bypassEnv };
     delete cleanChildEnv["AGY_FIXPACK_HEADLESS_CAP"];
-    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_WARN"];
+    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_WARN"]; // legacy, no longer used
     delete cleanChildEnv["AGY_FIXPACK_HEADLESS_SENTINEL"];
     delete cleanChildEnv["AGY_FIXPACK_SESSION_FILE"];
     const res = await spawnInherit([realAgy, ...currentArgs], { cwd, env: cleanChildEnv });
@@ -760,7 +783,6 @@ export async function runAgyWrapper(
 
   const maxGens = deps.maxGenerations ?? MAX_HEADLESS_GENERATIONS;
   const contextCap = clampContextCap(config.contextCap);
-  const warnTokens = Math.max(50_000, contextCap - config.precomputeLead);
   const sentinelDir = join(pluginDir, "headless-sentinels");
   const handoffDir = join(pluginDir, "handoffs");
   mkdirSync(sentinelDir, { recursive: true });
@@ -779,18 +801,36 @@ export async function runAgyWrapper(
     const childEnv: Record<string, string | undefined> = {
       ...bypassEnv,
       AGY_FIXPACK_HEADLESS_CAP: String(contextCap),
-      AGY_FIXPACK_HEADLESS_WARN: String(warnTokens),
       AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile,
       AGY_FIXPACK_SESSION_FILE: sessionFile,
     };
+    delete childEnv["AGY_FIXPACK_HEADLESS_WARN"];
+    const requestFile = `${sentinelFile}.summary-request.json`;
+    try { rmSync(requestFile, { force: true }); } catch {}
 
     const res = await spawnInherit([realAgy, ...currentArgs], { cwd, env: childEnv });
     lastExitCode = res.exitCode;
 
-    const sentinel = parseSentinelFile(sentinelFile);
+    let sentinel = parseSentinelFile(sentinelFile);
     const observedSession = parseObservedSessionFile(sessionFile);
+    const request = parseSummaryRequestFile(requestFile);
     try { rmSync(sentinelFile, { force: true }); } catch {}
     try { rmSync(sessionFile, { force: true }); } catch {}
+    try { rmSync(requestFile, { force: true }); } catch {}
+    // The model may answer the summary request with SUMMARY_WRITTEN and end its turn before any further
+    // PreInvocation fires: a written summary file still means "relay", never "task finished".
+    const inSessionSummaryFile = sentinel?.summaryFile ?? (request?.summaryFile && existsSync(request.summaryFile) ? request.summaryFile : null);
+    if (!sentinel && request && inSessionSummaryFile) {
+      sentinel = { sessionId: request.sessionId, transcriptPath: request.transcriptPath, usedTokens: request.usedTokens, summaryFile: inSessionSummaryFile };
+    }
+    let inSessionSummary: string | null = null;
+    if (inSessionSummaryFile) {
+      try {
+        const text = readFileSync(inSessionSummaryFile, "utf8").trim();
+        if (text.length >= 80) inSessionSummary = text;
+      } catch {}
+      try { rmSync(inSessionSummaryFile, { force: true }); } catch {}
+    }
 
     const activeSessionId = sentinel?.sessionId ?? observedSession?.sessionId ?? null;
     if (activeSessionId) {
@@ -810,34 +850,47 @@ export async function runAgyWrapper(
       return lastExitCode;
     }
 
-    // Build 4-layer handoff off-thread (in-session-cached maps to sandboxed agy-cli since process exited)
-    const relayConfig: AgyFixpackConfig =
-      config.summarizer.backend === "in-session-cached"
-        ? { ...config, summarizer: { ...config.summarizer, backend: "agy-cli" } }
-        : config;
-
     const sessionId = sentinel.sessionId ?? `headless-gen-${gen}`;
-    const handoff = await generatePrecomputedHandoff({
-      sessionId,
+    const bundle = await extractCompactionBundleAsync({
       transcriptPath: sentinel.transcriptPath,
-      generation: gen,
       cwd,
-      promptDir: join(pluginDir, "prompts"),
-      config: relayConfig,
-      customSummarizeFn: deps.customSummarizeFn,
+      rawUserTailTokens: config.rawUserTailTokens,
     });
+    let fullHandoffPrompt: string;
+    if (inSessionSummary && !deps.customSummarizeFn) {
+      // Preferred path: the session summarized itself while its prompt cache was warm.
+      fullHandoffPrompt = assembleFourLayerHandoff({ generation: gen, summaryText: inSessionSummary, bundle });
+    } else {
+      // Fallback: external summarizer (in-session-cached maps to the sandboxed agy-cli summarizer here).
+      const relayConfig: AgyFixpackConfig =
+        config.summarizer.backend === "in-session-cached"
+          ? { ...config, summarizer: { ...config.summarizer, backend: "agy-cli" } }
+          : config;
+      const handoff = await generatePrecomputedHandoff({
+        sessionId,
+        transcriptPath: sentinel.transcriptPath,
+        generation: gen,
+        cwd,
+        promptDir: join(pluginDir, "prompts"),
+        config: relayConfig,
+        customSummarizeFn: deps.customSummarizeFn,
+      });
+      fullHandoffPrompt = handoff.fullHandoffPrompt;
+    }
 
-    const bundleTokens =
-      sentinel.usedTokens ??
-      (await extractCompactionBundleAsync({ transcriptPath: sentinel.transcriptPath, cwd })).telemetry.usedTokens;
+    const bundleTokens = sentinel.usedTokens ?? bundle.telemetry.usedTokens;
     const handoffFile = join(handoffDir, `headless-gen-${gen + 1}-${nowFn()}.md`);
-    writeFileSync(handoffFile, handoff.fullHandoffPrompt + "\n", "utf8");
+    writeFileSync(
+      handoffFile,
+      [fullHandoffPrompt, "", "# Original Task (verbatim)", "", originalObjective].join("\n") + "\n",
+      "utf8",
+    );
 
     const bootstrapPrompt = [
       `[AGY-FIXPACK HANDOFF Gen #${gen + 1}]`,
-      `Previous headless generation reached ${bundleTokens.toLocaleString()} tokens (cap ${contextCap.toLocaleString()}).`,
-      `Read "${handoffFile}" immediately with read_file to restore full L0-L3 working memory and continue seamlessly.`,
-      `Original task: ${originalObjective.slice(0, 500)}`,
+      `The previous generation reached ${bundleTokens.toLocaleString()} tokens (cap ${contextCap.toLocaleString()}) and was compacted.`,
+      `First read "${handoffFile}" with read_file: it holds the full working memory and, at the end, the original task verbatim.`,
+      `Then continue the task from where it stopped.`,
     ].join(" ");
 
     currentArgs = buildNextHeadlessArgs(argv, bootstrapPrompt);

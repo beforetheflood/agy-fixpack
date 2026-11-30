@@ -9,6 +9,19 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rea
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildInSessionSummaryInstruction } from "../shared/summary-instruction.mjs";
+
+const HEADLESS_MARKER_PREFIX = "[AGY_FIXPACK_COMPACT_SUMMARIZE:";
+
+/** Deterministic per-generation nonce taken from the wrapper's sentinel file name (`cap-<nonce>.json`). */
+export function sentinelNonce(sentinelPath) {
+  const m = /cap-([A-Za-z0-9._-]+)\.json$/.exec(basename(String(sentinelPath)));
+  return m ? m[1] : "gen";
+}
+
+export function summaryRequestPath(sentinelPath) {
+  return `${sentinelPath}.summary-request.json`;
+}
 
 function parseNumArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -250,6 +263,10 @@ function writeSentinelAtomic(sentinelPath, data) {
   }
 }
 
+function readJsonSafe(p) {
+  try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; }
+}
+
 function resolveUsedTokens(payload, transcriptPath) {
   for (const key of ["contextTokens", "context_tokens", "usedTokens", "used_tokens", "inputTokens", "input_tokens"]) {
     const val = payload?.[key];
@@ -288,16 +305,46 @@ export function evaluateHeadlessCap(payload, options = {}) {
   const headlessCap = Number(options.headlessCap ?? process.env.AGY_FIXPACK_HEADLESS_CAP ?? 0);
   if (headlessSentinel && Number.isFinite(headlessCap) && headlessCap > 0) {
     const usedTokens = resolveUsedTokens(payload, transcriptPath);
-    const rawWarn = Number(options.headlessWarn ?? process.env.AGY_FIXPACK_HEADLESS_WARN ?? 0);
-    const headlessWarn = Number.isFinite(rawWarn) && rawWarn > 0 ? rawWarn : 0;
 
     if (usedTokens !== null && usedTokens >= headlessCap) {
+      const requestFile = summaryRequestPath(headlessSentinel);
+      const existingRequest = existsSync(requestFile) ? readJsonSafe(requestFile) : null;
+      if (!existingRequest && options.inSessionSummary !== false) {
+        // Step 1: ask the still-warm session to write its own summary (reuses the prompt cache; no cold re-read).
+        const nonce = sentinelNonce(headlessSentinel);
+        const artifactDir = typeof payload?.artifactDirectoryPath === "string" && payload.artifactDirectoryPath ? payload.artifactDirectoryPath : "";
+        const baseDir = artifactDir && existsSync(artifactDir) ? artifactDir : (payload?.cwd && existsSync(payload.cwd) ? payload.cwd : dirname(headlessSentinel));
+        const summaryFile = join(baseDir, `.agy-fixpack-summary-${nonce}.tmp.md`);
+        writeSentinelAtomic(requestFile, {
+          conversationId: convId,
+          transcriptPath,
+          summaryFile,
+          usedTokens,
+          capTokens: headlessCap,
+          cwd: payload?.cwd || process.cwd(),
+          requestedAtInvocation: typeof payload?.invocationNum === "number" ? payload.invocationNum : null,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          terminationBehavior: "",
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: buildInSessionSummaryInstruction({ mode: "headless", markerPrefix: HEADLESS_MARKER_PREFIX, tag: nonce, summaryFile }),
+              },
+            },
+          ],
+        };
+      }
+      // Step 2 (or in-session summary disabled): stop before the next model call; the wrapper relays to a fresh generation.
+      const summaryFile = existingRequest?.summaryFile && existsSync(existingRequest.summaryFile) ? existingRequest.summaryFile : null;
       writeSentinelAtomic(headlessSentinel, {
         reason: "context_cap_reached",
         conversationId: convId,
         transcriptPath,
         usedTokens,
         capTokens: headlessCap,
+        summaryFile,
         cwd: payload?.cwd || process.cwd(),
         timestamp: new Date().toISOString(),
       });
@@ -306,40 +353,11 @@ export function evaluateHeadlessCap(payload, options = {}) {
         injectSteps: [
           {
             errorMessage: {
-              userMessage: `[agy-fixpack headless cap-stop] Context reached ${usedTokens.toLocaleString()} tokens (cap ${headlessCap.toLocaleString()}). Terminating generation for 4-layer compaction relay.`,
+              userMessage: `[agy-fixpack] Context budget reached (${usedTokens.toLocaleString()} / ${headlessCap.toLocaleString()} tokens). Handing off to a fresh generation — this is expected, not a failure.`,
             },
           },
         ],
       };
-    }
-
-    if (usedTokens !== null && headlessWarn > 0 && usedTokens >= headlessWarn) {
-      let shouldWarn = true;
-      if (convId && options.dedupe !== false) {
-        try {
-          const safeConv = String(convId).replace(/[^a-zA-Z0-9._-]/g, "_");
-          const markerDir = dirname(headlessSentinel);
-          mkdirSync(markerDir, { recursive: true });
-          const marker = join(markerDir, `.headless-warned-${safeConv}`);
-          if (existsSync(marker)) {
-            shouldWarn = false;
-          } else {
-            writeFileSync(marker, String(usedTokens), "utf8");
-          }
-        } catch {}
-      }
-      if (shouldWarn) {
-        return {
-          terminationBehavior: "",
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: `[AGY-FIXPACK HEADLESS CONTEXT WARNING] Context reached ${usedTokens.toLocaleString()} tokens (soft limit ${headlessWarn.toLocaleString()}, compaction cap ${headlessCap.toLocaleString()}). Wrap up the current step cleanly; automatic 4-layer compaction relay will trigger at the cap.`,
-              },
-            },
-          ],
-        };
-      }
     }
   }
 

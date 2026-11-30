@@ -102,7 +102,7 @@ export interface AgyFixpackAutoApproveRules {
 }
 
 export interface AgyFixpackConfig {
-  /** Customizable context cap in tokens (100k-450k); default 400_000. */
+  /** Customizable context cap in tokens (30k-450k); default 400_000. */
   contextCap: number;
   /** Background precompute lead before contextCap; default 60_000. */
   precomputeLead: number;
@@ -184,7 +184,7 @@ export interface TokenTelemetry {
 export interface SafetyAlert {
   id: string;
   paneId: string;
-  kind: "rate_limit_spike" | "silent_burn" | "loop_detected" | "sir_flash_lite_cliff" | "severe_internal_risks";
+  kind: "rate_limit_spike" | "silent_burn" | "loop_detected" | "sir_flash_lite_cliff" | "sir_flash_lite_triggered" | "severe_internal_risks";
   severity: "warn" | "critical";
   message: string;
   detectedAt: string;
@@ -342,7 +342,8 @@ export const COMPACT_SUMMARIZE_MARKER_PREFIX = "[AGY_FIXPACK_COMPACT_SUMMARIZE:"
 export const LEGACY_KEEPALIVE_MARKER_PREFIX = "[AGY_NEXT_KEEPALIVE:";
 export const LEGACY_COMPACT_SUMMARIZE_MARKER_PREFIX = "[AGY_NEXT_COMPACT_SUMMARIZE:";
 
-export const CONTEXT_CAP_MIN_TOKENS = 100_000;
+/** 30k floor lets the compaction relay be verified cheaply on a small window; quality is tuned at 400k. */
+export const CONTEXT_CAP_MIN_TOKENS = 30_000;
 export const CONTEXT_CAP_MAX_TOKENS = 450_000;
 export const CONTEXT_CAP_DEFAULT_TOKENS = 400_000;
 

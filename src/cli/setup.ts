@@ -93,8 +93,8 @@ function printTierOverview(lang: CliLang): void {
   console.log(
     tr(
       lang,
-      "    Tier 2 (Drop-in Runtime): `agy-fixpack agy` / `agy-shim` + `daemon` (custom 100k-450k compaction & keepalive)",
-      "    Tier 2 (兼容运行时)    : `agy-fixpack agy` / `agy-shim` + `daemon` (100k-450k 可调压缩与缓存保活)",
+      "    Tier 2 (Drop-in Runtime): `agy-fixpack agy` / `agy-shim` + `daemon` (custom 30k-450k compaction & keepalive)",
+      "    Tier 2 (兼容运行时)    : `agy-fixpack agy` / `agy-shim` + `daemon` (30k-450k 可调压缩与缓存保活)",
     ),
   );
 }

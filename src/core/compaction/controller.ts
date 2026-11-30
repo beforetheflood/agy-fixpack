@@ -1,3 +1,4 @@
+import { buildInSessionSummaryInstruction } from "../../shared/summary-instruction.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -96,13 +97,12 @@ export async function requestInSessionCachedSummary(params: {
 }): Promise<string | null> {
   const { paneId, summaryFile, timeoutMs, sendLine, sleep, now } = params;
   const tag = now().toString(36);
-  const instruction = [
-    `${COMPACT_SUMMARIZE_MARKER_PREFIX}${tag}] Context compaction requested.`,
-    `Write a dense, lossless 7-section handoff summary (## Objective, ## Requirements, ## Decisions, ## Work State with ### Completed / ### Active / ### Blocked, ## Next Move, ## Relevant Files <=15, ## Important Context)`,
-    `preserving exact file paths, symbols, commands, error strings, and git state`,
-    `to "${summaryFile}" using write_file (Overwrite=true).`,
-    `Do not modify any project files. After writing the file, reply with exactly: SUMMARY_WRITTEN`,
-  ].join(" ");
+  const instruction = buildInSessionSummaryInstruction({
+    mode: "interactive",
+    markerPrefix: COMPACT_SUMMARIZE_MARKER_PREFIX,
+    tag,
+    summaryFile,
+  });
 
   try {
     await sendLine(paneId, instruction);

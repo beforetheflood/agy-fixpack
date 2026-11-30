@@ -28,6 +28,7 @@ export interface CloudSafetyState {
   severeInternalRisksTimestamps: number[];
   lastSirAlertAtMs: number | null;
   lastSevereRiskAlertAtMs: number | null;
+  lastSirTriggerAlertAtMs?: number | null;
 }
 
 interface PersistedState {
@@ -151,10 +152,13 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
   return {
     contextCap,
     precomputeLead,
-    rawUserTailTokens:
+    // The verbatim user tail must stay well inside the cap (20k tail on a 30k cap would overflow the next generation).
+    rawUserTailTokens: Math.min(
       typeof partial.rawUserTailTokens === "number" && Number.isFinite(partial.rawUserTailTokens) && partial.rawUserTailTokens >= 2_000
         ? Math.floor(partial.rawUserTailTokens)
         : base.rawUserTailTokens,
+      Math.max(2_000, Math.floor(contextCap * 0.25)),
+    ),
     autoCompact: typeof partial.autoCompact === "boolean" ? partial.autoCompact : base.autoCompact,
     compactCooldownMs:
       typeof partial.compactCooldownMs === "number" && Number.isFinite(partial.compactCooldownMs) && partial.compactCooldownMs >= 5_000
@@ -304,6 +308,7 @@ export class AgyFixpackState {
     severeInternalRisksTimestamps: [],
     lastSirAlertAtMs: null,
     lastSevereRiskAlertAtMs: null,
+    lastSirTriggerAlertAtMs: null,
   };
 
   constructor(stateDir: string = defaultAgyFixpackStateDir(), options?: { persist?: boolean }) {

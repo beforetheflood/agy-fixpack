@@ -1294,7 +1294,18 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         timeout: 15_000,
       });
       expect(sentRun.status).toBe(0);
-      const sentOut = JSON.parse(sentRun.stdout.trim());
+      // Step 1 at cap: in-session summary request; the lookback found the real 120k usage behind the 110KB tail
+      const firstOut = JSON.parse(sentRun.stdout.trim());
+      expect(firstOut.terminationBehavior).toBe("");
+      expect(JSON.parse(readFileSync(`${sentinelFile}.summary-request.json`, "utf8")).usedTokens).toBe(120_000);
+      // Step 2: terminate + sentinel
+      const sentRun2 = spawnSync("node", [sentinelHook, "--state-dir", stateDir], {
+        input: JSON.stringify({ conversationId: "headless-big", transcriptPath: bigTx }),
+        encoding: "utf8",
+        env: { ...process.env, AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile, AGY_FIXPACK_HEADLESS_CAP: "100000" },
+        timeout: 15_000,
+      });
+      const sentOut = JSON.parse(sentRun2.stdout.trim());
       expect(sentOut.terminationBehavior).toBe("terminate");
       expect(sentOut.injectSteps[0].errorMessage.userMessage).toContain("120,000");
       expect(JSON.parse(readFileSync(sentinelFile, "utf8")).usedTokens).toBe(120_000);

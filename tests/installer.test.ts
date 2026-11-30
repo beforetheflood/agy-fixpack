@@ -205,10 +205,11 @@ describe("installer: 2-tier 10-feature lifecycle, statusLine backup/restore, agy
       expect(r2.ok).toBe(true);
       expect(r2.feature?.config["capBytes"]).toBe(6400);
 
-      // Compaction 100k-450k validation
-      const badLow = configureFeature("compaction", { contextCap: "99999" }, opts);
+      // Compaction 30k-450k validation
+      const badLow = configureFeature("compaction", { contextCap: "29999" }, opts);
       expect(badLow.ok).toBe(false);
-      expect(badLow.errors[0]).toContain("100,000");
+      expect(badLow.errors[0]).toContain("30,000");
+      expect(configureFeature("compaction", { contextCap: "40000" }, opts).ok).toBe(true);
 
       const badHigh = configureFeature("compaction", { contextCap: "450001" }, opts);
       expect(badHigh.ok).toBe(false);

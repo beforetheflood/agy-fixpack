@@ -105,53 +105,46 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
       expect(firstWarn.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("3-STRIKE FAILURE LEDGER");
       expect(evaluateHeadlessCap({ conversationId: "conv-s1" }, { stateDir: tmp, failureLedger: true })).toEqual({});
 
-      // Opt-in headless `-p` cap-stop: soft warn at headlessWarn, hard terminate + atomic sentinel at >= headlessCap
-      const sentinelPath = join(tmp, "headless-sentinel.json");
-      const warnRes = evaluateHeadlessCap(
-        { conversationId: "conv-hl-1", contextTokens: 170_000, cwd: tmp },
-        { headlessSentinel: sentinelPath, headlessCap: 200_000, headlessWarn: 160_000 },
-      ) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage: string } }> };
-      expect(warnRes.terminationBehavior).toBe("");
-      expect(warnRes.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("HEADLESS CONTEXT WARNING");
-      expect(existsSync(sentinelPath)).toBe(false);
-
-      // Deduplicated soft warn does not repeat
+      // Opt-in headless `-p` cap handling (F2): below cap -> {} (no soft warning); at cap step 1 -> forceful in-session
+      // summary request (no terminate); next invocation step 2 -> terminate + sentinel pointing at the written summary.
+      const sentinelPath = join(tmp, "cap-abc123.json");
       expect(
         evaluateHeadlessCap(
-          { conversationId: "conv-hl-1", contextTokens: 175_000, cwd: tmp },
-          { headlessSentinel: sentinelPath, headlessCap: 200_000, headlessWarn: 160_000 },
+          { conversationId: "conv-hl-1", contextTokens: 170_000, cwd: tmp },
+          { headlessSentinel: sentinelPath, headlessCap: 200_000 },
         ),
       ).toEqual({});
-
-      // Hard terminate + atomic sentinel JSON write at >= cap (via real node subprocess)
-      const capProc = runNodeHook(
+      const step1 = runNodeHook(
         "agy-headless-cap.mjs",
         [],
-        { conversationId: "conv-hl-2", contextTokens: 205_000, transcriptPath: join(tmp, "t.jsonl"), cwd: tmp },
-        {
-          AGY_FIXPACK_HEADLESS_SENTINEL: sentinelPath,
-          AGY_FIXPACK_HEADLESS_CAP: "200000",
-          AGY_FIXPACK_HEADLESS_WARN: "160000",
-        },
+        { conversationId: "conv-hl-2", contextTokens: 205_000, transcriptPath: join(tmp, "t.jsonl"), cwd: tmp, artifactDirectoryPath: tmp },
+        { AGY_FIXPACK_HEADLESS_SENTINEL: sentinelPath, AGY_FIXPACK_HEADLESS_CAP: "200000", AGY_FIXPACK_HEADLESS_WARN: "160000" },
       );
-      expect(capProc.status).toBe(0);
-      const capOut = JSON.parse(capProc.stdout.trim()) as {
-        terminationBehavior?: string;
-        injectSteps?: Array<{ errorMessage?: { userMessage: string } }>;
-      };
+      expect(step1.status).toBe(0);
+      const step1Out = JSON.parse(step1.stdout.trim()) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage: string } }> };
+      expect(step1Out.terminationBehavior).toBe("");
+      const instruction = step1Out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+      expect(instruction).toContain("MANDATORY RUNTIME ACTION");
+      expect(instruction).toContain("abc123"); // deterministic nonce from the sentinel name, never Date.now()
+      expect(existsSync(sentinelPath)).toBe(false);
+      const summaryFile = join(tmp, ".agy-fixpack-summary-abc123.tmp.md");
+      expect(instruction).toContain(summaryFile);
+      writeFileSync(summaryFile, "## Objective\n" + "x".repeat(200), "utf8");
+      const step2 = runNodeHook(
+        "agy-headless-cap.mjs",
+        [],
+        { conversationId: "conv-hl-2", contextTokens: 206_000, transcriptPath: join(tmp, "t.jsonl"), cwd: tmp, artifactDirectoryPath: tmp },
+        { AGY_FIXPACK_HEADLESS_SENTINEL: sentinelPath, AGY_FIXPACK_HEADLESS_CAP: "200000" },
+      );
+      const capOut = JSON.parse(step2.stdout.trim()) as { terminationBehavior?: string; injectSteps?: Array<{ errorMessage?: { userMessage: string } }> };
       expect(capOut.terminationBehavior).toBe("terminate");
-      expect(capOut.injectSteps?.[0]?.errorMessage?.userMessage).toContain("headless cap-stop");
-      expect(existsSync(sentinelPath)).toBe(true);
-      const sentinelJson = JSON.parse(readFileSync(sentinelPath, "utf8")) as {
-        reason: string;
-        conversationId: string;
-        usedTokens: number;
-        capTokens: number;
-      };
+      expect(capOut.injectSteps?.[0]?.errorMessage?.userMessage).toContain("not a failure");
+      const sentinelJson = JSON.parse(readFileSync(sentinelPath, "utf8")) as { reason: string; conversationId: string; usedTokens: number; capTokens: number; summaryFile: string };
       expect(sentinelJson.reason).toBe("context_cap_reached");
       expect(sentinelJson.conversationId).toBe("conv-hl-2");
-      expect(sentinelJson.usedTokens).toBe(205_000);
+      expect(sentinelJson.usedTokens).toBe(206_000);
       expect(sentinelJson.capTokens).toBe(200_000);
+      expect(sentinelJson.summaryFile).toBe(summaryFile);
 
       // Interactive main session without AGY_FIXPACK_HEADLESS_* env vars remains completely untouched
       const normalProc = runNodeHook(

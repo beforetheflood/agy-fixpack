@@ -230,7 +230,7 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
       console.error(
         tr(lang, "Configuration failed:", "配置失败:"),
         lang === "zh" && errText.includes("contextCap must be between")
-          ? "contextCap 必须在 100,000 至 450,000 tokens 之间 (100k–450k，默认 400k)。"
+          ? "contextCap 必须在 30,000 至 450,000 tokens 之间 (30k–450k，默认 400k)。"
           : errText,
       );
       return 1;

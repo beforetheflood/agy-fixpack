@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const CONTEXT_CAP_MIN = 100_000;
+const CONTEXT_CAP_MIN = 30_000;
 const CONTEXT_CAP_MAX = 450_000;
 const CONTEXT_CAP_DEFAULT = 400_000;
 
