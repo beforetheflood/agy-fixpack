@@ -20,6 +20,8 @@ export interface KeepaliveDeps {
   readScreen?: (paneId: string) => Promise<string | null>;
   now?: () => number;
   random?: () => number;
+  /** Idle-to-Compact hook (F3); the daemon wires this to executeCompactionForPane. */
+  idleCompact?: (pane: HerdrPane) => Promise<unknown>;
 }
 
 /** Grace window during which a `working` status is attributed to our own keepalive heartbeat reply. */
@@ -105,6 +107,7 @@ function resetKeepaliveIdleStretch(rt: AgyFixpackPaneRuntime): void {
   rt.keepalive.abortedByCold120s = false;
   rt.keepalive.lastPingStepIndex = null;
   rt.keepalive.prevPromptTokensBeforePing = null;
+  rt.keepalive.idleCompactRequestedAtMs = null;
 }
 
 export async function warmPaneOnce(
@@ -302,6 +305,28 @@ export async function tickAgyKeepaliveMonitor(
 
     if (rt.keepalive.pingsInCurrentIdle >= config.keepalive.maxPingsPerIdle) {
       rt.keepalive.nextPingAtMs = null;
+      // F3 Idle-to-Compact: the user stayed away through every allowed ping plus one more interval.
+      const lastInterval = (rt.keepalive.currentIntervalSec ?? resolveKeepaliveIntervalSec(config, modelFamily, rt.keepalive.downgradedTo120s, 0) ?? 0) * 1000;
+      const cooldownOk = rt.lastCompactedAtMs === null || now - rt.lastCompactedAtMs >= config.compactCooldownMs;
+      if (
+        config.keepalive.compactOnMaxPings &&
+        deps.idleCompact &&
+        !rt.compacting &&
+        cooldownOk &&
+        (rt.keepalive.idleCompactRequestedAtMs ?? null) === null &&
+        usedTokens > config.rawUserTailTokens &&
+        rt.keepalive.lastPingAtMs !== null &&
+        lastInterval > 0 &&
+        now - rt.keepalive.lastPingAtMs >= lastInterval
+      ) {
+        rt.keepalive.idleCompactRequestedAtMs = now;
+        store.markDirty();
+        try {
+          await deps.idleCompact(pane);
+        } catch {
+          // compaction failures are reported by the controller; never break the keepalive loop
+        }
+      }
       continue;
     }
 

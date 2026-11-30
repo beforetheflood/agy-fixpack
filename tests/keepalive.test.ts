@@ -73,7 +73,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
           intervalsSec: [195],
           maxPingsPerIdle: 5,
           minTokensRoi: 120_000,
-          jitterSec: 0,
+          jitterSec: 0, compactOnMaxPings: false,
         },
       });
 
@@ -132,7 +132,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
           intervalsSec: [195],
           maxPingsPerIdle: 5,
           minTokensRoi: 120_000,
-          jitterSec: 0,
+          jitterSec: 0, compactOnMaxPings: false,
         },
       });
 
@@ -181,7 +181,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
           intervalsSec: [195],
           maxPingsPerIdle: 5,
           minTokensRoi: 120_000,
-          jitterSec: 0,
+          jitterSec: 0, compactOnMaxPings: false,
         },
       });
 
@@ -354,7 +354,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
           intervalsSec: [270, 870],
           maxPingsPerIdle: 5,
           minTokensRoi: 120_000,
-          jitterSec: 0,
+          jitterSec: 0, compactOnMaxPings: false,
         },
       });
 
@@ -395,6 +395,46 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
       expect(store.getPane("pane-agy")?.keepalive.pingsInCurrentIdle).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Idle-to-Compact (F3): compacts once after max pings plus one interval, only when enabled", async () => {
+    for (const enabled of [false, true]) {
+      const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-idlecompact-"));
+      try {
+        const store = new AgyFixpackState(dir);
+        store.updateConfig({
+          rawUserTailTokens: 20_000,
+          keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 2, minTokensRoi: 120_000, jitterSec: 0, compactOnMaxPings: enabled },
+        });
+        const pane = makePane("pane-ic", "agy", "idle");
+        let now = 50_000_000;
+        store.updateTelemetry("pane-ic", makeTelemetry({ model: "gemini-4-neon-high", updatedAtMs: now }));
+        const compacted: string[] = [];
+        const deps = {
+          store,
+          sendPing: async () => {},
+          now: () => now,
+          random: () => 0.5,
+          idleCompact: async (p: { pane_id: string }) => { compacted.push(p.pane_id); },
+        };
+        await tickAgyKeepaliveMonitor([pane], deps);
+        for (let i = 0; i < 2; i += 1) {
+          now += 195_000;
+          await tickAgyKeepaliveMonitor([pane], deps);
+        }
+        expect(store.getPane("pane-ic")!.keepalive.pingsInCurrentIdle).toBe(2);
+        now += 100_000; // not yet a full interval after the last ping
+        await tickAgyKeepaliveMonitor([pane], deps);
+        expect(compacted).toEqual([]);
+        now += 100_000;
+        await tickAgyKeepaliveMonitor([pane], deps);
+        now += 400_000;
+        await tickAgyKeepaliveMonitor([pane], deps);
+        expect(compacted).toEqual(enabled ? ["pane-ic"] : []); // at most once per idle stretch
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 });

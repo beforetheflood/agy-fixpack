@@ -211,6 +211,8 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
         partial.keepalive.jitterSec <= 60
           ? Math.floor(partial.keepalive.jitterSec)
           : base.keepalive.jitterSec,
+      compactOnMaxPings:
+        typeof partial.keepalive?.compactOnMaxPings === "boolean" ? partial.keepalive.compactOnMaxPings : base.keepalive.compactOnMaxPings,
     },
     statusline: {
       enabled: typeof sl?.enabled === "boolean" ? sl.enabled : DEFAULT_STATUSLINE_CONFIG.enabled,

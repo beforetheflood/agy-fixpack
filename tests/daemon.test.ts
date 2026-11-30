@@ -346,7 +346,7 @@ describe("Tier-2 headless daemon: herdr-bridge, PID lockfile, bilingual help, ag
           intervalsSec: [195],
           maxPingsPerIdle: 5,
           minTokensRoi: 120_000,
-          jitterSec: 0,
+          jitterSec: 0, compactOnMaxPings: false,
         },
       });
 

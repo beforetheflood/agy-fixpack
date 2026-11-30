@@ -1054,6 +1054,7 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
         intervalsSec: cfg.keepalive.intervalsSec,
         maxPingsPerIdle: cfg.keepalive.maxPingsPerIdle,
         minTokensRoi: cfg.keepalive.minTokensRoi,
+        compactOnMaxPings: cfg.keepalive.compactOnMaxPings,
       },
     },
     {
@@ -1438,6 +1439,10 @@ export function configureFeature(
           const n = Number(String(rawVal).trim());
           if (!Number.isFinite(n) || n < 0) errors.push("minTokensRoi must be >= 0");
           else cfgPatch.keepalive = { ...(cfgPatch.keepalive ?? ctx.cfg.keepalive), minTokensRoi: Math.floor(n) };
+        } else if (k === "compactOnMaxPings") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else cfgPatch.keepalive = { ...(cfgPatch.keepalive ?? ctx.cfg.keepalive), compactOnMaxPings: b };
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }

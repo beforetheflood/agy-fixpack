@@ -54,6 +54,11 @@ export interface AgyFixpackKeepaliveConfig {
   minTokensRoi: number;
   /** Random jitter +/- seconds; default 12. */
   jitterSec: number;
+  /**
+   * Idle-to-Compact (F3): once maxPingsPerIdle warm pings were spent and the user is still away for one more
+   * interval, compact once so the next return / cold resume does not re-prefill the whole context. Default false.
+   */
+  compactOnMaxPings: boolean;
 }
 
 export type KeepaliveModelFamily = "gemini-4" | "claude" | "unsupported" | "unknown";
@@ -164,6 +169,8 @@ export interface KeepalivePaneState {
   lastPingCacheHitRate: number | null;
   lastPingStepIndex: number | null;
   prevPromptTokensBeforePing: number | null;
+  /** Set when Idle-to-Compact fired in the current idle stretch (at most once per stretch). */
+  idleCompactRequestedAtMs?: number | null;
 }
 
 export interface TokenTelemetry {
@@ -405,6 +412,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
     maxPingsPerIdle: 5,
     minTokensRoi: 120_000,
     jitterSec: 12,
+    compactOnMaxPings: false,
   },
   statusline: { ...DEFAULT_STATUSLINE_CONFIG },
   autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },

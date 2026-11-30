@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statS
 import { dirname, join } from "node:path";
 import type { HerdrPane, InstalledManifest, SafetyAlert } from "../shared/types.ts";
 import { resolveAgyStoreFromHook } from "../core/agy-binding.ts";
-import { tickAgyCompactionMonitor } from "../core/compaction/controller.ts";
+import { executeCompactionForPane, tickAgyCompactionMonitor } from "../core/compaction/controller.ts";
 import {
   createHerdrBridge,
   type HerdrBridge,
@@ -302,6 +302,18 @@ export async function runDaemonTick(ctx: DaemonTickContext): Promise<DaemonTickS
           now: nowFn,
           random: ctx.random,
           sendPing: (paneId, text) => bridge.sendPrompt(paneId, text),
+          idleCompact: (pane) =>
+            executeCompactionForPane(pane, {
+              manual: false,
+              deps: {
+                store,
+                bridge,
+                now: nowFn,
+                sendLine: (paneId, line) => bridge.sendPrompt(paneId, line),
+                sendCommand: (paneId, cmd) => bridge.sendCommand(paneId, cmd),
+                getPaneStatus,
+              },
+            }),
         })
       : [];
 
