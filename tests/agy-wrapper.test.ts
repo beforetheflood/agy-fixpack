@@ -60,6 +60,25 @@ describe("state: 100k-450k contextCap clamping, adaptive precomputeLead & status
   }, 15_000);
 });
 
+describe("shim-manager: Windows user PATH prepend/remove (#3)", () => {
+  it("prepends the shim dir once, preserves other entries and the value type, and removes only our entry", async () => {
+    const { computeWindowsUserPath, syncWindowsUserPath } = await import("../src/core/shim-manager.ts");
+    expect(computeWindowsUserPath("C:\\a;%USERPROFILE%\\bin", "C:\\Users\\u\\.local\\bin\\agy-fixpack-shim", "add")).toBe("C:\\Users\\u\\.local\\bin\\agy-fixpack-shim;C:\\a;%USERPROFILE%\\bin");
+    expect(computeWindowsUserPath("c:\\users\\u\\.local\\bin\\agy-fixpack-shim\\;C:\\a", "C:\\Users\\u\\.local\\bin\\agy-fixpack-shim", "remove")).toBe("C:\\a");
+    let stored = { value: "C:\\x;%LOCALAPPDATA%\\agy\\bin", type: "REG_EXPAND_SZ" as const };
+    let broadcasts = 0;
+    const runner = { readUserPath: () => stored, writeUserPath: (value: string, type: "REG_EXPAND_SZ" | "REG_SZ") => { stored = { value, type: type as "REG_EXPAND_SZ" }; }, broadcast: () => { broadcasts += 1; } };
+    const shim = "C:\\Users\\u\\.local\\bin\\agy-fixpack-shim";
+    expect(syncWindowsUserPath(shim, "add", runner).changed).toBe(true);
+    expect(syncWindowsUserPath(shim, "add", runner).changed).toBe(false); // idempotent
+    expect(stored.value.startsWith(shim + ";")).toBe(true);
+    expect(stored.type).toBe("REG_EXPAND_SZ");
+    syncWindowsUserPath(shim, "remove", runner);
+    expect(stored.value).toBe("C:\\x;%LOCALAPPDATA%\\agy\\bin");
+    expect(broadcasts).toBe(2);
+  });
+});
+
 describe("shim-manager: cross-platform PATH shim, real agy resolution & clean uninstall", () => {
   it("installs & uninstalls Windows and POSIX shims cleanly and skips shimDir when resolving real agy", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-shim-"));

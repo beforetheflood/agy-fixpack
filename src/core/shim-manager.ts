@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -14,6 +15,9 @@ export interface AgyShimStatus {
 }
 
 export interface ShimOptions {
+  /** Windows only: prepend/remove the shim dir in HKCU user PATH (default true). */
+  manageWindowsPath?: boolean;
+  windowsRegistry?: WindowsRegistryRunner;
   home?: string;
   shimDir?: string;
   repoRoot?: string;
@@ -125,6 +129,7 @@ export function resolveRealAgyBinary(options: {
   const fallbackLocations =
     platform === "win32"
       ? [
+          join(env["LOCALAPPDATA"] || join(home, "AppData", "Local"), "agy", "bin", "agy.exe"),
           join(env["LOCALAPPDATA"] || join(home, "AppData", "Local"), "Programs", "antigravity", "agy.exe"),
           join(home, ".antigravity", "bin", "agy.exe"),
           join(home, ".local", "bin", "agy.exe"),
@@ -253,6 +258,61 @@ export function getAgyShimStatus(opts: ShimOptions = {}): AgyShimStatus {
   };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Windows user PATH management (#3). The shim only works when it precedes the real agy on PATH, and a printed
+// hint is not enough in practice. We edit HKCU\Environment\Path with reg.exe (preserving REG_EXPAND_SZ so
+// %USERPROFILE%-style entries keep expanding), then broadcast WM_SETTINGCHANGE so new terminals see it.
+// ---------------------------------------------------------------------------------------------
+
+export interface WindowsRegistryRunner {
+  readUserPath(): { value: string; type: "REG_SZ" | "REG_EXPAND_SZ" } | null;
+  writeUserPath(value: string, type: "REG_SZ" | "REG_EXPAND_SZ"): void;
+  broadcast(): void;
+}
+
+function normWinPathEntry(p: string): string {
+  return p.trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
+/** Pure helper: returns the new user PATH with `shimDir` first (add) or removed (remove). */
+export function computeWindowsUserPath(prev: string, shimDir: string, mode: "add" | "remove"): string {
+  const target = normWinPathEntry(shimDir);
+  const entries = prev.split(";").filter((e) => e.trim().length > 0 && normWinPathEntry(e) !== target);
+  return (mode === "add" ? [shimDir, ...entries] : entries).join(";");
+}
+
+export function defaultWindowsRegistryRunner(): WindowsRegistryRunner {
+  return {
+    readUserPath() {
+      try {
+        const out = execFileSync("reg", ["query", "HKCU\\Environment", "/v", "Path"], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+        const m = /^\s*Path\s+(REG_EXPAND_SZ|REG_SZ)\s+(.*)$/im.exec(out);
+        return m ? { value: m[2]!.trim(), type: m[1] as "REG_SZ" | "REG_EXPAND_SZ" } : { value: "", type: "REG_EXPAND_SZ" };
+      } catch {
+        return { value: "", type: "REG_EXPAND_SZ" };
+      }
+    },
+    writeUserPath(value, type) {
+      execFileSync("reg", ["add", "HKCU\\Environment", "/v", "Path", "/t", type, "/d", value, "/f"], { windowsHide: true, stdio: "ignore" });
+    },
+    broadcast() {
+      try {
+        // Setting any user variable through .NET broadcasts WM_SETTINGCHANGE; the dummy variable is removed again.
+        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[Environment]::SetEnvironmentVariable('AGY_FIXPACK_PATH_SYNC','1','User'); [Environment]::SetEnvironmentVariable('AGY_FIXPACK_PATH_SYNC',$null,'User')"], { windowsHide: true, stdio: "ignore", timeout: 15_000 });
+      } catch {}
+    },
+  };
+}
+
+export function syncWindowsUserPath(shimDir: string, mode: "add" | "remove", runner: WindowsRegistryRunner = defaultWindowsRegistryRunner()): { changed: boolean; value: string } {
+  const cur = runner.readUserPath() ?? { value: "", type: "REG_EXPAND_SZ" as const };
+  const next = computeWindowsUserPath(cur.value, shimDir, mode);
+  if (next === cur.value) return { changed: false, value: next };
+  runner.writeUserPath(next, cur.type);
+  runner.broadcast();
+  return { changed: true, value: next };
+}
+
 /**
  * Installs a cross-platform PATH shim (`agy.ps1` + `agy.cmd` on Windows so PowerShell preserves
  * multiline arguments verbatim via `@args`, and `agy` 0o755 on Linux/macOS) inside `shimDir`.
@@ -272,6 +332,13 @@ export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
   if (platform === "win32") {
     writeFileAtomicShim(shimPath, buildWindowsShimContent(bunBin, entryScript), 0o644, false);
     writeFileAtomicShim(join(shimDir, "agy.ps1"), buildWindowsPs1ShimContent(bunBin, entryScript), 0o644, false);
+    if (opts.manageWindowsPath !== false && (opts.windowsRegistry || env["AGY_FIXPACK_NO_PATH_EDIT"] !== "1")) {
+      try {
+        syncWindowsUserPath(shimDir, "add", opts.windowsRegistry);
+      } catch {
+        // status.onPath stays false and doctor/setup print the manual instruction
+      }
+    }
   } else {
     writeFileAtomicShim(shimPath, buildPosixShimContent(bunBin, entryScript), 0o755, true);
   }
@@ -293,6 +360,11 @@ export function uninstallAgyShim(opts: ShimOptions = {}): { removed: boolean; st
       ? [join(shimDir, shimFileName(platform)), join(shimDir, "agy.ps1")]
       : [join(shimDir, shimFileName(platform))];
 
+  if (platform === "win32" && opts.manageWindowsPath !== false && (opts.windowsRegistry || env["AGY_FIXPACK_NO_PATH_EDIT"] !== "1")) {
+    try {
+      syncWindowsUserPath(shimDir, "remove", opts.windowsRegistry);
+    } catch {}
+  }
   let removed = false;
   for (const candidate of candidates) {
     if (existsSync(candidate) && isOurShimFile(candidate)) {

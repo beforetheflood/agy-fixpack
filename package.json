@@ -31,7 +31,7 @@
     "doctor": "bun run src/cli/doctor.ts",
     "daemon": "bun run src/cli/daemon.ts",
     "agy": "bun run src/cli/agy-wrapper.ts",
-    "test": "bun test tests/*.test.ts",
+    "test": "bun test tests/",
     "typecheck": "bun x tsc --noEmit"
   },
   "keywords": [
