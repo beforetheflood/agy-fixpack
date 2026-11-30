@@ -84,6 +84,11 @@ export interface DoctorReport {
     warning: string | null;
   };
   manifest: Pick<InstalledManifest, "preset" | "updatedAt" | "installedHookKeys" | "rulesFilePath" | "rulesMode"> | null;
+  permissionPolicy: {
+    toolPermission: string | null;
+    agentMode: string | null;
+    warning: string | null;
+  };
   customAgents1890: {
     findings: CustomAgentFinding[];
     warning: string | null;
@@ -256,6 +261,27 @@ function collectMarkdownFiles(dir: string, out: string[]): void {
       out.push(full);
     }
   }
+}
+
+/**
+ * agy's own permission settings decide what a PreToolUse hook's `auto_approve` can achieve.
+ * `toolPermission: "strict"` (and admin-enforced review policies) take precedence and keep prompting.
+ */
+export function inspectPermissionPolicy(home: string): DoctorReport["permissionPolicy"] {
+  const file = join(home, ".gemini", "antigravity-cli", "settings.json");
+  let toolPermission: string | null = null;
+  let agentMode: string | null = null;
+  try {
+    const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.toolPermission === "string") toolPermission = parsed.toolPermission;
+    if (typeof parsed?.agentMode === "string") agentMode = parsed.agentMode;
+  } catch {}
+  const warning =
+    toolPermission === "strict"
+      ? "settings.json toolPermission=strict takes precedence over hook auto_approve: agy will still ask before file edits. Use request-review (default) or always-proceed if you want agy-fixpack L1/L2 approvals to apply."
+      : null;
+  return { toolPermission, agentMode, warning };
 }
 
 export function scanCustomAgents1890(home: string, projectDir: string): DoctorReport["customAgents1890"] {
@@ -751,6 +777,7 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
     : null;
 
   const customAgents1890 = scanCustomAgents1890(home, projectDir);
+  const permissionPolicy = inspectPermissionPolicy(home);
   const prefixBudget = auditTurn0PrefixBudget(home, projectDir);
   const volatileHookTaint = checkVolatileHookTaint(home, projectDir);
   const cacheHistogram = computeCacheSurvivalHistogram(home);
@@ -773,6 +800,7 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
       warning: shimWarning,
     },
     manifest,
+    permissionPolicy,
     customAgents1890,
     prefixBudget,
     volatileHookTaint,
@@ -820,6 +848,15 @@ export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): 
   lines.push(
     `  - setup      : ${report.manifest ? `preset=${report.manifest.preset}, rules=${report.manifest.rulesFilePath ?? "none"}` : tr(lang, "no manifest found", "尚无配置清单")}`,
   );
+
+  lines.push(
+    `  - permissions: toolPermission=${report.permissionPolicy.toolPermission ?? tr(lang, "default", "默认")}, agentMode=${report.permissionPolicy.agentMode ?? tr(lang, "default", "默认")}`,
+  );
+  if (report.permissionPolicy.warning) {
+    lines.push(
+      `    * ${tr(lang, "WARN", "警告")}: ${tr(lang, report.permissionPolicy.warning, "settings.json 中 toolPermission=strict 优先级高于 hook 的 auto_approve，agy 仍会在编辑文件前询问。若希望 agy-fixpack 的 L1/L2 放行生效，请改用 request-review（默认）或 always-proceed。")}`,
+    );
+  }
 
   lines.push(tr(lang, "\n[2] #1890 Custom-Agent 4x Quota Trap Check", "\n[2] #1890 自定义代理 4 倍配额陷阱检测"));
   if (report.customAgents1890.findings.length === 0) {

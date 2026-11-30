@@ -2,6 +2,7 @@
 // Zero-dependency PreToolUse (`overwrite` <= 7,900 B -> <= 8,800 B inline) + PostToolUse audit hook
 // for agy-fixpack. Zero MCP tools, zero Turn-0 schema bloat, zero SQLite dependency.
 
+import { classifyPreToolUse } from "./agy-auto-approve.mjs";
 import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -128,6 +129,16 @@ export function evaluatePreToolOutputFilter(payload, opts = {}) {
   const command = args[cmdKey];
   if (!shouldWrapCommand(command)) {
     return { decision };
+  }
+  // The rewritten command runs outside agy's terminal sandbox under a managed allow rule, so only commands the
+  // PreToolUse gate classifies as L1-safe are ever wrapped; everything else keeps agy's native review path.
+  if (opts.classify !== false) {
+    try {
+      const verdict = (opts.classifyImpl ?? classifyPreToolUse)(payload, opts.classifyOpts ?? {});
+      if (verdict?.verdict !== "approve") return { decision };
+    } catch {
+      return { decision };
+    }
   }
 
   const filterScript = opts.filterScriptPath ?? join(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");

@@ -1199,7 +1199,8 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     platform: opts.platform ?? process.platform,
   });
   const projectInstructions = opts.projectInstructions ?? loadProjectInstructions(cwd);
-  const metaLines = opts.metaLines ?? collectLiveMetaForCall(toolName, args, cwd);
+  const metaLines = [...(opts.metaLines ?? collectLiveMetaForCall(toolName, args, cwd))];
+  if (opts.l1Reason) metaLines.unshift(JSON.stringify({ meta: { escalationReason: String(opts.l1Reason).slice(0, 300) } }));
 
   const stage1Messages = buildJudgeMessages({
     userIntent,

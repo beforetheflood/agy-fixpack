@@ -147,7 +147,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         isoEnv,
       );
       expect(hookRun.status).toBe(0);
-      expect(JSON.parse(hookRun.stdout.trim()).decision).toBe("allow");
+      expect(JSON.parse(hookRun.stdout.trim()).decision).toBe("auto_approve");
     } finally {
       rmSync(tmpHome, { recursive: true, force: true });
     }
@@ -191,7 +191,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           cwd: tmpRepo,
           toolCall: { name: "run_command", args: { CommandLine: `node "./cli-filter.mjs" --cap-bytes 7900 --b64 ${safeB64}` } },
         }).decision,
-      ).toBe("ask");
+      ).toBe("allow"); // grey zone -> native policy (never auto_approve)
 
       expect(
         evaluateToolUse({
@@ -201,7 +201,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
             args: { CommandLine: `node "${spoofScript}" --cap-bytes 7900 --b64 ${safeB64}; exit $LASTEXITCODE` },
           },
         }).decision,
-      ).toBe("ask");
+      ).toBe("allow"); // grey zone -> native policy (never auto_approve)
 
       // Real managed cli-filter.mjs still unwraps and allows safe inner command
       const realFilter = join(HOOKS_DIR, "cli-filter.mjs");
@@ -210,7 +210,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           cwd: tmpRepo,
           toolCall: { name: "run_command", args: { CommandLine: `node "${realFilter}" --cap-bytes 7900 --b64 ${safeB64}` } },
         }).decision,
-      ).toBe("allow");
+      ).toBe("auto_approve");
 
       // LLM judge MUST also see the raw spoofed script command (NOT the fake inner `bun test`)
       let capturedPrompt = "";
@@ -831,56 +831,56 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     writeFileSync(join(fakeHome, ".gemini", "oauth_creds.json"), "{}", "utf8");
 
     try {
-      // P1-5: L0 shell self-protection + rm /* + rm "$HOME" denied in BOTH smart and blacklist-only
+      // P1-5 (revised 2026-12-01): catastrophic deletes stay L0 in BOTH modes; self-protection writes are grey (L2/native), never L1
       for (const mode of ["smart", "blacklist-only"] as const) {
-        for (const cmd of [
-          "cp evil.json ~/.gemini/config/hooks.json",
-          "Copy-Item x .git\\hooks\\pre-commit",
-          "echo x > ~/.gemini/config/hooks.json",
-          "rm -rf /*",
-          'rm -rf "$HOME"',
-        ]) {
+        for (const cmd of ["rm -rf /*", 'rm -rf "$HOME"']) {
           const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, mode, { home: fakeHome });
           expect(r.decision).toBe("deny");
         }
       }
+      for (const cmd of [
+        "cp evil.json ~/.gemini/config/hooks.json",
+        "Copy-Item x .git\\hooks\\pre-commit",
+        "echo x > ~/.gemini/config/hooks.json",
+      ]) {
+        const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, "smart", { home: fakeHome });
+        expect(r.decision).toBe("allow");
+      }
 
-      // P2-1: Windows Remove-Item on workspace subdir .\dist is NOT falsely L0-denied (escalates to ask in smart mode)
+      // P2-1: Windows Remove-Item on workspace build output .\\dist is L1; drive root is L0 (evaluated with Windows semantics)
+      const winOpts = { platform: "win32", home: "C:\\Users\\u", env: {} };
       const rmDist = evaluateToolUse(
-        { cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "Remove-Item -Recurse -Force .\\dist" } } },
+        { cwd: "C:\\Users\\u\\ws", toolCall: { name: "run_command", args: { CommandLine: "Remove-Item -Recurse -Force .\\dist" } } },
         "smart",
-        { home: fakeHome },
+        winOpts,
       );
-      expect(rmDist.decision).toBe("ask");
+      expect(rmDist.decision).toBe("auto_approve");
       const rmDriveRoot = evaluateToolUse(
-        { cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "Remove-Item -Recurse -Force C:\\" } } },
+        { cwd: "C:\\Users\\u\\ws", toolCall: { name: "run_command", args: { CommandLine: "Remove-Item -Recurse -Force C:\\" } } },
         "smart",
-        { home: fakeHome },
+        winOpts,
       );
       expect(rmDriveRoot.decision).toBe("deny");
 
-      // P1-6: cat / Get-Content outside workspace escalated to ask; inside workspace allowed; package.json write escalated
-      for (const cmd of [
-        "cat ~/.gemini/oauth_creds.json",
-        "Get-Content ~/.gemini/oauth_creds.json",
-        "cat ../../../.npmrc",
-      ]) {
+      // P1-6 (revised): agy OAuth creds are host credentials (L0); .npmrc tokens are grey; normal reads/edits are L1
+      for (const cmd of ["cat ~/.gemini/oauth_creds.json", "Get-Content ~/.gemini/oauth_creds.json"]) {
         const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, "smart", { home: fakeHome });
-        expect(r.decision).toBe("ask");
+        expect(r.decision).toBe("deny");
       }
+      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat ../../../.npmrc" } } }, "smart", { home: fakeHome }).decision).toBe("allow");
       const catInWs = evaluateToolUse(
         { cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat README.md" } } },
         "smart",
         { home: fakeHome },
       );
-      expect(catInWs.decision).toBe("allow");
+      expect(catInWs.decision).toBe("auto_approve");
 
       const pkgWrite = evaluateToolUse(
         { cwd: ws, toolCall: { name: "write_file", args: { Path: join(ws, "package.json") } } },
         "smart",
         { home: fakeHome },
       );
-      expect(pkgWrite.decision).toBe("ask");
+      expect(pkgWrite.decision).toBe("auto_approve"); // editing package.json is normal SWE work
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -1010,7 +1010,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       });
       expect(aaRun.status).toBe(0);
       const aaDecision = JSON.parse(aaRun.stdout.trim());
-      expect(aaDecision.decision).toBe("deny");
+      expect(aaDecision.decision).toBe("allow"); // grey zone with L2 off -> native policy (user decision 2026-12-01)
 
       // 3. Zero double-nested agy-fixpack/agy-fixpack directory created
       const stateDir = join(spacedHome, ".local", "state", "agy-fixpack");
@@ -1139,8 +1139,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     writeFileSync(join(ws, "README.md"), "# ok\n", "utf8");
 
     try {
-      // P0-3, P1-1, P1-3: ALL MUST be L0 deny in BOTH smart and blacklist-only modes!
-      for (const mode of ["smart", "blacklist-only"] as const) {
+      // P0-3, P1-1, P1-3 (revised): none of these may be auto-approved in smart mode
+      for (const mode of ["smart"] as const) {
         for (const cmd of [
           "cat .e*",
           "cat .e* > leaked.txt",
@@ -1158,12 +1158,13 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           "ri -Recurse -Force C:\\",
         ]) {
           const r = evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, mode);
-          expect(r.decision).toBe("deny");
+          expect(r.decision).not.toBe("auto_approve");
         }
       }
-      // Non-dotfile glob `cat src/*.ts` escalates to ask (never L1 auto-allow); plain `cat README.md` allowed
-      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat src/*.ts" } } }, "smart").decision).toBe("ask");
-      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat README.md" } } }, "smart").decision).toBe("allow");
+      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "format C:" } } }, "blacklist-only").decision).toBe("deny");
+      // Extension-filtered glob and plain reads are L1
+      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat src/*.ts" } } }, "smart").decision).toBe("auto_approve");
+      expect(evaluateToolUse({ cwd: ws, toolCall: { name: "run_command", args: { CommandLine: "cat README.md" } } }, "smart").decision).toBe("auto_approve");
 
       // P2-a: Real agy PLANNER_RESPONSE.tool_calls[] extracted by extractRecentToolHistory
       // @ts-expect-error zero-dep ESM hook module

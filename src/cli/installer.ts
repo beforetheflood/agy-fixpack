@@ -28,6 +28,7 @@ import {
   installAgyFixpackHooks,
   installAgyFixpackStatusLine,
   readJsonObjectFile,
+  syncOutputFilterPermission,
   uninstallAgyFixpackHooks,
   uninstallAgyFixpackStatusLine,
 } from "../core/agy-binding.ts";
@@ -345,6 +346,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       keepalive: { ...baseCfg.keepalive, ...(cfgPatch.keepalive ?? {}) },
       statusline: { ...baseCfg.statusline, ...(cfgPatch.statusline ?? {}) },
       autoApproveJudge: { ...baseCfg.autoApproveJudge, ...(cfgPatch.autoApproveJudge ?? {}) },
+      autoApproveRules: { ...baseCfg.autoApproveRules, ...(cfgPatch.autoApproveRules ?? {}) },
     };
 
     const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
@@ -364,6 +366,8 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
       stopGuard: normalizedSelections.moduleE.stopTestGate,
     });
+    // 1b. Sandbox permission for the output-filter wrapper (see agy-binding.ts for the real-agy rationale)
+    syncOutputFilterPermission({ home, stateDir, enabled: normalizedSelections.moduleB === "builtin-output-cap" });
 
     // 2. Write new Module C rules
     const rulesBody = renderManagedRulesContent(normalizedSelections.moduleC);
@@ -739,6 +743,11 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
       }
     }
 
+    try {
+      syncOutputFilterPermission({ home, stateDir, enabled: false });
+    } catch {
+      // unparseable settings.json is reported by the statusLine step below
+    }
     const slRes = uninstallAgyFixpackStatusLine({
       home,
       stateDir,
@@ -1313,6 +1322,13 @@ export function configureFeature(
           const n = Number(String(rawVal).trim());
           if (!Number.isFinite(n) || n < 0 || n > 86_400) errors.push("judgeCacheTtlSec must be between 0 and 86400");
           else cfgPatch.autoApproveJudge = { ...judgeCur, cacheTtlSec: Math.floor(n) };
+        } else if (k === "judgeStage2ReasoningEffort") {
+          cfgPatch.autoApproveJudge = { ...judgeCur, stage2ReasoningEffort: String(rawVal).trim() };
+        } else if (k === "allowCommandPrefixes" || k === "excludeCommandPrefixes") {
+          // Semicolon-separated list; empty string clears. Example: --set "allowCommandPrefixes=hc ls;loom status"
+          const rulesCur = cfgPatch.autoApproveRules ?? ctx.cfg.autoApproveRules;
+          const list = String(rawVal).split(";").map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean);
+          cfgPatch.autoApproveRules = { ...rulesCur, [k]: [...new Set(list)] };
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }

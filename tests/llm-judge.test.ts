@@ -124,7 +124,7 @@ describe("Layer 2.5 grey-zone LLM security judge", () => {
       "smart",
       { judgeConfig, fetchImpl: mockFetch, stateDir: ws },
     );
-    expect(allowed.decision).toBe("allow");
+    expect(allowed.decision).toBe("auto_approve");
     expect(fetchCalls).toBe(0);
   });
 
@@ -170,7 +170,7 @@ describe("Layer 2.5 grey-zone LLM security judge", () => {
       fetchImpl: mockFetch,
       stateDir: dir,
     });
-    expect(res1.decision).toBe("allow");
+    expect(res1.decision).toBe("auto_approve");
     expect(fetchCalls).toBe(1);
 
     // 2nd identical call -> served from 0ms cache (no extra fetch!)
@@ -179,7 +179,7 @@ describe("Layer 2.5 grey-zone LLM security judge", () => {
       fetchImpl: mockFetch,
       stateDir: dir,
     });
-    expect(res2.decision).toBe("allow");
+    expect(res2.decision).toBe("auto_approve");
     expect(res2.reason).toContain("cached");
     expect(fetchCalls).toBe(1);
 
@@ -285,7 +285,7 @@ describe("Layer 2.5 grey-zone LLM security judge", () => {
     expect(msgs[1]!.content).toContain("<recent_tool_history>");
     expect(msgs[1]!.content).toContain("edit_file(D:/sibling-repo/src/app.ts)");
 
-    // L3 fallback when L2 judge is disabled: `ask` vs `deny`
+    // L2 disabled: grey zone always defers to agy's native policy ("allow"), regardless of the L3 fallback setting
     const greyPayload = {
       cwd: dir,
       toolCall: { name: "run_command", args: { CommandLine: "node scripts/custom.mjs" } },
@@ -293,13 +293,13 @@ describe("Layer 2.5 grey-zone LLM security judge", () => {
     const resAsk = await evaluateToolUseWithJudge(greyPayload, "smart", {
       judgeConfig: { enabled: false, baseUrl: "", model: "", apiKeyEnv: "", reasoningEffort: "none", fallback: "ask", timeoutMs: 2000, cacheTtlSec: 0 },
     });
-    expect(resAsk.decision).toBe("ask");
+    expect(resAsk.decision).toBe("allow");
 
     const resDeny = await evaluateToolUseWithJudge(greyPayload, "smart", {
       judgeConfig: { enabled: false, baseUrl: "", model: "", apiKeyEnv: "", reasoningEffort: "none", fallback: "deny", timeoutMs: 2000, cacheTtlSec: 0 },
     });
-    expect(resDeny.decision).toBe("deny");
-    expect(resDeny.reason).toContain("L3 fallback=deny");
+    expect(resDeny.decision).toBe("allow");
+    expect(resDeny.layer).toBe("native");
   });
 
   test("CC-style two-stage classifier: Stage 1 fast-allow, Stage 2 CoT clear vs hard/soft block, chronological transcript & L1 expanded whitelist", async () => {
@@ -372,10 +372,10 @@ describe("Layer 2.5 grey-zone LLM security judge", () => {
       return new Response(JSON.stringify({ choices: [{ message: { content: "<block>no</block>" } }] }), { status: 200 });
     };
 
-    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "update_focus", args: { focus: "Testing" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("allow");
-    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "search_web", args: { query: "claude code auto mode" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("allow");
-    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "manage_task", args: { Action: "list" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("allow");
-    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "run_command", args: { CommandLine: "git status 2>&1" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("allow");
+    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "update_focus", args: { focus: "Testing" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("auto_approve");
+    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "search_web", args: { query: "claude code auto mode" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("auto_approve");
+    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "manage_task", args: { Action: "list" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("auto_approve");
+    expect((await evaluateToolUseWithJudge({ cwd: dir, toolCall: { name: "run_command", args: { CommandLine: "git status 2>&1" } } }, "smart", { judgeConfig: baseCfg, fetchImpl: noopFetch, stateDir: dir })).decision).toBe("auto_approve");
     expect(fetchCalls).toBe(0);
 
     // Mutating manage_task(kill) still escalates to L2, and sensitive grep is still L0 denied

@@ -217,6 +217,10 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
         typeof partial.autoApproveJudge?.reasoningEffort === "string"
           ? partial.autoApproveJudge.reasoningEffort.trim()
           : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.reasoningEffort,
+      stage2ReasoningEffort:
+        typeof partial.autoApproveJudge?.stage2ReasoningEffort === "string"
+          ? partial.autoApproveJudge.stage2ReasoningEffort.trim()
+          : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.stage2ReasoningEffort,
       fallback:
         partial.autoApproveJudge?.fallback === "deny"
           ? "deny"
@@ -234,7 +238,22 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
           ? Math.min(86_400, Math.floor(partial.autoApproveJudge.cacheTtlSec))
           : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.cacheTtlSec,
     },
+    autoApproveRules: {
+      allowCommandPrefixes: normalizePrefixList(partial.autoApproveRules?.allowCommandPrefixes),
+      excludeCommandPrefixes: normalizePrefixList(partial.autoApproveRules?.excludeCommandPrefixes),
+    },
   };
+}
+
+function normalizePrefixList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const v of raw) {
+    if (typeof v !== "string") continue;
+    const t = v.trim().replace(/\s+/g, " ");
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out.slice(0, 200);
 }
 
 export class AgyFixpackState {

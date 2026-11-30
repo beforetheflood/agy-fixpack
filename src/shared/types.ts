@@ -82,12 +82,23 @@ export interface AgyFixpackAutoApproveJudgeConfig {
   model: string;
   /** Optional reasoning_effort hint (e.g. "none" for non-thinking low-latency classification). */
   reasoningEffort: string;
-  /** Fail-closed fallback on ask/medium/timeout/error: "ask" (prompt user) or "deny" (strict unattended). */
+  /** reasoning_effort for the Stage 2 verification pass; default "low". */
+  stage2ReasoningEffort: string;
+  /** L3 fallback when the enabled L2 judge escalates / times out / errors: "ask" (prompt user) or "deny" (strict unattended).
+   * With the judge disabled, grey-zone calls always defer to agy's native permission policy. */
   fallback: AutoApproveJudgeFallback;
   /** Per-request network timeout in ms; default 8_000. */
   timeoutMs: number;
   /** Session-scoped cache TTL for approved low-risk grey-zone verdicts (seconds); default 600. */
   cacheTtlSec: number;
+}
+
+/** User-global command prefix rules for the PreToolUse gate (never read from repositories). */
+export interface AgyFixpackAutoApproveRules {
+  /** Token-exact command prefixes auto-approved at L1 (e.g. "hc ls", "loom status"). L0 still applies first. */
+  allowCommandPrefixes: string[];
+  /** Token-exact command prefixes always escalated to L2/native, overriding allowCommandPrefixes and L1. */
+  excludeCommandPrefixes: string[];
 }
 
 export interface AgyFixpackConfig {
@@ -106,6 +117,7 @@ export interface AgyFixpackConfig {
   keepalive: AgyFixpackKeepaliveConfig;
   statusline: AgyFixpackStatusLineConfig;
   autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
+  autoApproveRules: AgyFixpackAutoApproveRules;
 }
 
 export interface PaneSegment {
@@ -360,9 +372,15 @@ export const DEFAULT_AUTO_APPROVE_JUDGE_CONFIG: AgyFixpackAutoApproveJudgeConfig
   apiKeyEnv: "OPENAI_API_KEY",
   model: "gpt-4o-mini",
   reasoningEffort: "none",
+  stage2ReasoningEffort: "low",
   fallback: "ask",
   timeoutMs: 8_000,
   cacheTtlSec: 600,
+};
+
+export const DEFAULT_AUTO_APPROVE_RULES: AgyFixpackAutoApproveRules = {
+  allowCommandPrefixes: [],
+  excludeCommandPrefixes: [],
 };
 
 export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
@@ -389,6 +407,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   },
   statusline: { ...DEFAULT_STATUSLINE_CONFIG },
   autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },
+  autoApproveRules: { allowCommandPrefixes: [], excludeCommandPrefixes: [] },
 };
 
 export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {

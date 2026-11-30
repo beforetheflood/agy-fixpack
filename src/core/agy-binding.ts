@@ -570,6 +570,85 @@ export function getStatusLineInstallStatus(home: string = homedir()): StatusLine
   };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Output-filter sandbox permission
+//
+// Real agy finding (2026-12-01, agy 1.5.20): when a PreToolUse hook rewrites a command via `overwrite`, agy runs the
+// rewritten command OUTSIDE the terminal sandbox, which in Auto mode needs approval that a hook's `auto_approve`
+// cannot grant (headless: auto-denied; TUI: prompts every time). A settings.json `permissions.allow` rule for the exact
+// wrapper prefix lets the rewritten command run. The output-filter only rewrites commands the gate already
+// classifies as L1-safe, so the rule never widens what can run unreviewed.
+// ---------------------------------------------------------------------------------------------
+
+const MANAGED_FILTER_RULE_RE = /^command\(node\s+['"]?(.*?[\\/]src[\\/]hooks[\\/]cli-filter\.mjs)['"]?\)$/;
+
+export function outputFilterPermissionRule(): string {
+  const script = join(pluginHooksDir(), "cli-filter.mjs");
+  const quoted = /\s/.test(script) ? (process.platform === "win32" ? `"${script}"` : `'${script}'`) : script;
+  return `command(node ${quoted})`;
+}
+
+function permissionMarkerPath(stateDir: string | undefined): string | null {
+  if (!stateDir) return null;
+  return join(resolveAgyFixpackPluginDir(stateDir), "backups", "settings-permissions-created.json");
+}
+
+export function hasOutputFilterPermission(home: string = homedir()): boolean {
+  try {
+    const settings = readJsonObjectFile(agySettingsFilePath(home));
+    const allow = (settings["permissions"] as Record<string, unknown> | undefined)?.["allow"];
+    return Array.isArray(allow) && allow.includes(outputFilterPermissionRule());
+  } catch {
+    return false;
+  }
+}
+
+/** Idempotently adds (enabled) or removes (disabled) the managed cli-filter allow rule in settings.json. */
+export function syncOutputFilterPermission(opts: { home?: string; stateDir?: string; enabled: boolean }): { changed: boolean } {
+  const home = opts.home ?? homedir();
+  const settingsFilePath = agySettingsFilePath(home);
+  if (!opts.enabled && !existsSync(settingsFilePath)) return { changed: false };
+  const settings = readHooksJsonStrict(settingsFilePath);
+  const permsRaw = settings["permissions"];
+  if (permsRaw !== undefined && (typeof permsRaw !== "object" || permsRaw === null || Array.isArray(permsRaw))) {
+    throw new Error(`Refusing to modify ${settingsFilePath}: "permissions" must be a JSON object.`);
+  }
+  const hadPermissions = permsRaw !== undefined;
+  const perms = (permsRaw ?? {}) as Record<string, unknown>;
+  const allowRaw = perms["allow"];
+  if (allowRaw !== undefined && !Array.isArray(allowRaw)) {
+    throw new Error(`Refusing to modify ${settingsFilePath}: "permissions.allow" must be an array.`);
+  }
+  const hadAllow = allowRaw !== undefined;
+  const before = Array.isArray(allowRaw) ? [...allowRaw] : [];
+  const kept = before.filter((r) => !(typeof r === "string" && MANAGED_FILTER_RULE_RE.test(r)));
+  const rule = outputFilterPermissionRule();
+  const next = opts.enabled ? [...kept, rule] : kept;
+  if (JSON.stringify(next) === JSON.stringify(before) && (opts.enabled ? hadAllow : true)) return { changed: false };
+
+  const marker = permissionMarkerPath(opts.stateDir);
+  if (opts.enabled) {
+    snapshotOriginalFileOnce(settingsFilePath, opts.stateDir, "settings");
+    if (marker && !existsSync(marker)) {
+      try { writeRawAtomic(marker, JSON.stringify({ createdPermissions: !hadPermissions, createdAllow: !hadAllow }) + "\n"); } catch {}
+    }
+    perms["allow"] = next;
+    settings["permissions"] = perms;
+  } else {
+    let created = { createdPermissions: false, createdAllow: false };
+    if (marker && existsSync(marker)) {
+      try { created = { ...created, ...JSON.parse(readFileSync(marker, "utf8")) }; } catch {}
+      try { rmSync(marker, { force: true }); } catch {}
+    }
+    if (next.length === 0 && created.createdAllow) delete perms["allow"];
+    else perms["allow"] = next;
+    if (Object.keys(perms).length === 0 && created.createdPermissions) delete settings["permissions"];
+    else settings["permissions"] = perms;
+  }
+  writeHooksJson(settingsFilePath, settings);
+  return { changed: true };
+}
+
 /**
  * Installs our managed `statusLine` entry into `~/.gemini/antigravity-cli/settings.json`.
  * Preserves ALL other keys untouched (never modifies `verbosity`, `showThinking`, etc.)
