@@ -953,13 +953,25 @@ export function applyPresetToTuiState(state: TuiState, presetId: TuiPresetId): v
   state.dirty = true;
 }
 
+function normalizeForCompare(sel: unknown): unknown {
+  const copy = JSON.parse(JSON.stringify(sel ?? null));
+  if (copy && typeof copy === "object") delete copy.statusline; // statusline is configured separately in the TUI
+  return copy;
+}
+
 export function saveTuiState(state: TuiState): { ok: boolean; message: string } {
   const store = getAgyFixpackState(state.ctx.stateDir);
 
   // Apply hooks, rules, statusLine, shim, config & manifest atomically (preflights JSON first!)
+  // Record the named preset when the selections still equal it (IN-01: was always "custom").
+  const pid = PRESET_ORDER[state.presetIdx];
+  const presetName: "unattended" | "minimal" | "custom" =
+    (pid === "unattended" || pid === "minimal") && JSON.stringify(normalizeForCompare(state.selections)) === JSON.stringify(normalizeForCompare(PRESET_SELECTIONS[pid]))
+      ? pid
+      : "custom";
   const res = applyModuleSelections({
     selections: state.selections,
-    preset: "custom",
+    preset: presetName,
     home: state.ctx.home,
     projectDir: state.ctx.projectDir,
     stateDir: state.ctx.stateDir,
@@ -998,12 +1010,13 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
   const capK = Math.round(state.config.contextCap / 1000);
   const hookCount = res.manifest?.installedHookKeys.length ?? 0;
   const rulesTag = rulesAreDisabled(state.selections) ? "off" : state.selections.moduleC.target;
+  const filterRule = state.selections.moduleB === "builtin-output-cap";
   return {
     ok: true,
     message: tr(
       state.lang,
-      `Saved & applied! (${hookCount} hooks, statusLine=${res.manifest?.statusLineInstalled ? "on" : "off"}, rules=${rulesTag}, cap=${capK}k)`,
-      `保存并应用成功！（${hookCount} 个 Hook，状态栏=${res.manifest?.statusLineInstalled ? "开启" : "关闭"}，规则=${rulesTag}，上限=${capK}k）`,
+      `Saved & applied! (${hookCount} hooks, statusLine=${res.manifest?.statusLineInstalled ? "on" : "off"}, rules=${rulesTag}, cap=${capK}k${filterRule ? ", settings.json +permissions.allow for the output filter" : ""})`,
+      `保存并应用成功！（${hookCount} 个 Hook，状态栏=${res.manifest?.statusLineInstalled ? "开启" : "关闭"}，规则=${rulesTag}，上限=${capK}k${filterRule ? "，settings.json 已为输出过滤器加入 permissions.allow 规则" : ""}）`,
     ),
   };
 }

@@ -629,7 +629,13 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
 
   const ka = pr.keepalive && typeof pr.keepalive === "object" ? pr.keepalive : null;
   if (ka) {
-    if (ka.abortedByCold120s) {
+    if (ka.inactiveReason === "model") {
+      pieces.push(style("KA n/a(model)", ANSI.gray));
+    } else if (ka.inactiveReason === "min-tokens") {
+      pieces.push(style("KA <min", ANSI.gray));
+    } else if (ka.inactiveReason === "max-pings") {
+      pieces.push(style("KA max", ANSI.gray));
+    } else if (ka.abortedByCold120s) {
       pieces.push(style("KA off(cold)", ANSI.red));
     } else if (ka.downgradedTo120s) {
       pieces.push(style("KA 120s", ANSI.yellow));

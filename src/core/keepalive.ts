@@ -278,7 +278,9 @@ export async function tickAgyKeepaliveMonitor(
       }
     }
 
+    rt.keepalive.inactiveReason = null;
     if (!enabled) {
+      rt.keepalive.inactiveReason = "disabled";
       rt.keepalive.idleSinceMs = null;
       rt.keepalive.nextPingAtMs = null;
       rt.keepalive.currentIntervalSec = null;
@@ -286,12 +288,15 @@ export async function tickAgyKeepaliveMonitor(
     }
 
     if (modelFamily === "unsupported") {
+      // Keepalive only targets models whose prompt-cache economics were measured (Gemini 4, Claude).
+      rt.keepalive.inactiveReason = "model";
       rt.keepalive.nextPingAtMs = null;
       rt.keepalive.currentIntervalSec = null;
       continue;
     }
 
     if (rt.keepalive.abortedByCold120s) {
+      rt.keepalive.inactiveReason = "cold";
       rt.keepalive.nextPingAtMs = null;
       rt.keepalive.currentIntervalSec = null;
       continue;
@@ -299,11 +304,13 @@ export async function tickAgyKeepaliveMonitor(
 
     const usedTokens = telemetry?.usedTokens ?? 0;
     if (usedTokens < config.keepalive.minTokensRoi) {
+      rt.keepalive.inactiveReason = "min-tokens";
       rt.keepalive.nextPingAtMs = null;
       continue;
     }
 
     if (rt.keepalive.pingsInCurrentIdle >= config.keepalive.maxPingsPerIdle) {
+      rt.keepalive.inactiveReason = "max-pings";
       rt.keepalive.nextPingAtMs = null;
       // F3 Idle-to-Compact: the user stayed away through every allowed ping plus one more interval.
       const lastInterval = (rt.keepalive.currentIntervalSec ?? resolveKeepaliveIntervalSec(config, modelFamily, rt.keepalive.downgradedTo120s, 0) ?? 0) * 1000;

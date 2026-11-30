@@ -174,13 +174,16 @@ function quotePowerShellSingle(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-function buildWindowsShimContent(bunBin: string, entryScript: string): string {
+function buildWindowsShimContent(bunBin: string, entryScript: string, realAgy: string | null = null): string {
   const safeBun = bunBin.replace(/[\r\n"]/g, "");
   const safeEntry = entryScript.replace(/[\r\n"]/g, "");
+  const safeReal = realAgy ? realAgy.replace(/[\r\n"%]/g, "") : "";
   return [
     "@echo off",
     `REM ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
     "setlocal",
+    // AGY_FIXPACK_BYPASS=1 runs the real agy directly, with no wrapper process in between.
+    ...(safeReal ? [`if "%AGY_FIXPACK_BYPASS%"=="1" if exist "${safeReal}" (`, `  "${safeReal}" %*`, "  exit /b %ERRORLEVEL%", ")"] : []),
     `if exist "${safeBun}" (`,
     `  "${safeBun}" run "${safeEntry}" agy %*`,
     ") else (",
@@ -191,11 +194,17 @@ function buildWindowsShimContent(bunBin: string, entryScript: string): string {
   ].join("\r\n");
 }
 
-function buildWindowsPs1ShimContent(bunBin: string, entryScript: string): string {
+function buildWindowsPs1ShimContent(bunBin: string, entryScript: string, realAgy: string | null = null): string {
   const safeBun = quotePowerShellSingle(bunBin.replace(/[\r\n]/g, ""));
   const safeEntry = quotePowerShellSingle(entryScript.replace(/[\r\n]/g, ""));
   return [
     `# ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+    ...(realAgy
+      ? [
+          `$real = ${quotePowerShellSingle(realAgy.replace(/[\r\n]/g, ""))}`,
+          "if ($env:AGY_FIXPACK_BYPASS -eq '1' -and (Test-Path -LiteralPath $real)) { & $real @args; exit $LASTEXITCODE }",
+        ]
+      : []),
     `$bun = ${safeBun}`,
     `$entry = ${safeEntry}`,
     "if (Test-Path -LiteralPath $bun) {",
@@ -222,12 +231,15 @@ function writeFileAtomicShim(targetPath: string, content: string, mode: number, 
   }
 }
 
-function buildPosixShimContent(bunBin: string, entryScript: string): string {
+function buildPosixShimContent(bunBin: string, entryScript: string, realAgy: string | null = null): string {
   const safeBun = quotePosixSingle(bunBin.replace(/[\r\n]/g, ""));
   const safeEntry = quotePosixSingle(entryScript.replace(/[\r\n]/g, ""));
+  const safeReal = realAgy ? quotePosixSingle(realAgy.replace(/[\r\n]/g, "")) : null;
   return [
     "#!/bin/sh",
     `# ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+    // AGY_FIXPACK_BYPASS=1 runs the real agy directly, with no wrapper process in between.
+    ...(safeReal ? [`if [ "\${AGY_FIXPACK_BYPASS:-}" = "1" ] && [ -x ${safeReal} ]; then`, `  exec ${safeReal} "$@"`, "fi"] : []),
     `if [ -x ${safeBun} ]; then`,
     `  exec ${safeBun} run ${safeEntry} agy "$@"`,
     "fi",
@@ -329,9 +341,10 @@ export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
   const shimPath = join(shimDir, shimFileName(platform));
 
   mkdirSync(shimDir, { recursive: true });
+  const realAgy = resolveRealAgyBinary({ shimDir, home, env, platform });
   if (platform === "win32") {
-    writeFileAtomicShim(shimPath, buildWindowsShimContent(bunBin, entryScript), 0o644, false);
-    writeFileAtomicShim(join(shimDir, "agy.ps1"), buildWindowsPs1ShimContent(bunBin, entryScript), 0o644, false);
+    writeFileAtomicShim(shimPath, buildWindowsShimContent(bunBin, entryScript, realAgy), 0o644, false);
+    writeFileAtomicShim(join(shimDir, "agy.ps1"), buildWindowsPs1ShimContent(bunBin, entryScript, realAgy), 0o644, false);
     if (opts.manageWindowsPath !== false && (opts.windowsRegistry || env["AGY_FIXPACK_NO_PATH_EDIT"] !== "1")) {
       try {
         syncWindowsUserPath(shimDir, "add", opts.windowsRegistry);
@@ -340,7 +353,7 @@ export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
       }
     }
   } else {
-    writeFileAtomicShim(shimPath, buildPosixShimContent(bunBin, entryScript), 0o755, true);
+    writeFileAtomicShim(shimPath, buildPosixShimContent(bunBin, entryScript, realAgy), 0o755, true);
   }
 
   return getAgyShimStatus({ home, shimDir, env, platform });

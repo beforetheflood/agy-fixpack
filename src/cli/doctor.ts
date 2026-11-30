@@ -84,6 +84,8 @@ export interface DoctorReport {
     warning: string | null;
   };
   manifest: Pick<InstalledManifest, "preset" | "updatedAt" | "installedHookKeys" | "rulesFilePath" | "rulesMode"> | null;
+  /** Runtime health findings (missing managed hooks, Tier-2 daemon down, unreachable L2 judge), each with a fix. */
+  health: Array<{ id: string; message: string; fix: string }>;
   permissionPolicy: {
     toolPermission: string | null;
     agentMode: string | null;
@@ -778,6 +780,37 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
 
   const customAgents1890 = scanCustomAgents1890(home, projectDir);
   const permissionPolicy = inspectPermissionPolicy(home);
+  const health: DoctorReport["health"] = [];
+  // 1. Managed hooks that the manifest says are installed but are missing from hooks.json (DR-03)
+  if (manifestRaw) {
+    const present = new Set(hooks.installedKeys);
+    const missing = manifestRaw.installedHookKeys.filter((k) => !present.has(k));
+    if (missing.length > 0) {
+      health.push({
+        id: "hooks-missing",
+        message: `hooks.json is missing managed hook(s) recorded at install time: ${missing.join(", ")}.`,
+        fix: "Re-apply your configuration: agy-fixpack setup (or agy-fixpack feature install <feature>).",
+      });
+    }
+  }
+  // 2. Tier-2 daemon not running although Tier-2 features are enabled
+  const tier2Wanted = Boolean(manifestRaw && (manifestRaw.selections.moduleA.keepaliveCacheWarm || manifestRaw.selections.moduleA.contextCompaction400k));
+  if (tier2Wanted) {
+    let alive = false;
+    try {
+      const pid = Number.parseInt(readFileSync(join(store.pluginDir, "daemon.pid"), "utf8").trim(), 10);
+      if (Number.isSafeInteger(pid) && pid > 1) {
+        try { process.kill(pid, 0); alive = true; } catch (e) { alive = (e as { code?: string }).code === "EPERM"; }
+      }
+    } catch {}
+    if (!alive) {
+      health.push({
+        id: "daemon-down",
+        message: "Tier-2 features (compaction/keepalive) are enabled but the background daemon is not running.",
+        fix: "Start agy through the wrapper (agy-fixpack agy, or the agy-shim) which starts it automatically, or run: agy-fixpack daemon",
+      });
+    }
+  }
   const prefixBudget = auditTurn0PrefixBudget(home, projectDir);
   const volatileHookTaint = checkVolatileHookTaint(home, projectDir);
   const cacheHistogram = computeCacheSurvivalHistogram(home);
@@ -800,6 +833,7 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
       warning: shimWarning,
     },
     manifest,
+    health,
     permissionPolicy,
     customAgents1890,
     prefixBudget,
@@ -819,7 +853,33 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
 }
 
 export async function runDoctorAsync(options: DoctorOptions = {}): Promise<DoctorReport> {
-  return buildDoctorReport(options, await checkToolchainAsync());
+  const report = buildDoctorReport(options, await checkToolchainAsync());
+  // 3. L2 judge enabled but its endpoint does not answer (DR-03)
+  try {
+    const cfg = getAgyFixpackState(report.stateDir).getConfig().autoApproveJudge;
+    if (cfg.enabled && cfg.baseUrl) {
+      const url = cfg.baseUrl.replace(/\/+$/, "") + (/\/v1$/.test(cfg.baseUrl.replace(/\/+$/, "")) ? "/models" : "/v1/models");
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2_500);
+      let ok = false;
+      try {
+        const res = await fetch(url, { signal: ctrl.signal });
+        ok = res.status < 500;
+      } catch {
+        ok = false;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!ok) {
+        report.health.push({
+          id: "judge-unreachable",
+          message: `L2 LLM judge is enabled but ${cfg.baseUrl} did not answer; every grey-zone call will wait ${cfg.timeoutMs} ms and then fall back to L3 (${cfg.fallback}).`,
+          fix: "Start the gateway, fix judgeBaseUrl, or disable it: agy-fixpack feature config auto-approve --set llmJudge=false",
+        });
+      }
+    }
+  } catch {}
+  return report;
 }
 
 export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): string {
@@ -856,6 +916,16 @@ export function formatDoctorReport(report: DoctorReport, lang: CliLang = "en"): 
     lines.push(
       `    * ${tr(lang, "WARN", "警告")}: ${tr(lang, report.permissionPolicy.warning, "settings.json 中 toolPermission=strict 优先级高于 hook 的 auto_approve，agy 仍会在编辑文件前询问。若希望 agy-fixpack 的 L1/L2 放行生效，请改用 request-review（默认）或 always-proceed。")}`,
     );
+  }
+
+  if (report.health.length > 0) {
+    lines.push(tr(lang, "  - health     : problems found", "  - 运行健康   : 发现问题"));
+    for (const h of report.health) {
+      lines.push(`    * ${tr(lang, "WARN", "警告")} [${h.id}]: ${h.message}`);
+      lines.push(`      ${tr(lang, "fix", "修复")}: ${h.fix}`);
+    }
+  } else {
+    lines.push(tr(lang, "  - health     : OK", "  - 运行健康   : 正常"));
   }
 
   lines.push(tr(lang, "\n[2] #1890 Custom-Agent 4x Quota Trap Check", "\n[2] #1890 自定义代理 4 倍配额陷阱检测"));

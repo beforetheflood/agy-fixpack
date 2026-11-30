@@ -65,6 +65,7 @@ interface PersistedState {
         abortedByCold120s: boolean;
         pingsInCurrentIdle: number;
         lastPingAtMs: number | null;
+        inactiveReason?: string | null;
       };
       precompute?: { phase: string; error: string | null };
       compacting?: boolean;
@@ -265,6 +266,9 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
         partial.autoApproveJudge.cacheTtlSec >= 0
           ? Math.min(86_400, Math.floor(partial.autoApproveJudge.cacheTtlSec))
           : DEFAULT_AUTO_APPROVE_JUDGE_CONFIG.cacheTtlSec,
+    },
+    stopGuard: {
+      verifyCmd: typeof partial.stopGuard?.verifyCmd === "string" ? partial.stopGuard.verifyCmd.trim() : base.stopGuard.verifyCmd,
     },
     autoApproveRules: {
       allowCommandPrefixes: normalizePrefixList(partial.autoApproveRules?.allowCommandPrefixes),
@@ -480,6 +484,7 @@ export class AgyFixpackState {
             abortedByCold120s: rt.keepalive.abortedByCold120s,
             pingsInCurrentIdle: rt.keepalive.pingsInCurrentIdle,
             lastPingAtMs: rt.keepalive.lastPingAtMs,
+            inactiveReason: rt.keepalive.inactiveReason ?? null,
           },
           precompute: { phase: rt.precompute.phase, error: rt.precompute.error ?? null },
           compacting: rt.compacting,

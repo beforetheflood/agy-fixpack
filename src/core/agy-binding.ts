@@ -133,6 +133,7 @@ export function resolveAgyStoreFromHook(
     path: record.transcriptPath,
     pid: record.pid > 1 ? record.pid : 0,
     started: `hook:${record.updatedAt}`,
+    cwd: record.cwd ?? null,
   };
 }
 

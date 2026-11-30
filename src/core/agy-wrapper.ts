@@ -453,6 +453,14 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+const PANE_IDENTITY_ENV = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_PANE_ID", "HERDR_PANE_ID", "HERDR_TERMINAL_ID", "HC_SESSION", "AGY_FIXPACK_HEADLESS_CAP", "AGY_FIXPACK_HEADLESS_SENTINEL", "AGY_FIXPACK_SESSION_FILE"];
+
+export function daemonEnv(env: Record<string, string | undefined>): Record<string, string> {
+  const out = cleanEnv(env);
+  for (const k of PANE_IDENTITY_ENV) delete out[k];
+  return out;
+}
+
 function cleanEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
@@ -542,7 +550,9 @@ export function defaultEnsureBackgroundDaemon(
       stdin: "ignore",
       stdout: logFd !== null ? logFd : "ignore",
       stderr: logFd !== null ? logFd : "ignore",
-      env: cleanEnv(env),
+      // The daemon is a global background service: never inherit the launching pane's identity, otherwise
+      // herdr attributes every daemon `hc send` (incl. `/clear`) to that pane and agy treats it as chat (V2 BD-02).
+      env: daemonEnv(env),
       detached: true,
     } as Parameters<typeof Bun.spawn>[1]);
     proc.unref?.();
@@ -737,7 +747,6 @@ export async function runAgyWrapper(
         "run",
         "--json",
         "--bg",
-        "--rm",
         "--no-parent",
         "--no-notify",
         "--cwd",
@@ -757,6 +766,17 @@ export async function runAgyWrapper(
     }
 
     const attachRes = await spawnInherit([hcBin, "attach", address], { cwd, env: bypassEnv });
+    // Propagate agy's own exit code (SH-05). A detached-but-live terminal keeps running and returns 0.
+    const info = await spawnCapture([hcBin, "get", address, "--json"], { cwd, env: bypassEnv, timeoutMs: 5_000 }).catch(() => null);
+    try {
+      const parsed = info && info.exitCode === 0 ? JSON.parse(info.stdout) : null;
+      if (parsed && parsed.state === "finished") {
+        await spawnCapture([hcBin, "rm", address], { cwd, env: bypassEnv, timeoutMs: 5_000 }).catch(() => null);
+        if (typeof parsed.exit_code === "number") return parsed.exit_code;
+        return parsed.signal ? 128 : attachRes.exitCode;
+      }
+      if (parsed && parsed.state === "live") return 0;
+    } catch {}
     return attachRes.exitCode;
   }
 

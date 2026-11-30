@@ -1185,7 +1185,15 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     home: opts.home,
     transcriptPath: opts.transcriptPath,
   });
-  const cacheKey = computeCacheKey(payload, cwd, toolName, rawSerialized, userIntent);
+  // agy adds cosmetic per-call fields (toolSummary, WaitMsBeforeAsync); they must not defeat the cache (V1 AA-09: 0% hits).
+  const stableArgs = {};
+  for (const [k, v] of Object.entries(args || {})) {
+    if (/^(?:toolSummary|WaitMsBeforeAsync|Blocking|SafeToAutoRun|IsBackground)$/i.test(k)) continue;
+    stableArgs[k] = v;
+  }
+  let stableSerialized;
+  try { stableSerialized = JSON.stringify(stableArgs); } catch { stableSerialized = rawSerialized; }
+  const cacheKey = computeCacheKey(payload, cwd, toolName, stableSerialized, userIntent);
 
   const cached = readJudgeCache(cacheFile, cacheKey, judgeConfig.cacheTtlSec ?? 600, nowMs);
   if (cached) {

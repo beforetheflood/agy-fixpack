@@ -253,12 +253,17 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
           if (cmd[1] === "run") {
             return { exitCode: 0, stdout: JSON.stringify({ address: "t42" }), stderr: "" };
           }
+          if (cmd[1] === "get") {
+            // agy exited with code 2 inside herdr (SH-05): the wrapper must return it, then remove the terminal
+            return { exitCode: 0, stdout: JSON.stringify({ address: "t42", state: "finished", exit_code: 2 }), stderr: "" };
+          }
           return { exitCode: 0, stdout: "", stderr: "" };
         },
         spawnInherit: async (cmd) => { inherited.push(cmd); return { exitCode: 0 }; },
       });
 
-      expect(code).toBe(0);
+      expect(code).toBe(2);
+      expect(captured.some((c) => c[1] === "rm" && c[2] === "t42")).toBe(true);
       expect(daemonCalls).toBe(1);
       expect(captured[0]).toEqual(["/usr/local/bin/hc", "server", "start"]);
       expect(captured[1]).toEqual([
@@ -266,7 +271,6 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
         "run",
         "--json",
         "--bg",
-        "--rm",
         "--no-parent",
         "--no-notify",
         "--cwd",

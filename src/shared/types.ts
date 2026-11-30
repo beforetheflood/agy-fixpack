@@ -23,6 +23,8 @@ export interface AgyStore {
   path: string;
   pid: number;
   started: string;
+  /** agy's own working directory recorded by the SessionStart hook (null when unknown). */
+  cwd?: string | null;
 }
 
 export type CompactionStrategy = "clear-splice" | "native-compact";
@@ -98,6 +100,15 @@ export interface AgyFixpackAutoApproveJudgeConfig {
   cacheTtlSec: number;
 }
 
+export interface AgyFixpackStopGuardConfig {
+  /**
+   * Verification command run when agy tries to stop with uncommitted changes.
+   * "auto" (default) detects the project's test command (package.json test script, pytest, cargo, go, make test);
+   * "" disables the gate; any other string is run as-is in the agent's cwd.
+   */
+  verifyCmd: string;
+}
+
 /** User-global command prefix rules for the PreToolUse gate (never read from repositories). */
 export interface AgyFixpackAutoApproveRules {
   /** Token-exact command prefixes auto-approved at L1 (e.g. "hc ls", "loom status"). L0 still applies first. */
@@ -123,6 +134,7 @@ export interface AgyFixpackConfig {
   statusline: AgyFixpackStatusLineConfig;
   autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
   autoApproveRules: AgyFixpackAutoApproveRules;
+  stopGuard: AgyFixpackStopGuardConfig;
 }
 
 export interface PaneSegment {
@@ -169,6 +181,8 @@ export interface KeepalivePaneState {
   lastPingCacheHitRate: number | null;
   lastPingStepIndex: number | null;
   prevPromptTokensBeforePing: number | null;
+  /** Why keepalive is not scheduling pings right now (surfaced in the statusLine), null when active. */
+  inactiveReason?: "disabled" | "model" | "min-tokens" | "max-pings" | "cold" | null;
   /** Set when Idle-to-Compact fired in the current idle stretch (at most once per stretch). */
   idleCompactRequestedAtMs?: number | null;
 }
@@ -417,6 +431,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   statusline: { ...DEFAULT_STATUSLINE_CONFIG },
   autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },
   autoApproveRules: { allowCommandPrefixes: [], excludeCommandPrefixes: [] },
+  stopGuard: { verifyCmd: "auto" },
 };
 
 export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {

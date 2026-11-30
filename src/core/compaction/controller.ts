@@ -1,6 +1,6 @@
 import { buildInSessionSummaryInstruction } from "../../shared/summary-instruction.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   COMPACT_SUMMARIZE_MARKER_PREFIX,
   type AgyFixpackConfig,
@@ -43,6 +43,42 @@ export interface CompactionActionResult {
 const MAX_PRECOMPUTE_AGE_MS = 5 * 60 * 1000;
 const MAX_PRECOMPUTE_TOKEN_DRIFT = 80_000;
 const MAX_HANDOFF_FILES_PER_PANE = 20;
+
+function isIdleStatus(status: HerdrPane["agent_status"] | null | undefined): boolean {
+  return status === "idle" || status === "done" || status === null || status === undefined;
+}
+
+function brainRootOf(transcriptPath: string): string {
+  // <brain>/<id>/.system_generated/logs/transcript*.jsonl
+  return dirname(dirname(dirname(dirname(transcriptPath))));
+}
+
+export function listConversationDirs(transcriptPath: string): Set<string> {
+  try {
+    return new Set(readdirSync(brainRootOf(transcriptPath)));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Conversation dirs that did not exist before /clear (compared by name, so fs timestamp granularity is irrelevant). */
+export function findNewConversationDirs(
+  oldTranscriptPath: string,
+  before: Set<string>,
+  excludeId: string | null,
+): Array<{ id: string; transcriptPath: string; createdMs: number }> {
+  const brainRoot = brainRootOf(oldTranscriptPath);
+  const out: Array<{ id: string; transcriptPath: string; createdMs: number }> = [];
+  for (const name of listConversationDirs(oldTranscriptPath)) {
+    if (before.has(name) || name === excludeId || !/^[A-Za-z0-9-]{8,}$/.test(name)) continue;
+    try {
+      const st = statSync(join(brainRoot, name));
+      if (!st.isDirectory()) continue;
+      out.push({ id: name, transcriptPath: join(brainRoot, name, ".system_generated", "logs", "transcript_full.jsonl"), createdMs: st.mtimeMs });
+    } catch {}
+  }
+  return out.sort((x, y) => y.createdMs - x.createdMs);
+}
 
 export function isPaneIdleReady(pane: HerdrPane): boolean {
   const status = pane.agent_status;
@@ -543,6 +579,7 @@ export async function executeCompactionForPane(
     }
 
     // Step 1: Send `/clear` to rotate agy's underlying conversationId cleanly
+    const dirsBeforeClear = oldTranscriptPath ? listConversationDirs(oldTranscriptPath) : new Set<string>();
     await sendCommand(pane.pane_id, "/clear");
     clearDispatched = true;
     rt.lastCompactedAtMs = nowFn();
@@ -569,6 +606,19 @@ export async function executeCompactionForPane(
       if (latestSess && latestSess !== oldSessionId) {
         rotatedSessionId = latestSess;
         break;
+      }
+    }
+
+    if (!rotatedSessionId && oldTranscriptPath) {
+      // Real agy creates the new conversation directory on /clear but only fires SessionStart with the first
+      // prompt of the new session, so the binding cannot confirm the rotation yet (V2 CP-02). Accept a brain
+      // directory created after /clear as the new session; the bootstrap line below is its first prompt and
+      // the SessionStart binding then confirms it on the next tick.
+      const fresh = findNewConversationDirs(oldTranscriptPath, dirsBeforeClear, oldSessionId);
+      if (fresh.length >= 1 && (!getPaneStatus || isIdleStatus(await getPaneStatus(pane.pane_id)))) {
+        const newest = fresh[0]!;
+        store.observePaneSession(pane.pane_id, newest.id, newest.transcriptPath, rt.cwd ?? pane.foreground_cwd ?? pane.cwd);
+        rotatedSessionId = newest.id;
       }
     }
 

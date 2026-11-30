@@ -354,6 +354,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       statusline: { ...baseCfg.statusline, ...(cfgPatch.statusline ?? {}) },
       autoApproveJudge: { ...baseCfg.autoApproveJudge, ...(cfgPatch.autoApproveJudge ?? {}) },
       autoApproveRules: { ...baseCfg.autoApproveRules, ...(cfgPatch.autoApproveRules ?? {}) },
+      stopGuard: { ...baseCfg.stopGuard, ...(cfgPatch.stopGuard ?? {}) },
     };
 
     const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
@@ -373,8 +374,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
       stopGuard: normalizedSelections.moduleE.stopTestGate,
     });
-    // 1b. Sandbox permission for the output-filter wrapper (see agy-binding.ts for the real-agy rationale)
-    syncOutputFilterPermission({ home, stateDir, enabled: normalizedSelections.moduleB === "builtin-output-cap" });
 
     // 2. Write new Module C rules
     const rulesBody = renderManagedRulesContent(normalizedSelections.moduleC);
@@ -456,6 +455,10 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       statusLineHadPrevious = false;
       statusLineBackup = undefined;
     }
+
+    // 4b. Sandbox permission for the output-filter wrapper (see agy-binding.ts for the real-agy rationale). Runs after
+    // the statusLine step so settings.json key order stays stable across feature uninstall/install (IN-03).
+    syncOutputFilterPermission({ home, stateDir, enabled: normalizedSelections.moduleB === "builtin-output-cap" });
 
     // 5. Sync optional Tier-2 agy PATH shim
     let shimDir: string | null = prev?.shimDir ?? null;
@@ -1018,9 +1021,9 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 1,
       enabled: selections.moduleE.stopTestGate,
       installed: hooks.stopGuardInstalled,
-      summaryEn: "Stop hook verification & 3-retry stall release guard",
-      summaryZh: "Stop 钩子验证与 3 次重试防卡死放行守卫",
-      config: { enabled: selections.moduleE.stopTestGate },
+      summaryEn: `Stop hook verification & 3-retry stall release guard (verifyCmd=${cfg.stopGuard.verifyCmd || "off"})`,
+      summaryZh: `Stop 钩子验证与 3 次重试防卡死放行守卫 (验证命令=${cfg.stopGuard.verifyCmd || "关闭"})`,
+      config: { enabled: selections.moduleE.stopTestGate, verifyCmd: cfg.stopGuard.verifyCmd },
     },
     {
       id: "session-binding",
@@ -1369,6 +1372,9 @@ export function configureFeature(
           const b = parseBool(rawVal);
           if (b === null) errors.push(`Invalid boolean for ${k}`);
           else next.moduleE.stopTestGate = b;
+        } else if (k === "verifyCmd") {
+          // "auto" detects the project's test command; "" disables the gate; anything else runs as-is.
+          cfgPatch.stopGuard = { ...(cfgPatch.stopGuard ?? ctx.cfg.stopGuard), verifyCmd: String(rawVal).trim() };
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }

@@ -341,13 +341,15 @@ export function evaluateStopGate(payload, opts = {}) {
     }
   }
 
-  const verifyCmd = (
-    opts.verifyCmd ?? process.env.AGY_FIXPACK_VERIFY_CMD ?? process.env.AGY_NEXT_VERIFY_CMD ?? ""
-  ).trim();
   const cwd = String(payload?.cwd || process.cwd());
+  const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
+  // Before 2026-12 the gate only read AGY_FIXPACK_VERIFY_CMD, which nothing ever set, so it never fired (V1 SG-02).
+  const configured = (
+    opts.verifyCmd ?? process.env.AGY_FIXPACK_VERIFY_CMD ?? process.env.AGY_NEXT_VERIFY_CMD ?? readConfiguredVerifyCmd(stateDir)
+  ).trim();
+  const verifyCmd = configured === "auto" ? detectProjectVerifyCmd(cwd) : configured;
   if (!verifyCmd) return { decision: "allow" };
 
-  const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
   const conversationId = payload?.conversationId || payload?.conversation_id || null;
   const maxRetries = Math.max(1, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
   const strikeLimit = Math.max(1, opts.strikeLimit ?? DEFAULT_FAILURE_STRIKE_LIMIT);
@@ -425,6 +427,38 @@ export function evaluateStopGate(payload, opts = {}) {
       reason: `[agy-fixpack stop-test-gate (${nextRetries}/${maxRetries})] Verification command \`${verifyCmd}\` failed while workspace has uncommitted changes. Fix the failure before concluding:\n${stderr}`,
     };
   }
+}
+
+function readConfiguredVerifyCmd(stateDir) {
+  if (!stateDir) return "auto";
+  try {
+    const cfg = JSON.parse(readFileSync(join(resolvePluginDir(stateDir), "config.json"), "utf8"));
+    return typeof cfg?.stopGuard?.verifyCmd === "string" ? cfg.stopGuard.verifyCmd : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+/** Detect the project's own test command from the agent's cwd (no network, no installs). */
+export function detectProjectVerifyCmd(cwd) {
+  try {
+    const pkgPath = join(cwd, "package.json");
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      const test = pkg?.scripts?.test;
+      if (typeof test === "string" && test.trim() && !/no test specified/i.test(test)) {
+        if (existsSync(join(cwd, "bun.lock")) || existsSync(join(cwd, "bun.lockb"))) return "bun run test";
+        if (existsSync(join(cwd, "pnpm-lock.yaml"))) return "pnpm test";
+        if (existsSync(join(cwd, "yarn.lock"))) return "yarn test";
+        return "npm test --silent";
+      }
+    }
+    if (existsSync(join(cwd, "Cargo.toml"))) return "cargo test --quiet";
+    if (existsSync(join(cwd, "go.mod"))) return "go test ./...";
+    if (existsSync(join(cwd, "pyproject.toml")) || existsSync(join(cwd, "pytest.ini")) || existsSync(join(cwd, "setup.cfg"))) return "python -m pytest -q";
+    if (existsSync(join(cwd, "Makefile")) && /^test:/m.test(readFileSync(join(cwd, "Makefile"), "utf8"))) return "make test";
+  } catch {}
+  return "";
 }
 
 function isMainModule() {

@@ -251,17 +251,18 @@ export async function runDaemonTick(ctx: DaemonTickContext): Promise<DaemonTickS
   let boundAgyPanes = 0;
 
   for (const pane of agyPanes) {
-    let resolved: { session: string; path: string } | null = null;
+    let resolved: { session: string; path: string; cwd?: string | null } | null = null;
     if (ctx.resolveSession) {
       resolved = await ctx.resolveSession(pane).catch(() => null);
     } else {
       const fromHook = resolveAgyStoreFromHook(pane, { stateDir });
       if (fromHook) {
-        resolved = { session: fromHook.session, path: fromHook.path };
+        resolved = { session: fromHook.session, path: fromHook.path, cwd: fromHook.cwd ?? null };
       }
     }
     if (resolved) {
-      store.observePaneSession(pane.pane_id, resolved.session, resolved.path, pane.foreground_cwd ?? pane.cwd);
+      // agy's SessionStart cwd wins over the pane's launch directory (BD-02 / N3).
+      store.observePaneSession(pane.pane_id, resolved.session, resolved.path, resolved.cwd ?? store.getPane(pane.pane_id)?.cwd ?? pane.foreground_cwd ?? pane.cwd);
       boundAgyPanes += 1;
     } else if (store.getPane(pane.pane_id)?.transcriptPath) {
       boundAgyPanes += 1;
