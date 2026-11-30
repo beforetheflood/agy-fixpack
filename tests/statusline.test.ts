@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { AgyFixpackState } from "../src/core/state.ts";
 // @ts-expect-error zero-dep ESM statusline hook script
 import { formatQuotaSummary, formatStatusLine, stripAnsi, updateDailyStats } from "../src/hooks/agy-statusline.mjs";
 import {
@@ -145,23 +146,18 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
           statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showTps: true, showDailyStats: true, showQuota: true, showTier2Status: true },
         }),
       );
-      writeFileSync(
-        join(tmp, "agy-fixpack", "state.json"),
-        JSON.stringify({
-          panes: {
-            "pane-1": {
-              paneId: "pane-1",
-              sessionId: "conv-hud",
-              generation: 2,
-              keepalive: { currentIntervalSec: 195, downgradedTo120s: false, abortedByCold120s: false },
-              precompute: { phase: "ready" },
-            },
-          },
-        }),
-      );
+      // Produce state.json through the real daemon-side store (never a hand-written fixture: that is how N1 hid).
+      const store = new AgyFixpackState(tmp);
+      store.observePaneSession("pane-1", "conv-hud", join(tmp, "t1.jsonl"), tmp);
+      store.observePaneSession("pane-1", "conv-hud-gen2", join(tmp, "t2.jsonl"), tmp);
+      store.getPane("pane-1")!.generation = 2;
+      store.getPane("pane-1")!.keepalive.currentIntervalSec = 195;
+      store.setPrecompute("pane-1", { phase: "ready" });
+      store.recordDaemonHeartbeat(15_000);
+      store.save(true);
 
       const basePayload = {
-        conversation_id: "conv-hud",
+        conversation_id: "conv-hud-gen2",
         model: { display_name: "Gemini 4 Neon", effort: "high" },
         agent_state: "working",
         subagents: 1,
@@ -274,12 +270,12 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       expect(row1).toContain("\x1B[1m\x1B[96mGemini 4 Neon (high)\x1B[0m");
       // Row 2 must NOT be wrapped in dim+gray
       expect(row2.startsWith("\x1B[2m\x1B[90m")).toBe(false);
-      // Today value in brightWhite, active Gem pool label in cyan, traffic-light pcts (68% green, 32% yellow, 12% bold red), Tier2 in brightBlue + KA ready in green
+      // Today value in brightWhite, active Gem pool label in cyan, traffic-light pcts (68% green, 32% yellow, 12% bold red); no daemon heartbeat -> Tier2 offline (never a fake "KA ready")
       expect(row2).toContain("\x1B[97m17.1k tok\x1B[0m");
       expect(row2).toContain("\x1B[36mGem-5h\x1B[0m \x1B[32m68%\x1B[0m");
       expect(row2).toContain("\x1B[36mGem-wk\x1B[0m \x1B[33m32%\x1B[0m");
       expect(row2).toContain("\x1B[37m3P-wk\x1B[0m \x1B[1m\x1B[31m12%\x1B[0m");
-      expect(row2).toContain("\x1B[94mTier2:\x1B[0m \x1B[32mKA ready\x1B[0m");
+      expect(row2).toContain("\x1B[94mTier2:\x1B[0m \x1B[90moffline\x1B[0m");
 
       // Truncated wide line (e.g. 110 cols) still preserves ANSI colors and closes cleanly with reset
       const truncated = formatStatusLine({ ...payload, terminal_width: 110 }, { stateDir: tmp, noColor: false });
@@ -291,7 +287,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       // NO_COLOR strips all ANSI
       const plain = formatStatusLine(payload, { stateDir: tmp, noColor: true });
       expect(plain).not.toContain("\x1B[");
-      expect(plain).toContain("Today 17.1k tok · Quota Gem-5h 68% (1h39m) · Gem-wk 32% (3d23h) · 3P-5h 100% · 3P-wk 12% (1d) · Tier2: KA ready");
+      expect(plain).toContain("Today 17.1k tok · Quota Gem-5h 68% (1h39m) · Gem-wk 32% (3d23h) · 3P-5h 100% · 3P-wk 12% (1d) · Tier2: offline");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -368,6 +364,38 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       // 5. Corrupt settings.json throws instead of clobbering
       writeFileSync(settingsPath, "{ broken", "utf8");
       expect(() => installAgyFixpackStatusLine({ home, stateDir })).toThrow(/Refusing to modify unparseable/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Tier-2 badge reflects real daemon liveness and pane ownership (N1/#4)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-t2-"));
+    try {
+      mkdirSync(join(tmp, "agy-fixpack"), { recursive: true });
+      writeFileSync(join(tmp, "agy-fixpack", "config.json"), JSON.stringify({ keepalive: { enabled: true }, statusline: { preset: "full", showTier2Status: true } }));
+      const payload = { conversation_id: "conv-x", model: { display_name: "M" }, terminal_width: 160, context_window: { context_window_size: 1_000_000, total_input_tokens: 1000 } };
+      const line = () => stripAnsi(formatStatusLine(payload, { stateDir: tmp, noColor: true }));
+      // no daemon at all
+      expect(line()).toContain("Tier2: offline");
+      expect(line()).not.toContain("KA ready");
+      // live daemon, but it does not manage this conversation
+      const store = new AgyFixpackState(tmp);
+      store.observePaneSession("other", "conv-other", join(tmp, "o.jsonl"), tmp);
+      store.recordDaemonHeartbeat(15_000);
+      store.save(true);
+      expect(line()).toContain("Tier2: not managing this pane");
+      // live daemon managing this conversation, KA downgraded to 120s
+      store.observePaneSession("mine", "conv-x", join(tmp, "x.jsonl"), tmp);
+      store.getPane("mine")!.keepalive.downgradedTo120s = true;
+      store.recordDaemonHeartbeat(15_000);
+      store.save(true);
+      expect(line()).toContain("Gen #1");
+      expect(line()).toContain("KA 120s");
+      // stale heartbeat -> offline even though panes exist
+      store.recordDaemonHeartbeat(15_000, Date.now() - 10 * 60_000);
+      store.save(true);
+      expect(line()).toContain("Tier2: offline");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

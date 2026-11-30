@@ -532,21 +532,36 @@ function loadFixpackRuntimeContext(stateDir, payload) {
   const preset = slCfg.preset === "compact" || slCfg.preset === "full" ? slCfg.preset : "balanced";
   const contextCap = clampCap(typeof cfg.contextCap === "number" ? cfg.contextCap : CONTEXT_CAP_DEFAULT);
 
-  // Look up live Tier-2 pane runtime by conversationId or herdr pane env
+  // Tier-2 liveness: the daemon writes a heartbeat into state.json after every tick.
+  const hb = st.daemon && typeof st.daemon === "object" ? st.daemon : null;
+  const nowMs = Date.now();
+  let daemonAlive = false;
+  if (hb && typeof hb.pid === "number" && typeof hb.heartbeatAtMs === "number") {
+    const interval = typeof hb.intervalMs === "number" && hb.intervalMs > 0 ? hb.intervalMs : 15_000;
+    const fresh = nowMs - hb.heartbeatAtMs <= Math.max(3 * interval, 60_000);
+    let pidAlive = false;
+    try { process.kill(hb.pid, 0); pidAlive = true; } catch (e) { pidAlive = e && e.code === "EPERM"; }
+    daemonAlive = fresh && pidAlive;
+  }
+
+  // Look up this pane's runtime by herdr pane env, then by conversation id (persisted sessionId / segment history).
   let paneRuntime = null;
-  const convId = payload?.conversation_id || payload?.conversationId || null;
+  const convId = payload?.conversation_id || payload?.conversationId || payload?.session_id || payload?.sessionId || null;
   const envPaneId = process.env.HC_TERMINAL_ID || process.env.HERDR_PANE_ID || process.env.HERDR_TERMINAL_ID || null;
   const panesObj = st.panes && typeof st.panes === "object" ? st.panes : {};
   if (envPaneId && panesObj[envPaneId]) {
     paneRuntime = panesObj[envPaneId];
   } else if (convId) {
     for (const p of Object.values(panesObj)) {
-      if (p && typeof p === "object" && p.sessionId === convId) {
+      if (!p || typeof p !== "object") continue;
+      const segIds = Array.isArray(p.segments) ? p.segments.map((s) => s && s.sessionId) : [];
+      if (p.sessionId === convId || segIds.includes(convId)) {
         paneRuntime = p;
         break;
       }
     }
   }
+  const tier2Configured = Boolean(cfg.keepalive?.enabled) || cfg.autoCompact !== false && Boolean(st.panes && Object.keys(panesObj).length > 0) || Boolean(hb);
 
   return {
     contextCap,
@@ -560,7 +575,9 @@ function loadFixpackRuntimeContext(stateDir, payload) {
       showTier2Status: slCfg.showTier2Status !== false,
     },
     keepaliveEnabled: Boolean(cfg.keepalive?.enabled),
-    paneRuntime,
+    paneRuntime: daemonAlive ? paneRuntime : null,
+    daemonAlive,
+    tier2Configured,
   };
 }
 
@@ -599,10 +616,12 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
   const pr = runtimeCtx.paneRuntime;
   const style = (text, color) => (colorize ? `${color}${text}${ANSI.reset}` : text);
   if (!pr) {
-    if (!runtimeCtx.keepaliveEnabled) return "";
-    return compact
-      ? style("T2:KA", ANSI.brightBlue)
-      : `${style("Tier2:", ANSI.brightBlue)} ${style("KA ready", ANSI.green)}`;
+    if (!runtimeCtx.tier2Configured) return "";
+    if (!runtimeCtx.daemonAlive) {
+      return compact ? style("T2:off", ANSI.gray) : `${style("Tier2:", ANSI.brightBlue)} ${style("offline", ANSI.gray)}`;
+    }
+    // Daemon is running but does not manage this pane (e.g. agy started without the Tier-2 wrapper).
+    return compact ? style("T2:-", ANSI.yellow) : `${style("Tier2:", ANSI.brightBlue)} ${style("not managing this pane", ANSI.yellow)}`;
   }
   const pieces = [];
   const gen = typeof pr.generation === "number" && pr.generation >= 1 ? pr.generation : 1;
@@ -616,8 +635,10 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
       pieces.push(style("KA 120s", ANSI.yellow));
     } else if (typeof ka.currentIntervalSec === "number" && ka.currentIntervalSec > 0) {
       pieces.push(style(`KA ${ka.currentIntervalSec}s`, ANSI.green));
-    } else if (runtimeCtx.keepaliveEnabled) {
+    } else if (ka.enabled !== false && (ka.enabled === true || runtimeCtx.keepaliveEnabled)) {
       pieces.push(style("KA on", ANSI.green));
+    } else {
+      pieces.push(style("KA off", ANSI.gray));
     }
   }
   if (pr.precompute?.phase === "ready" && !compact) {

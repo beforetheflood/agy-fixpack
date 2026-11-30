@@ -460,6 +460,8 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
             logDirs: opts.logDirs,
           });
           logSummary(summary);
+          store.recordDaemonHeartbeat(opts.intervalMs);
+          store.save();
         } catch (err) {
           console.error(
             tr(
@@ -480,6 +482,10 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
+      try {
+        store.clearDaemonHeartbeat();
+        store.save(true);
+      } catch {}
       if (!opts.json) {
         console.log(
           tr(

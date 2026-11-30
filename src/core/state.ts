@@ -54,8 +54,30 @@ interface PersistedState {
       keepalivePrevPromptTokensBeforePing?: number | null;
       keepaliveLastNonKeepaliveStepIndex?: number | null;
       lastCompactedAtMs: number | null;
+      /** Read-only status view consumed by the statusLine hook (never read back by the daemon). */
+      sessionId?: string | null;
+      cwd?: string | null;
+      keepalive?: {
+        enabled: boolean;
+        currentIntervalSec: number | null;
+        downgradedTo120s: boolean;
+        abortedByCold120s: boolean;
+        pingsInCurrentIdle: number;
+        lastPingAtMs: number | null;
+      };
+      precompute?: { phase: string; error: string | null };
+      compacting?: boolean;
+      lastError?: string | null;
     }
   >;
+  /** Daemon liveness heartbeat (absent or stale = Tier 2 offline). */
+  daemon?: DaemonHeartbeat | null;
+}
+
+export interface DaemonHeartbeat {
+  pid: number;
+  heartbeatAtMs: number;
+  intervalMs: number;
 }
 
 export interface SafetyPaneSample {
@@ -268,6 +290,7 @@ export class AgyFixpackState {
   private config: AgyFixpackConfig;
   private panes = new Map<string, AgyFixpackPaneRuntime>();
   private precomputed = new Map<string, PrecomputedHandoff>();
+  private daemonHeartbeat: DaemonHeartbeat | null = null;
   private alerts = new Map<string, SafetyAlert[]>();
   /** Per-instance in-flight precompute promises (avoids module-global cross-server leakage). */
   readonly inFlightPrecomputes = new Map<string, Promise<PrecomputedHandoff | null>>();
@@ -439,6 +462,19 @@ export class AgyFixpackState {
           keepalivePrevPromptTokensBeforePing: rt.keepalive.prevPromptTokensBeforePing,
           keepaliveLastNonKeepaliveStepIndex: rt.keepalive.lastNonKeepaliveStepIndex,
           lastCompactedAtMs: rt.lastCompactedAtMs,
+          sessionId: rt.sessionId,
+          cwd: rt.cwd,
+          keepalive: {
+            enabled: rt.keepalive.enabledOverride ?? this.config.keepalive.enabled,
+            currentIntervalSec: rt.keepalive.currentIntervalSec,
+            downgradedTo120s: rt.keepalive.downgradedTo120s,
+            abortedByCold120s: rt.keepalive.abortedByCold120s,
+            pingsInCurrentIdle: rt.keepalive.pingsInCurrentIdle,
+            lastPingAtMs: rt.keepalive.lastPingAtMs,
+          },
+          precompute: { phase: rt.precompute.phase, error: rt.precompute.error ?? null },
+          compacting: rt.compacting,
+          lastError: rt.lastError,
         };
       }
       const safetyOffsetsObj: Record<string, SafetyLogOffsetState> = {};
@@ -457,6 +493,7 @@ export class AgyFixpackState {
         safetyLogOffsets: safetyOffsetsObj,
         alerts: alertsObj,
         panes: panesObj,
+        daemon: this.daemonHeartbeat,
       };
       writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
       renameSync(tmp, this.stateFile);
@@ -464,6 +501,17 @@ export class AgyFixpackState {
     } catch {
       try { rmSync(tmp, { force: true }); } catch {}
     }
+  }
+
+  /** Called by the daemon after every tick so the statusLine can tell whether Tier 2 is really running. */
+  recordDaemonHeartbeat(intervalMs: number, nowMs: number = Date.now()): void {
+    this.daemonHeartbeat = { pid: process.pid, heartbeatAtMs: nowMs, intervalMs };
+    this.dirty = true;
+  }
+
+  clearDaemonHeartbeat(): void {
+    this.daemonHeartbeat = null;
+    this.dirty = true;
   }
 
   markDirty(): void {
