@@ -65,6 +65,8 @@ export type FeatureId = (typeof FEATURE_IDS)[number];
 export interface ExtendedManifest extends InstalledManifest {
   sessionBindingEnabled?: boolean;
   outputCapBytes?: number;
+  /** agy config files that did not exist before the first install (removed again on uninstall if left empty). */
+  createdFiles?: string[];
 }
 
 export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelections> = {
@@ -337,6 +339,11 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
 
   try {
     const prev = readInstalledManifest(stateDir);
+    // Remember which agy files did not exist before our FIRST install so uninstall can remove them again
+    // instead of leaving an empty `{}` behind (UN-01 byte-level restore).
+    const createdFiles = prev
+      ? ((prev as ExtendedManifest).createdFiles ?? [])
+      : [agyHooksFilePath(home), agySettingsFilePath(home)].filter((f) => !existsSync(f));
     const baseCfg = store.getConfig();
     const cfgPatch = opts.configPatch ?? {};
     const currentCfg: AgyFixpackConfig = {
@@ -507,6 +514,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       externalIntegrations,
       sessionBindingEnabled: sessionBinding,
       outputCapBytes,
+      createdFiles,
     };
 
     writeAtomic(manifestFilePath(stateDir), JSON.stringify(manifest, null, 2) + "\n");
@@ -759,6 +767,13 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
       home,
       shimDir: opts.shimDir ?? manifest?.shimDir ?? undefined,
     });
+
+    // Files that only exist because we created them are removed when nothing but `{}` is left.
+    for (const f of (manifest as ExtendedManifest | null)?.createdFiles ?? []) {
+      try {
+        if (existsSync(f) && readFileSync(f, "utf8").replace(/^\uFEFF/, "").trim().replace(/\s+/g, "") === "{}") rmSync(f, { force: true });
+      } catch {}
+    }
 
     // Always clear stale raw backups after full uninstall so a later install snapshots the fresh current file bytes/EOL
     clearAllRawBackups(stateDir);
