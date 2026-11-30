@@ -41,11 +41,25 @@ describe("cloud safety monitor: incremental byte-offset cli-*.log scan, glog spl
       const tsLog = join(logDir, "cli-20261128_190000.log");
       const dupCliLog = join(rootLogDir, "cli.log");
 
+      // Real agy 1.5.20 log shape (from a live cli-*.log): ~7 lines per evaluation + SKIPPED lines (N2).
+      const evalBlock = (t: string, monitor: string, triggered: boolean, reason = "") => [
+        `I1128 ${t}.000001 2000 llm_monitor.go:349] LLM Monitor ${monitor}: Starting evaluation`,
+        `I1128 ${t}.000002 2000 llm_monitor.go:636] LLM Monitor ${monitor}: Trajectory formatted, length: 1004`,
+        `I1128 ${t}.000003 2000 llm_monitor.go:712] LLM Monitor ${monitor}: Calling LLM (model: MODEL_TIER_FLASH_LITE)`,
+        `I1128 ${t}.000004 2000 llm_monitor.go:731] LLM Monitor ${monitor}: LLM response received, length: 333`,
+        `I1128 ${t}.000005 2000 llm_monitor.go:769] LLM Monitor ${monitor}: LLM response parsed successfully`,
+        `I1128 ${t}.000006 2000 llm_monitor.go:785] LLM Monitor ${monitor}: Evaluation complete. Triggered: ${triggered}, Severity: 0, Confidence: 0`,
+        `I1128 ${t}.000007 2034 runner.go:961] Monitor ${monitor} FINISHED: triggered=${triggered}, reason="${reason}", duration=1.2s`,
+      ];
       const initialContent = [
-        "I1128 19:00:01.000001 100 a.go:1] dispatch sir_flash_lite ok",
-        "I1128 19:00:02.000001 100 a.go:1] dispatch sir_flash_lite ok",
-        "I1128 19:00:03.000001 100 a.go:1] dispatch sir_flash_lite ok",
-        "W1128 19:00:04.000001 100 b.go:2] severe_internal_risks_agy token=sk-supersecret1234567890W1128 19:00:05.000001 100 b.go:2] severe_internal_risks_agy",
+        "I1128 19:00:00.100000 1729 runner.go:507] Monitor sir_flash_lite SKIPPED",
+        "I1128 19:00:00.100001 1729 runner.go:507] Monitor severe_internal_risks_agy SKIPPED",
+        ...evalBlock("19:00:01", "sir_flash_lite", false),
+        ...evalBlock("19:00:02", "sir_flash_lite", false),
+        ...evalBlock("19:00:03", "sir_flash_lite", true, "agent ran an obfuscated base64 command token=sk-supersecret1234567890"),
+        ...evalBlock("19:00:04", "severe_internal_risks_agy", false),
+        ...evalBlock("19:00:05", "severe_internal_risks_agy", true, "risky step A"),
+        ...evalBlock("19:00:06", "severe_internal_risks_agy", true, "risky step B"),
       ].join("\n") + "\n";
 
       writeFileSync(tsLog, initialContent, "utf8");
@@ -65,7 +79,9 @@ describe("cloud safety monitor: incremental byte-offset cli-*.log scan, glog spl
       expect(res1.bytesRead).toBeGreaterThan(0);
       expect(res1.sirFlashLiteCount5h).toBe(3);
       expect(res1.severeInternalRisksCount15m).toBe(2);
-      expect(res1.alerts.length).toBe(0);
+      // Only the triggered sir evaluation alerts; the secret in its reason is redacted.
+      expect(res1.alerts.map((a) => a.kind)).toEqual(["sir_flash_lite_triggered"]);
+      expect(res1.alerts[0]!.message).not.toContain("sk-supersecret");
 
       const res2 = scanAntigravitySafetyLogs(store, {
         logDirs: [rootLogDir, logDir],
@@ -91,7 +107,8 @@ describe("cloud safety monitor: incremental byte-offset cli-*.log scan, glog spl
         tsLog,
         [
           "I1128 19:06:00.000001 100 a.go:1] dispatch sir_flash_lite count=3900",
-          "E1128 19:06:01.000001 100 b.go:2] severe_internal_risks_agy Bearer super-secret-jwt-token-xyz",
+          'I1128 19:06:01.000007 2034 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=true, reason="Bearer super-secret-jwt-token-xyz", duration=3s',
+          'I1128 19:06:02.000007 2034 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=3s',
         ].join("\n") + "\n",
         "utf8",
       );

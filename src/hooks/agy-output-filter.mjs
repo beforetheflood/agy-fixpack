@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFil
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  buildFilteredCommandLine,
   compressCliOutput,
   encodeBase64UrlCommand,
   MAX_FILTERED_OUTPUT_BYTES,
@@ -143,10 +144,9 @@ export function evaluatePreToolOutputFilter(payload, opts = {}) {
 
   const filterScript = opts.filterScriptPath ?? join(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
   const capBytes = opts.capBytes ?? MAX_BYTES;
-  const encoded = encodeBase64UrlCommand(command);
-  const baseRewritten = `node ${quoteFilterPath(filterScript)} --cap-bytes ${capBytes} --b64 ${encoded}`;
-  // On Windows, agy's PowerShell host flattens non-zero native exit codes to 1 unless `exit $LASTEXITCODE` is explicit.
-  const rewritten = process.platform === "win32" ? `${baseRewritten}; exit $LASTEXITCODE` : baseRewritten;
+  // Plain-text wrapper: encoded payloads are flagged by agy's cloud safety monitor as obfuscation (real log finding).
+  // On Windows, `exit $LASTEXITCODE` keeps the native exit code (agy's PowerShell host otherwise flattens it to 1).
+  const rewritten = buildFilteredCommandLine(command, filterScript, capBytes);
 
   return {
     decision,

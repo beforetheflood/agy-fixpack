@@ -824,8 +824,15 @@ export function buildSessionContext({
   return lines.join("\n");
 }
 
+let _gateUnwrap = null;
+import("./agy-auto-approve.mjs").then((m) => { _gateUnwrap = m.unwrapOutputFilter; }).catch(() => {});
+
 function unwrapCommandIfFiltered(cmd, cwd = process.cwd()) {
   if (typeof cmd !== "string") return cmd;
+  if (_gateUnwrap) {
+    const plain = _gateUnwrap(cmd);
+    if (plain !== cmd) return plain;
+  }
   const m = cmd.match(
     /^\s*(?:node|node\.exe)\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+[^\n]*--b64\s+["']?(b:[A-Za-z0-9_-]+)["']?(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
   );

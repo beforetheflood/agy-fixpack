@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { decodeBase64UrlCommand } from "./cli-filter.mjs";
 import { makePathCtx } from "./approve/paths.mjs";
+import { parseShell } from "./approve/shell-parse.mjs";
 import { classifyToolCall, READ_TOOLS, META_SAFE_TOOLS } from "./approve/tools.mjs";
 
 let _judgeModulePromise = null;
@@ -48,8 +49,34 @@ export function resolvePluginDir(stateDir) {
 }
 
 /** Unwrap the output-filter rewrite `node '<our cli-filter.mjs>' --cap-bytes N --b64 b:...` back to the real command. */
+function isOwnFilterScript(script, platform) {
+  let real = script;
+  try { real = realpathSync(script); } catch { return false; }
+  return platform === "win32" ? real.toLowerCase() === OWN_CLI_FILTER.toLowerCase() : real === OWN_CLI_FILTER;
+}
+
 export function unwrapOutputFilter(command, platform = process.platform) {
   if (typeof command !== "string") return command;
+  // Plain POSIX form: node '<cli-filter.mjs>' --cap-bytes N --cmd '<command>'
+  if (/cli-filter\.mjs/.test(command) && /--cmd(?:-env)?\s/.test(command)) {
+    const parsed = parseShell(command, platform === "win32" ? "pwsh" : "posix");
+    if (parsed.ok) {
+      const sts = parsed.statements;
+      const find = (s) => s.words.length >= 6 && /^node(?:\.exe)?$/i.test(s.words[0].text) && /cli-filter\.mjs$/i.test(s.words[1].text) && s.words[2].text === "--cap-bytes" && /^\d+$/.test(s.words[3].text);
+      if (platform !== "win32" && sts.length === 1 && find(sts[0]) && sts[0].words[4].text === "--cmd" && sts[0].words.length === 6 && sts[0].redirects.length === 0) {
+        if (isOwnFilterScript(sts[0].words[1].text, platform)) return sts[0].words[5].text;
+        return command;
+      }
+      // Windows form: $env:AGY_FIXPACK_FILTER_CMD='<command>'; node "<cli-filter.mjs>" --cap-bytes N --cmd-env AGY_FIXPACK_FILTER_CMD; exit $LASTEXITCODE
+      if (platform === "win32" && sts.length === 3 && find(sts[1]) && sts[1].words[4].text === "--cmd-env" && sts[1].words[5].text === "AGY_FIXPACK_FILTER_CMD") {
+        const m = /^\$env:AGY_FIXPACK_FILTER_CMD=([\s\S]*)$/i.exec(sts[0].words.map((w) => w.text).join(" "));
+        const exitOk = sts[2].words.map((w) => w.text).join(" ").toLowerCase() === "exit $lastexitcode";
+        if (m && exitOk && sts[0].words.length === 1 && isOwnFilterScript(sts[1].words[1].text, platform)) return m[1];
+        return command;
+      }
+    }
+    return command;
+  }
   const m = command.match(/^\s*(?:node|node\.exe|&\s*node(?:\.exe)?|&\s*"[^"]*node(?:\.exe)?")\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+--cap-bytes\s+\d+\s+--b64\s+(b:[A-Za-z0-9_-]+)(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i);
   if (!m) return command;
   const script = m[1].replace(/^(['"])(.*)\1$/, "$2");

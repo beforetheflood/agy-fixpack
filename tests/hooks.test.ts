@@ -239,7 +239,9 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(wrapped.decision).toBe("allow");
     expect(wrapped.overwrite?.CommandLine).toContain("cli-filter.mjs");
     expect(wrapped.overwrite?.CommandLine).toContain("--cap-bytes 7900");
-    expect(wrapped.overwrite?.CommandLine).toContain(`--b64 ${encodeBase64UrlCommand("bun test")}`);
+    // Plain-text wrapper (never base64: agy's safety monitor flags encoded commands as obfuscation)
+    expect(wrapped.overwrite?.CommandLine).not.toContain("--b64");
+    expect(wrapped.overwrite?.CommandLine).toContain(process.platform === "win32" ? "AGY_FIXPACK_FILTER_CMD='bun test'" : "--cmd 'bun test'");
     if (process.platform === "win32") {
       expect(wrapped.overwrite?.CommandLine).toMatch(/;\s*exit \$LASTEXITCODE$/);
     }

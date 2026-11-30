@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 // Zero-dependency bounded CLI output filter for agy-fixpack.
-// Invoked transparently via PreToolUse `overwrite` with base64url-encoded commands (`--b64 b:...`),
+// Invoked transparently via PreToolUse `overwrite` with the original command in plain text (`--cmd` / `--cmd-env`;
+// legacy `--b64` is still accepted). Never encode: agy's cloud safety monitor flags encoded commands as obfuscation.
 // preserving exact exit codes while capping output <= 7,900 B (<= 8,800 B with host banner).
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -208,10 +211,44 @@ function buildPowerShellCommand(command) {
   ].join("\n");
 }
 
+/** Plain, human-readable wrapper (no base64: agy's own safety monitor flags encoded commands as obfuscation). */
+export const FILTER_CMD_ENV = "AGY_FIXPACK_FILTER_CMD";
+
+function quotePosix(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+function quotePwshSingle(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+export function buildFilteredCommandLine(command, filterScriptPath, capBytes, platform = process.platform) {
+  if (platform === "win32") {
+    // PowerShell 5.1 mangles embedded double quotes in native-command arguments, so the command travels in an env var.
+    return `$env:${FILTER_CMD_ENV}=${quotePwshSingle(command)}; node "${String(filterScriptPath).replace(/"/g, "")}" --cap-bytes ${capBytes} --cmd-env ${FILTER_CMD_ENV}; exit $LASTEXITCODE`;
+  }
+  return `node ${quotePosix(filterScriptPath)} --cap-bytes ${capBytes} --cmd ${quotePosix(command)}`;
+}
+
+function resolveInnerShell() {
+  if (process.platform === "win32") {
+    // Prefer PowerShell 7 when present (supports `&&`/`||`), else Windows PowerShell 5.1.
+    for (const dir of String(process.env.PATH || "").split(";")) {
+      if (dir && existsSync(join(dir, "pwsh.exe"))) return "pwsh.exe";
+    }
+    return "powershell.exe";
+  }
+  // Match the user's shell like agy does; bash-isms break under /bin/sh (dash on Debian/Ubuntu).
+  const sh = process.env.SHELL || "";
+  if (/\/(?:bash|zsh|ksh|sh|dash)$/.test(sh) && existsSync(sh)) return sh;
+  for (const cand of ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"]) if (existsSync(cand)) return cand;
+  return "/bin/sh";
+}
+
 function runWrappedCommand(command, capBytes) {
   return new Promise((resolvePromise) => {
     const isWin = process.platform === "win32";
-    const shell = isWin ? "powershell.exe" : "/bin/sh";
+    const shell = resolveInnerShell();
     const shellArgs = isWin
       ? ["-NoProfile", "-NonInteractive", "-Command", buildPowerShellCommand(command)]
       : ["-c", command];
@@ -273,12 +310,15 @@ function isMainModule() {
 
 if (isMainModule()) {
   const b64 = parseArg("--b64");
+  const plain = parseArg("--cmd");
+  const envName = parseArg("--cmd-env");
   const cap = Number(parseArg("--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES))) || MAX_FILTERED_OUTPUT_BYTES;
-  if (!b64) {
-    process.stderr.write("[agy-fixpack cli-filter] missing --b64 command payload\n");
+  const command = plain !== null ? plain : envName ? process.env[envName] : b64 ? decodeBase64UrlCommand(b64) : null;
+  if (!command) {
+    process.stderr.write("[agy-fixpack cli-filter] missing --cmd / --cmd-env command\n");
     process.exit(2);
   }
-  const command = decodeBase64UrlCommand(b64);
+  if (envName) delete process.env[envName];
   const exitCode = await runWrappedCommand(command, cap);
   process.exit(exitCode);
 }

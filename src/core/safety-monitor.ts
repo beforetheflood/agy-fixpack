@@ -9,9 +9,11 @@ const RATE_LIMIT_RE = /(?:HTTP\s*429|RESOURCE_EXHAUSTED|rate[\s_-]?limit|quota e
 const RATE_LIMIT_WINDOW_MS = 180_000;
 const SAFETY_TAIL_BYTES = 64 * 1024;
 
-const SIR_FLASH_LITE_RE = /\bsir_flash_lite\b/i;
+// Real agy logs print ~7 lines per monitor evaluation (Starting / Trajectory / Calling LLM / response / parsed /
+// Evaluation complete / FINISHED) plus `SKIPPED` lines for monitors that did not run. Count each evaluation exactly
+// once via its FINISHED line, and treat only `triggered=true` as a risk signal (N2).
+const MONITOR_FINISHED_RE = /\bMonitor\s+(sir_flash_lite|severe_internal_risks_agy)\s+FINISHED:\s*triggered=(true|false)(?:,\s*reason="([^"]*)")?/i;
 const SIR_COUNT_HINT_RE = /\bsir_flash_lite\b[^\n]{0,120}?(?:count|calls|requests|used)\s*[:=]\s*(\d+)/i;
-const SEVERE_INTERNAL_RISKS_RE = /\bsevere_internal_risks_agy\b/i;
 const GLOG_SPLIT_RE = /(?=[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s)/;
 const GLOG_TIME_RE = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d+)/;
 
@@ -233,6 +235,8 @@ export function scanAntigravitySafetyLogs(
   let newSirMatches = 0;
   let maxSirCountHint = 0;
   let newSevereMatches = 0;
+  let newSirTriggered = 0;
+  let latestSirTriggerReason = "";
   let latestSevereSnippet = "";
   let latestSevereFile = "";
 
@@ -254,28 +258,30 @@ export function scanAntigravitySafetyLogs(
 
       const lines = splitGlogLines(delta.text);
       for (const line of lines) {
-        if (SIR_FLASH_LITE_RE.test(line)) {
-          const ts = parseLogLineTimestampMs(line, nowMs);
+        const hintMatch = SIR_COUNT_HINT_RE.exec(line);
+        if (hintMatch?.[1]) {
+          const parsedCount = Number(hintMatch[1]);
+          if (Number.isFinite(parsedCount) && parsedCount > maxSirCountHint) maxSirCountHint = parsedCount;
+        }
+        const fin = MONITOR_FINISHED_RE.exec(line);
+        if (!fin) continue;
+        const monitor = fin[1]!.toLowerCase();
+        const triggered = fin[2]!.toLowerCase() === "true";
+        const ts = parseLogLineTimestampMs(line, nowMs);
+        if (monitor === "sir_flash_lite") {
           if (nowMs - ts <= SIR_WINDOW_MS) {
             cloud.sirFlashLiteTimestamps.push(ts);
             newSirMatches += 1;
           }
-          const hintMatch = SIR_COUNT_HINT_RE.exec(line);
-          if (hintMatch?.[1]) {
-            const parsedCount = Number(hintMatch[1]);
-            if (Number.isFinite(parsedCount) && parsedCount > maxSirCountHint) {
-              maxSirCountHint = parsedCount;
-            }
+          if (triggered) {
+            newSirTriggered += 1;
+            latestSirTriggerReason = redactLogSecrets(fin[3] ?? line).slice(0, 220);
           }
-        }
-        if (SEVERE_INTERNAL_RISKS_RE.test(line)) {
-          const ts = parseLogLineTimestampMs(line, nowMs);
-          if (nowMs - ts <= SEVERE_RISK_WINDOW_MS) {
-            cloud.severeInternalRisksTimestamps.push(ts);
-            newSevereMatches += 1;
-            latestSevereSnippet = redactLogSecrets(line).slice(0, 180);
-            latestSevereFile = basename(filePath);
-          }
+        } else if (triggered && nowMs - ts <= SEVERE_RISK_WINDOW_MS) {
+          cloud.severeInternalRisksTimestamps.push(ts);
+          newSevereMatches += 1;
+          latestSevereSnippet = redactLogSecrets(fin[3] ?? line).slice(0, 180);
+          latestSevereFile = basename(filePath);
         }
       }
     } else if (!prev) {
@@ -314,6 +320,20 @@ export function scanAntigravitySafetyLogs(
       detectedAt: new Date(nowMs).toISOString(),
     };
     cloud.lastSirAlertAtMs = nowMs;
+    store.addAlert(alert);
+    alerts.push(alert);
+  }
+
+  if (newSirTriggered > 0 && (cloud.lastSirTriggerAlertAtMs == null || nowMs - cloud.lastSirTriggerAlertAtMs >= alertCooldownMs)) {
+    const alert: SafetyAlert = {
+      id: `sir-triggered-${nowMs}`,
+      paneId: "__global__",
+      kind: "sir_flash_lite_triggered",
+      severity: "warn",
+      message: `Antigravity's sir_flash_lite monitor flagged ${newSirTriggered} agent step(s): ${latestSirTriggerReason || "see cli log"}`,
+      detectedAt: new Date(nowMs).toISOString(),
+    };
+    cloud.lastSirTriggerAlertAtMs = nowMs;
     store.addAlert(alert);
     alerts.push(alert);
   }
