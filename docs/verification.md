@@ -1,5 +1,7 @@
 # Cross-Platform & Harness Verification Report
 
+> **Historical (pre-2026-12).** Real-world use in 2026-11 showed that most results below came from mocked hooks and synthetic payloads and did not hold against the real `agy` CLI. The 2026-12 rework is being re-verified end-to-end against real `agy`; treat this page as background only until it is replaced.
+
 This report summarizes the verified test suites, cross-OS checks, live `agy` hook checks, responsive `statusLine` HUD checks, and Tier 2 headless/interactive runtime verification for `agy-fixpack`. All tests ran in isolated temporary directories without modifying user configuration files (`~/.gemini/config/` or `~/.gemini/antigravity-cli/settings.json`).
 
 ---

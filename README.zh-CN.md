@@ -19,7 +19,7 @@
 > - **零二进制修改、零覆盖用户配置**：全部基于 Antigravity 官方扩展点与可选外层包装实现；绝不覆盖你原有的 Hook、`AGENTS.md`、`settings.json`，绝不波及 `claude`、`codex`、`opencode`、`pi` 或普通终端，且支持 `agy-fixpack uninstall` 一键无损还原。
 > - **命令行与交互习惯完全一致**：继续在你习惯的任何终端、IDE 内置终端或 `herdr` 中使用完全相同的 `agy` 参数、斜杠命令、快捷键与退出码，无需改变任何工作流。
 
-**一句话概览** — **Tier 1** 基于官方原生能力零守护进程运行（支持分模型池配额的响应式底部状态栏、7.9 KB 输出压缩、L0–L3 白名单逐级上抛权限门禁 + 可选两阶段推理盲/输出盲 LLM 裁判、带 1 行进度播报的隔离规则、防死循环收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`100k–450k` 可调 4 层压缩、闭环缓存保活、持久化云端安全哨兵、无头 `-p` 自动压缩接力，以及已在 `herdr` 内复用绝不套娃）。
+**一句话概览** — **Tier 1** 基于官方原生能力零守护进程运行（支持分模型池配额的响应式底部状态栏、7.9 KB 输出压缩、L0–L3 白名单逐级上抛权限门禁 + 可选两阶段推理盲/输出盲 LLM 裁判、带 1 行进度播报的隔离规则、防死循环收尾护栏、`doctor` 体检）；**Tier 2** 提供 100% 兼容原生命令行的外部运行时（`30k–450k` 可调 4 层压缩、闭环缓存保活、持久化云端安全哨兵、无头 `-p` 自动压缩接力，以及已在 `herdr` 内复用绝不套娃）。
 
 <p align="center">
   <img src="docs/assets/setup-tui-zh.gif" alt="agy-fixpack 交互式 setup 配置面板演示" width="820" />
@@ -31,7 +31,7 @@
 
 | 原生 `agy` 常见痛点 | `agy-fixpack` 的解法 |
 | :--- | :--- |
-| **自动压缩触发过晚且不可调**（~506k 才触发；手动 `/compact` 偶发失效） | **自定义 `100k–450k` 上下文上限**（默认 `400k`），提前后台预计算并用四层交接无损换代（`git` 状态、命令与报错、7 段结构化摘要、20k 用户原话尾段、原日志索引）。 |
+| **自动压缩触发过晚且不可调**（~506k 才触发；手动 `/compact` 偶发失效） | **自定义 `30k–450k` 上下文上限**（默认 `400k`），提前后台预计算并用四层交接无损换代（`git` 状态、命令与报错、7 段结构化摘要、20k 用户原话尾段、原日志索引）。 |
 | **超过 10 KB 的测试/构建日志会落盘**，额外浪费轮次 | **透明 7.9 KB 输出精简** 自动提取报错上下文、折叠进度条噪声、严格保留退出码，且启动时 **零额外工具 Schema 开销**。 |
 | **权限二选一困境**（裸跑 `--dangerously-skip-permissions` 太危险，手动确认太频繁） | **L0–L3 白名单逐级上抛门禁** 硬性拦截灾难级凭据/SSRF/破坏性操作（L0），自动放行安全读写与测试白名单（L1），可选用推理盲/输出盲 LLM 裁判补充放行灰区（L2），其余统一落入可配 L3 兜底（`ask` 人工确认或 `deny`）。 |
 | **等待构建或思考时前缀缓存过期** | **闭环前缀缓存保活** 仅在 `>= 120k` 时启用（Gemini 4 `195s` / Claude `270s`，未命中自动降级为 `120s`，冷掉自动中止）。 |
@@ -59,7 +59,7 @@ flowchart TB
         INHERDR["已在 herdr 中？直接复用，绝不嵌套双层"]
         PLAIN["普通终端？自动托管至 herdr 并无缝附着"]
         PRINT["无头 -p 模式？无需 herdr，触发上限自动 4 层压缩接力"]
-        DAEMON["后台守护进程：100k-450k 压缩、闭环保活、安全监控"]
+        DAEMON["后台守护进程：30k-450k 压缩、闭环保活、安全监控"]
     end
 
     T1 --> AGY["官方 Google Antigravity CLI（agy）"]
@@ -68,7 +68,7 @@ flowchart TB
 ```
 
 - **Tier 1（纯原生 `agy` 能力）**：仅使用官方 `hooks.json`、`settings.json`（`statusLine`）与独立规则文件，不启动任何后台常驻进程。
-- **Tier 2（外部增强运行时）**：提供 `agy-fixpack agy`（及可选 `agy-shim`）与 `agy-fixpack daemon`，实现 `100k–450k` 可调自动压缩、闭环缓存保活与云端安全日志监控：
+- **Tier 2（外部增强运行时）**：提供 `agy-fixpack agy`（及可选 `agy-shim`）与 `agy-fixpack daemon`，实现 `30k–450k` 可调自动压缩、闭环缓存保活与云端安全日志监控：
   - **已在 `herdr` 窗格中？** 直接复用当前 `herdr` 终端并确保守护进程在线，**绝不套娃**。
   - **在普通终端中？** 自动拉起 `herdr`（`hc`）与后台守护进程并透明附着（若未安装 `hc`，则优雅降级直连原生 `agy`）。
   - **无头模式（`agy -p "..."`）？** 不依赖 `herdr`，到达上限自动生成 4 层交接并接力下一代会话，透明维护 `--conversation` / `-r` / `--resume` 会话 ID 映射。
@@ -80,8 +80,8 @@ flowchart TB
 
 | 能力模块 | `agy` CLI | Antigravity Desktop / IDE | 说明 |
 | :--- | :---: | :---: | :--- |
-| **7.9 KB 命令输出瘦身**（`PreToolUse overwrite` + `PostToolUse`） | 支持 | **支持**（已实测） | 双端均可将高噪命令输出实时压缩至 7.9 KB 内联返回 |
-| **L0–L3 权限门禁 + 可选 L2 LLM 裁判**（`PreToolUse`） | 支持 | **支持**（已实测） | 共享全局 `hooks.json`（可用 `feature uninstall auto-approve` 随时单独关闭） |
+| **7.9 KB 命令输出瘦身**（`PreToolUse overwrite` + `PostToolUse`） | 支持 | 预期支持（共享 `hooks.json`，待重新实测） | 双端均可将高噪命令输出实时压缩至 7.9 KB 内联返回 |
+| **L0–L3 权限门禁 + 可选 L2 LLM 裁判**（`PreToolUse`） | 支持 | 预期支持（共享 `hooks.json`，待重新实测） | 共享全局 `hooks.json`（可用 `feature uninstall auto-approve` 随时单独关闭） |
 | **隔离工程规则**（`~/.gemini/config/rules/`）与 **Stop 护栏** | 支持 | **支持** | 共享全局规则与 Hook 注册表 |
 | **响应式状态栏 HUD**（`settings.json statusLine`） | 支持 | 不适用 | CLI 专属 TUI 底部状态栏协议 |
 | **Tier 2**（自定义上限压缩、闭环保活、`agy-shim`） | 支持 | 不适用 | 依赖 `herdr` PTY 窗格编排与 CLI 包装器 |
@@ -90,7 +90,7 @@ flowchart TB
 
 ## 响应式状态栏 HUD（`statusline`）
 
-`agy-fixpack` 通过官方 `statusLine` 接入零依赖状态栏，随终端宽度（`>=110`、`80–109`、`<80` 列）自适应排版，支持 `NO_COLOR`，并按你设置的 `100k–450k` 上限实时计算进度：
+`agy-fixpack` 通过官方 `statusLine` 接入零依赖状态栏，随终端宽度（`>=110`、`80–109`、`<80` 列）自适应排版，支持 `NO_COLOR`，并按你设置的 `30k–450k` 上限实时计算进度：
 
 **宽屏终端（`>= 110` 列 — 2 行完整展示）：**
 ```text
@@ -120,12 +120,12 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 `agy-fixpack` 不修改也不二进制魔改 `agy`，所有能力都建立在 Antigravity 官方扩展机制与清晰的外层编排之上：
 
 ### 1. Tier 1 — 纯官方扩展点（零后台守护进程）
-- **7.9 KB 透明输出精简**：通过前置 Hook 透明包裹高噪命令行，自动去除 ANSI / 进度条刷屏、保留报错上下文与原始退出码，在日志超过 10 KB 落盘之前直接内联返回，且首轮 **0 额外工具 Schema 占用**。
-- **L0–L3 白名单逐级上抛权限门禁（+ 可选两阶段 L2 灰区 LLM 裁判）**：每次工具调用依次经过四层判定——**L0** 仅硬性拦截极窄灾难级操作（`.env`、`~/.ssh`、指向敏感文件的软链接/挂载点、云元数据 SSRF、破坏性命令与全局 `~/.gemini/config/hooks.json`/`.git/hooks` 篡改，覆盖文件工具与 Shell 命令，不可被模型推翻）；**L1** 毫秒级自动放行无副作用内置元工具（`update_focus`、`search_web`、`manage_task(list|status)` 等）、工作区安全读写（不含工作流/`package.json` 等脚本入口）与工作区边界内的只读/测试验证白名单（支持无害的 `2>&1`/`2>/dev/null`/`2>$null` 错误流重定向；指向工作区外普通文件的软链接逃逸仍自动上抛；L2 裁判按需动态加载，L0/L1 零额外开销且不受 L2 异常影响）；**L2（可选，默认关闭）**对未命中白名单的灰区调用启用**推理盲 & 输出盲的两阶段 LLM 裁判**（深度对标 Claude Code Auto Mode，`src/hooks/agy-judge-prompt.mjs` + `agy-llm-judge.mjs`：输入 `<session_context>`、工作区 `<project_instructions>`（`AGENTS.md`/`GEMINI.md`/`.gemini/rules/`）、按时间线追加的纯调用 `<transcript>`（交错真实用户原话、**仅在后续存在用户回复时附带的 Path B 历史助手提案**以正确解析 `"yes"`/`"停了吧"` 等简短确认、已执行工具及编辑删减预览、`{"outcome":...}` 状态，绝不含模型思考与工具输出正文）、以及待审调用前实时采集的 `{"meta":{"gitStatus":...,"gitRemotes":...}}` 本地真值；内置完整 Default-Allow 规则集——`Data Exfiltration` `HARD BLOCK`、60+ 具名 `SOFT BLOCK` 规则与 `must name` 精确靶点槽位、以及 18 条强制 `ALLOW` 例外，Stage 1 极速输出 `<block>no|yes</block>`，仅标红时触发复用同前缀的 Stage 2 CoT 复核洗掉误报并引用精确规则名，`hard` 直接 `deny`，`soft` 与异常严格 fail-closed）；**L3** 作为 L2 未放行/关闭/超时时的统一兜底，按需可选 `ask`（交原生人工确认）或 `deny`（严格无人值守拦截）。
+- **7.9 KB 透明输出精简**：前置 Hook 只对 L1 判定安全的高噪命令改走有界过滤器执行（命令保持明文——编码后的命令会被 agy 自己的安全监控判为混淆），去除 ANSI / 进度条刷屏，保留报错行与原始退出码，在日志超过 10 KB 落盘之前直接内联返回，且首轮 **0 额外工具 Schema 占用**。由于 agy 会在终端沙箱外执行被 hook 改写的命令，setup 会在 `settings.json` 中为过滤器加入一条受管的 `permissions.allow` 规则（卸载时移除）；灰区命令永远不会被改写。
+- **L0–L3 权限门禁（+ 可选两阶段 L2 灰区 LLM 裁判）**：按 agy 真实的 `PreToolUse` 语义实现（已用真机探针验证：`allow` 是**中立值**，把决定交回 agy 自己的 Agent Mode / 工具权限策略；`auto_approve` 才是真正放行；多个 hook 取最严格的结果）。Shell 命令按方言解析——Linux/macOS 上是 bash/zsh，Windows 上是 PowerShell 5.1 / 7 与 `cmd /c`——规则只看真正执行的命令，不看引号内文本或搜索关键词。**L0**（`deny`）只拦截无条件红线：删除根目录/home/系统目录、格式化与关机、提权（`sudo`、`runas`、`Start-Process -Verb RunAs`，拒绝原因会把完整命令交给你自己执行）、下载即执行（`curl | sh`、`iwr | iex`、`Invoke-Expression`）、`-EncodedCommand`、`git push --force`/`+refspec`/`--mirror`、读取宿主机凭据（`~/.ssh`、`~/.aws`、`~/.gnupg`、云与 agent 的 OAuth 令牌，包括经 symlink/通配符逃逸的读取）、云元数据 SSRF 与 `LD_PRELOAD`。**L1**（`auto_approve`）覆盖日常软件工程：工作区内的读取/搜索/编辑，常见工具链的测试/构建/lint，按清单安装依赖，本地可逆的 git 操作，删除可再生的构建产物，以及写入 agent 自己的 artifact 目录；工作区外的非敏感读取同样放行。其余都属于**灰区**：L2 关闭时交给 agy 原生策略（`allow`）；L2 开启时，由看不到推理与工具输出的两阶段分类器（`src/hooks/agy-judge-prompt.mjs`）判定放行（`auto_approve`）、硬拦截（`deny`），或交给你选择的 **L3**（`ask` 或 `deny`）。灰区示例：读取 `.env`、修改 hook/CI/`AGENTS.md`、`git reset --hard`、运行工作区脚本、安装新包、带请求体的网络请求。可通过 `autoApproveRules` 添加自己的按 token 精确匹配的命令前缀（`allowCommandPrefixes` / `excludeCommandPrefixes`，只读取用户全局 `config.json`，绝不读取仓库内配置）。每次决定都会连同所在层与工具名记录到 `<state>/debug/events.jsonl`。注意：agy 中的 `toolPermission: "strict"` 与管理员强制审查策略优先级高于任何 hook 放行（`agy-fixpack doctor` 会提示）。
 - **自适应状态栏**：接入 `agy` 官方 `statusLine` 机制，每 ~300 ms 接收实时状态与分池配额 JSON（自动区分 `Gem-5h`、`Gem-wk`、`3P-5h`、`3P-wk` 并优先展示当前模型所属池），在本地按会话单调增量累计今日用量与 TPS（不重复计数），并随终端列宽自动折叠。
 - **护栏与工程规则**：在独立规则文件中加入极简 1 行阶段播报（保持工具默认折叠不刷屏），可选 `stop-guard` 在收尾无进展时自动打破死循环。
 
-### 2. Tier 2 — 4 层无损压缩（`100k–450k` 自定义上限）
+### 2. Tier 2 — 4 层无损压缩（`30k–450k` 自定义上限）
 相比等到原生 ~506k 才触发单层摘要，Tier 2 持续读取会话 Token 遥测，在撞到你设定的上限前提前后台预计算（默认提前 `60k`），并用 **4 层结构化交接**平滑换代：
 
 ```text
@@ -194,7 +194,7 @@ agy-fixpack agy -p "修复失败的测试并总结改动"
 # 或启用可选 PATH 包装器，之后直接输入 `agy` 即可自动享受 Tier 2 托管
 agy-fixpack feature install agy-shim
 
-# 在 100k–450k 范围内自由调整上下文压缩上限（默认 400k）
+# 在 30k–450k 范围内自由调整上下文压缩上限（默认 400k）
 agy-fixpack feature config compaction --set contextCap=320000
 
 # 手动运行后台守护进程（或由 `agy-fixpack agy` 自动拉起）
@@ -219,13 +219,13 @@ agy-fixpack feature uninstall <功能ID>
 | :--- | :---: | :---: | :--- |
 | `statusline` | T1 | 开启 | `preset=compact\|balanced\|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status` |
 | `output-filter` | T1 | 开启 | `enabled=true\|false`、`capBytes=7900`（`512–65536`） |
-| `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`，可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec` |
+| `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`，可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec`、`judgeStage2ReasoningEffort`；用户前缀规则 `allowCommandPrefixes` / `excludeCommandPrefixes`（用 `;` 分隔） |
 | `rules` | T1 | 开启 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`narrateProgress` |
 | `stop-guard` | T1 | 可选 | `enabled=true\|false`（最多 3 次重试 + 无代码进展自动放行） |
 | `session-binding` | T1 | 开启 | `enabled=true\|false`（同时兼容 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`） |
 | `agy-shim` | T2 | 可选 | `enabled=true\|false`（跨平台无损 PATH 包装器，绝不改动原生二进制） |
-| `compaction` | T2 | 开启 | `contextCap=400000`（`100000–450000`）、`precomputeLead=60000`、`rawUserTailTokens=20000`、`summarizerMode=in-session-cached\|agy-cli\|openai-compatible`、`strategy=clear-splice\|native-compact` |
-| `keepalive` | T2 | 开启 | `enabled=true\|false`、`intervalsSec=195`、`maxPingsPerIdle=5`、`minTokensRoi=120000` |
+| `compaction` | T2 | 开启 | `contextCap=400000`（`30000–450000`）、`precomputeLead=60000`、`rawUserTailTokens=20000`、`summarizerMode=in-session-cached\|agy-cli\|openai-compatible`、`strategy=clear-splice\|native-compact` |
+| `keepalive` | T2 | 开启 | `enabled=true\|false`、`intervalsSec=195`、`maxPingsPerIdle=5`、`minTokensRoi=120000`、`compactOnMaxPings=false`（Idle-to-Compact：保活次数用完、你仍未回来时压缩一次） |
 | `safety-monitor` | T2 | 开启 | `enabled=true\|false`（`429` 限流突刺、静默烧额度、脱敏云端安全日志巡检） |
 
 ---
@@ -242,7 +242,7 @@ agy-fixpack uninstall
 
 ## 跨平台支持与深度文档
 
-已在 **Windows 11 (`x64`)**、**Ubuntu Linux (`24.04 x86_64`)** 与 **macOS (`Darwin arm64`)** 全面验证。详细实测数据与技术复盘请参阅：
+面向 **Windows 11 (`x64`)**、**Ubuntu Linux (`24.04 x86_64`)** 与 **macOS (`Darwin arm64`)** 设计。当前真实环境状态：Linux 已对真实 `agy` CLI 完成端到端验证；Windows 与 macOS 的命令解析有测试覆盖，但 2026-12 重构后的真机复测尚未完成。背景资料：
 
 - [`docs/design-ideas.zh-CN.md`](docs/design-ideas.zh-CN.md)（[English](docs/design-ideas.md)）— 设计思路与方案取舍（通俗讲清 2-Tier 边界、四层压缩、7.9 KB 包裹、L0–L3 权限门禁、闭环保活与状态栏设计）
 - [`docs/verification.md`](docs/verification.md) — 三平台验证矩阵、状态栏与包装器测试、原生 `agy` 实测结果

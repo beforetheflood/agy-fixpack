@@ -19,7 +19,7 @@
 > - **Zero binary patching & zero config clobbering**: Built strictly on official Antigravity extension points and an optional outer wrapper. Your existing hooks, `AGENTS.md`, `settings.json`, and other agents (`claude`, `codex`, `opencode`, `pi`, plain shells) are never overwritten — and `agy-fixpack uninstall` reverts everything cleanly.
 > - **Identical day-to-day CLI workflow**: Keep using your favorite terminal, IDE terminal, or `herdr` multiplexer with the exact same `agy` flags, slash commands, shortcuts, and exit codes — nothing to relearn.
 
-**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar with per-pool quotas, 7.9 KB command output compression, L0–L3 whitelist-escalation permission gate + optional two-stage reasoning-blind & output-blind LLM judge, isolated rules with 1-line progress narration, bounded stop guard, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `100k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, persisted cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting).
+**TL;DR** — `agy-fixpack` pairs a **zero-daemon Tier 1 suite** (responsive terminal status bar with per-pool quotas, 7.9 KB command output compression, L0–L3 whitelist-escalation permission gate + optional two-stage reasoning-blind & output-blind LLM judge, isolated rules with 1-line progress narration, bounded stop guard, and `doctor` diagnostics) with an **optional Tier 2 runtime** (customizable `30k–450k` 4-layer compaction, closed-loop prompt-cache keepalive, persisted cloud safety monitoring, headless `-p` compaction relay, and zero double-`herdr` nesting).
 
 <p align="center">
   <img src="docs/assets/setup-tui-en.gif" alt="agy-fixpack interactive setup configurator demo" width="820" />
@@ -31,7 +31,7 @@
 
 | Pain Point in Stock `agy` | How `agy-fixpack` Solves It |
 | :--- | :--- |
-| **Late, unconfigurable compaction** (~506k auto-trigger; manual `/compact` can miss) | **Customizable `100k–450k` context cap** (default `400k`) with background precompute and lossless 4-layer handoff (`git` state, commands/errors, 7-section summary, 20k verbatim user tail, archive index). |
+| **Late, unconfigurable compaction** (~506k auto-trigger; manual `/compact` can miss) | **Customizable `30k–450k` context cap** (default `400k`) with background precompute and lossless 4-layer handoff (`git` state, commands/errors, 7-section summary, 20k verbatim user tail, archive index). |
 | **Noisy logs >10 KB spill to disk**, costing extra turns | **Transparent 7.9 KB output filter** highlights failure lines, strips progress-bar noise, preserves exact exit codes, and adds **0** startup tool-schema tokens. |
 | **Permission extremes** (`--dangerously-skip-permissions` vs constant prompts) | **L0–L3 whitelist-escalation gate** hard-blocks catastrophic credentials/SSRF/destructive ops (L0), fast-allows safe workspace reads/tests (L1), optionally audits grey-zone calls with a reasoning-blind/output-blind LLM judge (L2), and falls back cleanly to `ask` or `deny` (L3). |
 | **Idle prompt-cache expiry** during builds or review pauses | **Closed-loop cache keepalive** warms only above `120k` tokens (`195s` Gemini 4 / `270s` Claude, adapting to `120s` on miss and stopping cleanly if cold). |
@@ -59,7 +59,7 @@ flowchart TB
         INHERDR["Inside herdr? Reuse Pane (Zero Double-Wrap)"]
         PLAIN["Plain Terminal? Auto-Host in herdr + Attach"]
         PRINT["Headless -p? Cap-Stop + 4-Layer Relay (No herdr)"]
-        DAEMON["Background Daemon: 100k-450k Compaction, Keepalive, Safety"]
+        DAEMON["Background Daemon: 30k-450k Compaction, Keepalive, Safety"]
     end
 
     T1 --> AGY["Official Google Antigravity CLI (agy)"]
@@ -68,10 +68,10 @@ flowchart TB
 ```
 
 - **Tier 1 (Pure native `agy`)**: Installs cleanly via official `hooks.json`, `settings.json` (`statusLine`), and isolated rule files. Needs zero background processes.
-- **Tier 2 (External runtime)**: Adds `agy-fixpack agy` (and optional `agy-shim` on `PATH`) plus `agy-fixpack daemon` for automatic `100k–450k` compaction, closed-loop keepalive, and cloud safety monitoring.
+- **Tier 2 (External runtime)**: Adds `agy-fixpack agy` (and optional `agy-shim` on `PATH`) plus `agy-fixpack daemon` for automatic `30k–450k` compaction, closed-loop keepalive, and cloud safety monitoring.
   - **Already inside `herdr`?** Reuses your active `herdr` terminal directly — **never** nests a second multiplexer layer.
   - **In a plain terminal?** Automatically starts `herdr` (`hc`) + the background daemon and attaches transparently (falls back to `agy` directly if `hc` is not installed).
-  - **Running headless (`agy -p "..."`)?** Runs without `herdr`, enforces your `100k–450k` cap, runs 4-layer compaction between generations, and preserves `--conversation` / `-r` / `--resume` continuity.
+  - **Running headless (`agy -p "..."`)?** Runs without `herdr`, enforces your `30k–450k` cap, runs 4-layer compaction between generations, and preserves `--conversation` / `-r` / `--resume` continuity.
   - **Utility subcommands (`acp`, `models`, `mcp`, `help`, `--version`, etc.) or `AGY_FIXPACK_BYPASS=1`**: Handed directly to the real `agy` binary untouched.
 
 ### Antigravity CLI (`agy`) vs. Antigravity Desktop Compatibility
@@ -80,8 +80,8 @@ Because `agy` CLI and Antigravity Desktop share `~/.gemini/config/` (`hooks.json
 
 | Capability | `agy` CLI | Antigravity Desktop / IDE | Notes |
 | :--- | :---: | :---: | :--- |
-| **7.9 KB Output Filter** (`PreToolUse overwrite` + `PostToolUse`) | Yes | **Yes** (live-verified) | Compresses noisy command output inline before disk spill on both |
-| **L0–L3 Permission Gate + Optional L2 LLM Judge** (`PreToolUse`) | Yes | **Yes** (live-verified) | Shared global `hooks.json` (`auto-approve` can be toggled independently) |
+| **7.9 KB Output Filter** (`PreToolUse overwrite` + `PostToolUse`) | Yes | Expected (shares `hooks.json`; re-verification pending) | Compresses noisy command output inline before disk spill on both |
+| **L0–L3 Permission Gate + Optional L2 LLM Judge** (`PreToolUse`) | Yes | Expected (shares `hooks.json`; re-verification pending) | Shared global `hooks.json` (`auto-approve` can be toggled independently) |
 | **Managed Rules** (`~/.gemini/config/rules/`) & **Stop Guard** (`Stop`) | Yes | **Yes** | Shared global rules & hook registry |
 | **Responsive Status Bar HUD** (`settings.json statusLine`) | Yes | No | CLI-only TUI protocol |
 | **Tier 2** (Custom-Cap Compaction, Keepalive, `agy-shim`) | Yes | No | Relies on `herdr` PTY orchestration / CLI wrapper |
@@ -90,7 +90,7 @@ Because `agy` CLI and Antigravity Desktop share `~/.gemini/config/` (`hooks.json
 
 ## Responsive Status Bar HUD (`statusline`)
 
-`agy-fixpack` configures Antigravity CLI's official `statusLine` command with a zero-dependency formatter that adapts cleanly to terminal width (`>=110`, `80–109`, `<80` columns), respects `NO_COLOR`, and updates against your custom `100k–450k` cap:
+`agy-fixpack` configures Antigravity CLI's official `statusLine` command with a zero-dependency formatter that adapts cleanly to terminal width (`>=110`, `80–109`, `<80` columns), respects `NO_COLOR`, and updates against your custom `30k–450k` cap:
 
 **Wide terminal (`>= 110` cols — 2 lines):**
 ```text
@@ -120,12 +120,12 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 `agy-fixpack` never modifies or binary-patches `agy`. Every capability is built on official Antigravity extension points and clean outer orchestration:
 
 ### 1. Tier 1 — Official Extension Points Only (Zero Daemon)
-- **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook wraps noisy shell commands on the fly, strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code intact, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0.
-- **L0–L3 Whitelist-Escalation Permission Gate (+ Optional Two-Stage L2 LLM Judge)**: Every tool call flows cleanly through 4 tiers: **L0** hard-denies narrow catastrophic risks (`.env`, `~/.ssh`, symlink/junction targets pointing to sensitive paths, cloud metadata SSRF, destructive commands, and active `~/.gemini/config/hooks.json` / `.git/hooks` tampering — never overridable, covering both file tools and shell commands); **L1** auto-allows built-in read-only/meta tools (`update_focus`, `search_web`, `manage_task(list|status)`, etc.), verified safe workspace reads/edits (excluding workflow/hook/`package.json` entrypoints), and workspace-bounded read/verification commands (including harmless `2>&1`/`2>/dev/null`/`2>$null` stderr redirects) in 0 ms (non-sensitive symlink escapes outside the workspace still escalate; L2 judge module is lazy-loaded so L0/L1 incur zero overhead and can never break); **L2 (optional, off by default)** audits escalated grey-zone calls with a **reasoning-blind & output-blind, two-stage LLM classifier** modeled on Claude Code Auto Mode (`src/hooks/agy-judge-prompt.mjs` + `agy-llm-judge.mjs`): fed `<session_context>` (user, platform, cwd, workspaces, git branch & sanitized remotes), `<project_instructions>` (workspace `AGENTS.md`/`GEMINI.md`/`.gemini/rules/`), an append-only chronological `<transcript>` interleaving genuine user prompts, **Path B prior-assistant proposals only when followed by a later user reply** (so terse replies like `"yes"` resolve cleanly, with zero thinking and never adjacent to the pending call), executed tool calls (including edit removals), harness `{"outcome":...}` statuses (zero tool output bodies), live harness `{"meta":{"gitStatus":...,"gitRemotes":...}}` ground truth, and the single pending call — using a full Default-Allow rulebook (`Data Exfiltration` `HARD BLOCK`, 60+ named `SOFT BLOCK` rules with explicit target-citation slots, and 18 mandatory `ALLOW` exceptions) where Stage 1 outputs a fast `<block>no|yes</block>` screen and Stage 2 runs CoT verification (`stage2ReasoningEffort`, default `low`) ONLY when Stage 1 flags `<block>yes</block>`, routing `hard` blocks to `deny` and `soft` blocks/errors fail-closed to **L3** (`ask` for native human confirmation or `deny` for strict unattended runs).
+- **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook re-runs L1-safe noisy shell commands through a bounded filter (the command stays in plain text — encoded payloads are flagged by agy's own safety monitor as obfuscation), strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0. Because agy runs hook-rewritten commands outside its terminal sandbox, setup adds one managed `permissions.allow` rule for the filter wrapper to `settings.json` (removed again on uninstall); grey-zone commands are never wrapped.
+- **L0–L3 Permission Gate (+ Optional Two-Stage L2 LLM Judge)**: Built on agy's real `PreToolUse` semantics (verified with a live probe: `allow` is *neutral* and hands the decision back to agy's own Agent Mode / tool-permission policy, `auto_approve` really approves, several hooks merge most-restrictive-wins). Shell commands are parsed per dialect — bash/zsh on Linux & macOS, PowerShell 5.1 / 7 and `cmd /c` on Windows — so rules look at what actually executes, never at text inside quotes or search patterns. **L0** (`deny`) blocks only unconditional red lines: catastrophic deletes of root/home/system dirs, disk formatting and power control, privilege escalation (`sudo`, `runas`, `Start-Process -Verb RunAs` — the reason hands the exact command to you to run yourself), download-and-execute (`curl | sh`, `iwr | iex`, `Invoke-Expression`), `-EncodedCommand`, `git push --force`/`+refspec`/`--mirror`, reads of host credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud & agent OAuth tokens, incl. symlink/glob escapes), cloud-metadata SSRF and `LD_PRELOAD`. **L1** (`auto_approve`) covers ordinary software engineering: workspace reads/searches/edits, tests/builds/linters through the common toolchains, declared-dependency installs, local reversible git operations, deleting regenerable build output and writes to the agent's own artifact directory; reads outside the workspace are fine unless sensitive. Everything else is the **grey zone**: with L2 off it defers to agy's native policy (`allow`); with L2 on, a reasoning-blind, output-blind two-stage classifier (`src/hooks/agy-judge-prompt.mjs`) approves (`auto_approve`), hard-blocks (`deny`) or escalates to your **L3** choice (`ask` or `deny`). Grey-zone examples: reading `.env`, editing hooks/CI/`AGENTS.md`, `git reset --hard`, running workspace scripts, installing new packages, network requests with bodies. Add your own token-exact command prefixes with `autoApproveRules` (`allowCommandPrefixes` / `excludeCommandPrefixes`, user-global `config.json` only — never read from repositories). Every decision is logged with its layer and tool in `<state>/debug/events.jsonl`. Note: `toolPermission: "strict"` and admin-enforced review policies in agy take precedence over any hook approval (`agy-fixpack doctor` warns about this).
 - **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token and per-pool quota JSON (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`, prioritizing the active model's pool) every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
 - **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while the optional `stop-guard` breaks infinite completion retries.
 
-### 2. Tier 2 — 4-Layer Compaction (`100k–450k` Custom Cap)
+### 2. Tier 2 — 4-Layer Compaction (`30k–450k` Custom Cap)
 Instead of waiting for native auto-compaction (~506k) or relying on a single lossy summary, Tier 2 watches session token telemetry passively, prepares a handoff early (default `60k` tokens before your cap), and resets cleanly with a **4-layer handoff**:
 
 ```text
@@ -195,7 +195,7 @@ agy-fixpack agy -p "Fix failing tests and summarize changes"
 # Or install the optional PATH shim so typing `agy` routes through Tier 2 automatically
 agy-fixpack feature install agy-shim
 
-# Customize context cap anywhere in 100k–450k (default 400k)
+# Customize context cap anywhere in 30k–450k (default 400k)
 agy-fixpack feature config compaction --set contextCap=320000
 
 # Run the headless background daemon manually (or let `agy-fixpack agy` manage it)
@@ -220,13 +220,13 @@ agy-fixpack feature uninstall <featureId>
 | :--- | :---: | :---: | :--- |
 | `statusline` | T1 | Enabled | `preset=compact\|balanced\|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status` |
 | `output-filter` | T1 | Enabled | `enabled=true\|false`, `capBytes=7900` (`512–65536`) |
-| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional L2 judge & L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec` |
+| `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional L2 judge & L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec`, `judgeStage2ReasoningEffort`; user prefix rules `allowCommandPrefixes` / `excludeCommandPrefixes` (`;`-separated) |
 | `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `narrateProgress` |
 | `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |
 | `session-binding` | T1 | Enabled | `enabled=true\|false` (supports `HC_TERMINAL_ID` & `HERDR_PANE_ID`) |
 | `agy-shim` | T2 | Optional | `enabled=true\|false` (cross-platform non-destructive PATH wrapper) |
-| `compaction` | T2 | Enabled | `contextCap=400000` (`100000–450000`), `precomputeLead=60000`, `rawUserTailTokens=20000`, `summarizerMode=in-session-cached\|agy-cli\|openai-compatible`, `strategy=clear-splice\|native-compact` |
-| `keepalive` | T2 | Enabled | `enabled=true\|false`, `intervalsSec=195`, `maxPingsPerIdle=5`, `minTokensRoi=120000` |
+| `compaction` | T2 | Enabled | `contextCap=400000` (`30000–450000`), `precomputeLead=60000`, `rawUserTailTokens=20000`, `summarizerMode=in-session-cached\|agy-cli\|openai-compatible`, `strategy=clear-splice\|native-compact` |
+| `keepalive` | T2 | Enabled | `enabled=true\|false`, `intervalsSec=195`, `maxPingsPerIdle=5`, `minTokensRoi=120000`, `compactOnMaxPings=false` (Idle-to-Compact: compact once after the last allowed ping when you stay away) |
 | `safety-monitor` | T2 | Enabled | `enabled=true\|false` (`429` bursts, silent token burn, redacted cloud safety logs) |
 
 ---
@@ -243,7 +243,7 @@ agy-fixpack uninstall
 
 ## Cross-Platform Support
 
-Verified across **Windows 11 (`x64`)**, **Ubuntu Linux (`24.04 x86_64`)**, and **macOS (`Darwin arm64`)**. Detailed benchmarks, research notes, and verification results live in:
+Designed for **Windows 11 (`x64`)**, **Ubuntu Linux (`24.04 x86_64`)**, and **macOS (`Darwin arm64`)**. Current real-environment status: Linux is verified end-to-end against the real `agy` CLI; Windows and macOS command parsing is covered by tests, but real-machine re-verification after the 2026-12 rework is still pending. Background material:
 
 - [`docs/design-ideas.md`](docs/design-ideas.md) ([简体中文](docs/design-ideas.zh-CN.md)) — Plain-English design ideas & trade-offs behind each module (2-Tier boundary, 4-layer compaction, 7.9 KB wrapping, L0–L3 gate, closed-loop keepalive & status bar)
 - [`docs/verification.md`](docs/verification.md) — Cross-OS test matrix, `statusLine` & shim checks, live `agy` hook verification
