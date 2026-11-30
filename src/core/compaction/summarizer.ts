@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgyFixpackConfig, PrecomputedHandoff } from "../../shared/types.ts";
 import { extractCompactionBundleAsync, type ExtractedCompactionBundle } from "./extractor.ts";
+import { resolveRealAgyBinary } from "../shim-manager.ts";
 
 export const SUMMARY_TEMPLATE = `## Objective
 <1-3 sentences stating the primary engineering goal and current scope.>
@@ -89,18 +90,24 @@ async function summarizeViaAgyCli(
     ...process.env,
     AGY_FIXPACK_INTERNAL_SUMMARIZER: "1",
     AGY_NEXT_INTERNAL_SUMMARIZER: "1",
+    // Never route through agy-shim / Tier-2 wrapper (N4).
+    AGY_FIXPACK_BYPASS: "1",
   };
   delete childEnv["HERDR_PANE_ID"];
   delete childEnv["HC_PANE_ID"];
+  delete childEnv["HC_TERMINAL_ID"];
+  delete childEnv["HERDR_TERMINAL_ID"];
   delete childEnv["AGY_FIXPACK_VERIFY_CMD"];
   delete childEnv["AGY_NEXT_VERIFY_CMD"];
   delete childEnv["AGY_IS_SUBAGENT"];
   delete childEnv["AGY_PARENT_CONVERSATION_ID"];
 
+  const agyBin = resolveRealAgyBinary({ env: process.env }) ?? "agy";
+
   const runOnce = async (): Promise<string> => {
     const proc = Bun.spawn(
       [
-        "agy",
+        agyBin,
         "--model",
         model,
         "--mode",

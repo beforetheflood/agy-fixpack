@@ -85,7 +85,7 @@ function buildEnv(payload, opts = {}) {
   if (Array.isArray(payload?.workspacePaths)) for (const w of payload.workspacePaths) if (typeof w === "string" && w) roots.push(w);
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : roots[0] || process.cwd();
   if (roots.length === 0) roots.push(cwd);
-  const ctx = makePathCtx({ platform, home: opts.home || homedir(), cwd, workspaceRoots: roots, env: opts.env || process.env, conversationId: payload?.conversationId || "" });
+  const ctx = makePathCtx({ platform, home: opts.home || homedir(), cwd, workspaceRoots: roots, env: opts.env || process.env, conversationId: payload?.conversationId || "", artifactDir: typeof payload?.artifactDirectoryPath === "string" ? payload.artifactDirectoryPath : "" });
   const dialect = opts.dialect || (platform === "win32" ? "pwsh" : "posix");
   const rules = opts.rules || loadUserRules(opts.stateDir ?? DEFAULT_STATE_DIR, ctx.caseInsensitive);
   return { ctx, dialect, rules };

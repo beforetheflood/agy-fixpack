@@ -120,7 +120,8 @@ export function resolveAgyStoreFromHook(
       pane.pane_id,
       record.sessionId,
       record.transcriptPath,
-      pane.foreground_cwd ?? pane.cwd ?? record.cwd,
+      // agy's own working directory (SessionStart payload) wins over the herdr pane's launch directory (N3).
+      record.cwd ?? pane.foreground_cwd ?? pane.cwd,
     );
   } catch {
     // Non-fatal

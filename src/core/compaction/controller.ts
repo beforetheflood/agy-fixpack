@@ -179,7 +179,7 @@ export async function triggerPrecomputeForPane(
         sessionId: targetSessionId,
         transcriptPath: targetTranscriptPath,
         generation: targetGeneration,
-        cwd: pane.foreground_cwd ?? pane.cwd ?? rt.cwd,
+        cwd: rt.cwd ?? pane.foreground_cwd ?? pane.cwd,
         promptDir: join(store.pluginDir, "prompts"),
         config: precomputeConfig,
         customSummarizeFn: deps.customSummarizeFn,
@@ -361,7 +361,7 @@ export async function executeCompactionForPane(
     const handoffDir = join(store.pluginDir, "handoffs");
     mkdirSync(handoffDir, { recursive: true });
     const safePane = pane.pane_id.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const paneCwd = pane.foreground_cwd ?? pane.cwd ?? rt.cwd;
+    const paneCwd = rt.cwd ?? pane.foreground_cwd ?? pane.cwd;
 
     const tryReusePrecomputed = async (
       fallbackBackendLabel: SummarizerBackend,
@@ -558,7 +558,7 @@ export async function executeCompactionForPane(
           ? await deps.resolveStore(p).catch(() => null)
           : resolveAgyStoreFromHook(p, { stateDir: store.stateDir });
         if (resolved && resolved.session !== oldSessionId) {
-          store.observePaneSession(p.pane_id, resolved.session, resolved.path, p.foreground_cwd ?? p.cwd ?? rt.cwd);
+          store.observePaneSession(p.pane_id, resolved.session, resolved.path, rt.cwd ?? p.foreground_cwd ?? p.cwd);
         }
         return resolved?.session ?? null;
       });

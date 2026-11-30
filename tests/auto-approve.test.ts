@@ -158,6 +158,16 @@ describe("auto-approve tool calls", () => {
  ["grey", t("mcp_tool", { server: "x" })], ["approve", t("invoke_subagent", { Prompt: "do x" })], ["grey", t("browser_click_element", {})],
  ["deny", t("view_file", { AbsolutePath: "file:///home/u/.ssh/id_ed25519" })], ["grey", t("write_file", { Path: "/home/u/repo/.env", Content: "A=1" })],
 ];
+  it("own conversation artifact directory is writable, transcripts and other conversations are not", () => {
+    const art = (path: string, conv = "11111111-2222-3333-4444-555555555555") => classifyPreToolUse(
+      { toolCall: { name: "write_file", args: { Path: path, Content: "x" } }, cwd: "/home/u/repo", workspacePaths: ["/home/u/repo"], conversationId: conv, artifactDirectoryPath: `/home/u/.gemini/antigravity-cli/brain/${conv}` },
+      o,
+    ).verdict;
+    expect(art("/home/u/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/implementation_plan.md")).toBe("approve");
+    expect(art("/home/u/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl")).toBe("grey");
+    expect(art("/home/u/.gemini/antigravity-cli/brain/99999999-2222-3333-4444-555555555555/x.md")).toBe("grey");
+    expect(art("/home/u/.gemini/config/hooks.json")).toBe("grey");
+  });
   it("classifies non-shell tools", () => {
     const failures: string[] = [];
     for (const [exp, p] of TOOLS) {

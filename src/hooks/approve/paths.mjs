@@ -16,7 +16,7 @@ import path from "node:path";
  * @property {Record<string,string|undefined>} env
  */
 
-export function makePathCtx({ platform = process.platform, home = homedir(), cwd, workspaceRoots = [], env = process.env, conversationId = "" } = {}) {
+export function makePathCtx({ platform = process.platform, home = homedir(), cwd, workspaceRoots = [], env = process.env, conversationId = "", artifactDir = "" } = {}) {
   const P = platform === "win32" ? path.win32 : path.posix;
   const roots = workspaceRoots.filter((r) => typeof r === "string" && r).map((r) => P.resolve(r));
   const effectiveCwd = cwd && typeof cwd === "string" ? P.resolve(cwd) : roots[0] || P.resolve(".");
@@ -46,9 +46,21 @@ export function makePathCtx({ platform = process.platform, home = homedir(), cwd
     workspaceRoots: roots,
     tempRoots: [...temps],
     conversationId: String(conversationId || ""),
+    artifactRoots: ownConversationRoots(P, P.resolve(home), String(conversationId || ""), artifactDir),
     env,
     caseInsensitive: platform === "win32" || platform === "darwin",
   };
+}
+
+function ownConversationRoots(P, home, conversationId, artifactDir) {
+  const roots = [];
+  if (artifactDir) roots.push(P.resolve(artifactDir));
+  if (conversationId && /^[A-Za-z0-9-]{8,}$/.test(conversationId)) {
+    for (const product of ["antigravity-cli", "antigravity", "antigravity-ide"]) {
+      roots.push(P.join(home, ".gemini", product, "brain", conversationId));
+    }
+  }
+  return roots;
 }
 
 function norm(ctx, p) {
@@ -292,6 +304,10 @@ export function classifyPathAccess(raw, access, ctx, baseDir = ctx.cwd) {
     return { verdict: "approve", reason: "read", abs };
   }
   if (isWorkspaceSecret(ctx, abs)) return { verdict: "grey", reason: `secret file modification (${raw})`, abs };
+  // agy's own per-conversation artifact/scratch directory (never its transcript logs) is the agent's intended workspace.
+  if ((ctx.artifactRoots || []).some((r) => isInside(ctx, abs, r)) && !/[\\/]\.system_generated(?:[\\/]|$)/.test(abs)) {
+    return { verdict: "approve", reason: "own conversation artifact directory", abs };
+  }
   if (isProtectedWrite(ctx, abs)) return { verdict: "grey", reason: `protected agent/VCS/CI path (${raw})`, abs };
   const inWs = isInWorkspace(ctx, abs);
   const inTmp = isInTemp(ctx, abs);
