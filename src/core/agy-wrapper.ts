@@ -501,6 +501,7 @@ async function defaultSpawnCapture(
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    windowsHide: true,
   });
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const timer = setTimeout(() => {
@@ -554,6 +555,7 @@ export function defaultEnsureBackgroundDaemon(
       // herdr attributes every daemon `hc send` (incl. `/clear`) to that pane and agy treats it as chat.
       env: daemonEnv(env),
       detached: true,
+      windowsHide: true,
     } as Parameters<typeof Bun.spawn>[1]);
     proc.unref?.();
     return true;

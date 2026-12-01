@@ -256,6 +256,7 @@ function runWrappedCommand(command, capBytes) {
     const child = spawn(shell, shellArgs, {
       stdio: ["inherit", "pipe", "pipe"],
       env: process.env,
+      windowsHide: true,
     });
 
     const headChunks = [];

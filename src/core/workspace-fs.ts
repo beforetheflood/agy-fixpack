@@ -156,7 +156,7 @@ async function spawnTextAsync(
   cwd: string,
   timeoutMs: number,
 ): Promise<{ stdout: string; exitCode: number }> {
-  const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "ignore" });
+  const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "ignore", windowsHide: true });
   const timer = setTimeout(() => { try { proc.kill(); } catch {} }, timeoutMs);
   try {
     const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
@@ -195,6 +195,7 @@ function readGitPorcelainSync(realRoot: string): { statusMap: Map<string, string
     const stOut = execFileSync("git", ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
       cwd: realRoot,
       encoding: "utf8",
+      windowsHide: true,
       timeout: 8_000,
       maxBuffer: 16 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
@@ -363,6 +364,7 @@ export function fuzzySearchWorkspaceFiles(
     const out = execFileSync("rg", ["--files", "--hidden", "--glob", "!.git/**", "--glob", "!node_modules/**", "."], {
       cwd: realRoot,
       encoding: "utf8",
+      windowsHide: true,
       timeout: 5_000,
       maxBuffer: 16 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
@@ -547,6 +549,7 @@ export function searchWorkspaceContent(
       stdout = execFileSync("rg", args, {
         cwd: realRoot,
         encoding: "utf8",
+        windowsHide: true,
         timeout: 8_000,
         maxBuffer: 16 * 1024 * 1024,
         stdio: ["ignore", "pipe", "ignore"],
@@ -593,7 +596,7 @@ export async function searchWorkspaceContentAsync(
   ];
 
   try {
-    const proc = Bun.spawn(args, { cwd: realRoot, stdout: "pipe", stderr: "ignore" });
+    const proc = Bun.spawn(args, { cwd: realRoot, stdout: "pipe", stderr: "ignore", windowsHide: true });
     const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 8_000);
     const collected: string[] = [];
     let matchCount = 0;

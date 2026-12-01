@@ -171,6 +171,7 @@ function computeGitDirtyAndFingerprint(cwd) {
   try {
     const status = execSync("git status --porcelain", {
       cwd,
+      windowsHide: true,
       encoding: "utf8",
       timeout: 4000,
       stdio: ["ignore", "pipe", "ignore"],
@@ -181,6 +182,7 @@ function computeGitDirtyAndFingerprint(cwd) {
     try {
       diff = execSync("git diff --no-ext-diff", {
         cwd,
+        windowsHide: true,
         encoding: "utf8",
         timeout: 4000,
         maxBuffer: 4 * 1024 * 1024,
@@ -190,6 +192,7 @@ function computeGitDirtyAndFingerprint(cwd) {
     try {
       cachedDiff = execSync("git diff --cached --no-ext-diff", {
         cwd,
+        windowsHide: true,
         encoding: "utf8",
         timeout: 4000,
         maxBuffer: 4 * 1024 * 1024,
@@ -407,7 +410,7 @@ export function evaluateStopGate(payload, opts = {}) {
     if (opts.runVerify) {
       opts.runVerify(verifyCmd, cwd);
     } else {
-      execSync(verifyCmd, { cwd, encoding: "utf8", timeout: 50_000, stdio: ["ignore", "pipe", "pipe"] });
+      execSync(verifyCmd, { cwd, windowsHide: true, encoding: "utf8", timeout: 50_000, stdio: ["ignore", "pipe", "pipe"] });
     }
     if (stateDir && conversationId) {
       writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null });

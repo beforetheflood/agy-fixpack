@@ -298,6 +298,7 @@ async function execHcCli(
     stdout: "pipe",
     stderr: "pipe",
     env: mergedEnv,
+    windowsHide: true, // the daemon has no console on Windows: without this every hc call flashes a terminal
   });
   let timedOut = false;
   const timer = setTimeout(() => {

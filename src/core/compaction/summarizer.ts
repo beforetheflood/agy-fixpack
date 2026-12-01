@@ -124,6 +124,7 @@ async function summarizeViaAgyCli(
         stdout: "pipe",
         stderr: "pipe",
         env: childEnv,
+        windowsHide: true,
       },
     );
 

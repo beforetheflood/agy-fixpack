@@ -375,6 +375,7 @@ function runGitSafeSync(cwd: string | null | undefined, args: string[]): string 
     const out = execFileSync("git", args, {
       cwd,
       encoding: "utf8",
+      windowsHide: true,
       timeout: 2_000,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
@@ -387,7 +388,7 @@ function runGitSafeSync(cwd: string | null | undefined, args: string[]): string 
 async function runGitSafeAsync(cwd: string | null | undefined, args: string[]): Promise<string | null> {
   if (!cwd || !existsSync(cwd)) return null;
   try {
-    const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "ignore" });
+    const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "ignore", windowsHide: true });
     const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 2_500);
     try {
       const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
