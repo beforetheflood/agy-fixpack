@@ -237,6 +237,27 @@ describe("auto-approve filesystem-level checks (real host paths)", () => {
     }
   });
 
+  it("deleting $HOME stays L0 when the home path itself goes through a symlink (macOS /var -> /private/var)", () => {
+    const root = mkdtempSync(join(import.meta.dir, ".tmp-fs-"));
+    try {
+      const realHome = join(root, "real-home");
+      const linkHome = join(root, "link-home");
+      const ws = join(root, "ws");
+      mkdirSync(realHome, { recursive: true });
+      mkdirSync(ws, { recursive: true });
+      symlinkSync(realHome, linkHome, process.platform === "win32" ? "junction" : "dir");
+      for (const home of [linkHome, realHome]) {
+        const o = { home, rules: { allow: [], exclude: [] } };
+        for (const cmd of ['rm -rf "$HOME"', "rm -rf ~", "rm -rf ~/*", `rm -rf "${linkHome}"`, `rm -rf "${realHome}"`]) {
+          const r = classifyPreToolUse({ toolCall: { name: "run_command", args: { CommandLine: cmd } }, cwd: ws, workspacePaths: [ws] }, o);
+          expect([cmd, home, r.verdict]).toEqual([cmd, home, "deny"]);
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("unwraps only our own output-filter wrapper", () => {
     const real = join(import.meta.dir, "..", "src", "hooks", "cli-filter.mjs");
     const b64 = encodeBase64UrlCommand("bun test");

@@ -67,7 +67,7 @@ function norm(ctx, p) {
   return ctx.caseInsensitive ? p.toLowerCase() : p;
 }
 
-function realpathMaybe(ctx, p) {
+export function realpathMaybe(ctx, p) {
   // Only touch the real filesystem when the ctx platform matches the host platform.
   if (ctx.platform !== process.platform) return null;
   try {

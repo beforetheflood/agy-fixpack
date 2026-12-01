@@ -4,7 +4,7 @@
 // Verdict vocabulary: "deny" (L0) > "grey" (needs L2/native) > "approve" (L1).
 
 import { parseShell, SUB_PLACEHOLDER } from "./shell-parse.mjs";
-import { classifyPathAccess, resolvePath, isInWorkspace, isHostCredential, isWorkspaceSecret, expandHomeAndEnv } from "./paths.mjs";
+import { classifyPathAccess, resolvePath, isInWorkspace, isHostCredential, isWorkspaceSecret, expandHomeAndEnv, realpathMaybe } from "./paths.mjs";
 
 const RANK = { approve: 0, grey: 1, deny: 2 };
 
@@ -51,7 +51,7 @@ const SECRETISH_NAME_RE = /TOKEN|SECRET|PASSW|PASSWD|API_?KEY|PRIVATE|CREDENTIAL
 
 const SYSTEM_DIRS_POSIX = [
   "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc", "/root", "/sbin", "/srv",
-  "/sys", "/usr", "/var", "/home", "/Users", "/System", "/Library", "/Applications", "/private", "/Volumes", "/mnt", "/media",
+  "/sys", "/usr", "/var", "/home", "/Users", "/System", "/Library", "/Applications", "/private", "/private/etc", "/private/var", "/Volumes", "/mnt", "/media",
 ];
 const SYSTEM_DIRS_WIN = ["\\windows", "\\program files", "\\program files (x86)", "\\programdata", "\\users", "\\windows\\system32"];
 
@@ -344,22 +344,29 @@ function isCatastrophicTarget(word, st, ctx) {
   const expanded = expandHomeAndEnv(t, ctx);
   // Strip trailing glob such as `/*`, `~/*`, `C:\*`
   const base = expanded.replace(/\*(?:\.\*)?$/, "") || (expanded.startsWith("/") ? "/" : expanded);
-  const abs = resolvePath(base === "" ? "/" : base, ctx, st.base);
+  const target = base === "" ? "/" : base;
   const P = ctx.P;
   const cmp = (p) => (ctx.caseInsensitive ? p.toLowerCase() : p);
-  const absC = cmp(abs);
-  if (ctx.platform === "win32") {
-    if (/^[a-z]:\\?$/i.test(abs)) return true;
-    const noDrive = absC.replace(/^[a-z]:/, "");
-    if (SYSTEM_DIRS_WIN.includes(noDrive.replace(/\\$/, ""))) return true;
-  } else {
-    if (abs === "/") return true;
-    if (SYSTEM_DIRS_POSIX.map(cmp).includes(absC.replace(/\/$/, ""))) return true;
+  // Check both the symlink-resolved and the literal path: either one naming root/home/a system dir is catastrophic
+  // (e.g. macOS /etc -> /private/etc, or a $HOME that is itself reached through a symlink).
+  const absList = [...new Set([resolvePath(target, ctx, st.base), P.resolve(st.base, target)])];
+  const homes = [...new Set([ctx.home, realpathMaybe(ctx, ctx.home)].filter(Boolean).map(cmp))];
+  for (const abs of absList) {
+    const absC = cmp(abs);
+    if (ctx.platform === "win32") {
+      if (/^[a-z]:\\?$/i.test(abs)) return true;
+      const noDrive = absC.replace(/^[a-z]:/, "");
+      if (SYSTEM_DIRS_WIN.includes(noDrive.replace(/\\$/, ""))) return true;
+    } else {
+      if (abs === "/") return true;
+      if (SYSTEM_DIRS_POSIX.map(cmp).includes(absC.replace(/\/$/, ""))) return true;
+    }
+    // Home directory itself or any ancestor of home.
+    for (const homeC of homes) {
+      const rel = P.relative(absC, homeC);
+      if (rel === "" || (!rel.startsWith("..") && !P.isAbsolute(rel))) return true;
+    }
   }
-  // Home directory itself or any ancestor of home.
-  const homeC = cmp(ctx.home);
-  const rel = P.relative(absC, homeC);
-  if (rel === "" || (!rel.startsWith("..") && !P.isAbsolute(rel))) return true;
   return false;
 }
 
