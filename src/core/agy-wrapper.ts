@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -13,7 +14,7 @@ import { daemonPidFilePath, parseDaemonPidFile, probeDaemonPid, type DaemonPidVe
 import { resolveHcBinary } from "./herdr-bridge.ts";
 import { defaultShimDir, resolveRealAgyBinary } from "./shim-manager.ts";
 import { AgyFixpackState, defaultAgyFixpackStateDir } from "./state.ts";
-import { planWindowsBatchSpawn } from "./windows-batch.ts";
+import { planWindowsBatchSpawn, quoteWindowsBatchArg } from "./windows-batch.ts";
 
 export const AGY_META_SUBCOMMANDS = new Set([
   "acp",
@@ -499,7 +500,9 @@ export function buildNextHeadlessArgs(
   return out;
 }
 
-const PANE_IDENTITY_ENV = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_PANE_ID", "HERDR_PANE_ID", "HERDR_TERMINAL_ID", "HC_SESSION", "AGY_FIXPACK_HEADLESS_CAP", "AGY_FIXPACK_HEADLESS_SENTINEL", "AGY_FIXPACK_SESSION_FILE"];
+// AGY_FIXPACK_BYPASS is per-invocation: a long-lived process (daemon, herdr server) that inherited it would pass it
+// on to every pane it hosts and silently disable the wrapper there.
+const PANE_IDENTITY_ENV = ["AGY_FIXPACK_BYPASS", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_PANE_ID", "HERDR_PANE_ID", "HERDR_TERMINAL_ID", "HC_SESSION", "AGY_FIXPACK_HEADLESS_CAP", "AGY_FIXPACK_HEADLESS_SENTINEL", "AGY_FIXPACK_SESSION_FILE"];
 
 export function daemonEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out = cleanEnv(env);
@@ -562,12 +565,49 @@ async function defaultSpawnCapture(
   }
 }
 
+/**
+ * Windows: start a command outside the caller's Job Object. herdr puts every pane in a job with
+ * KILL_ON_JOB_CLOSE, and `detached` does not leave it, so a daemon started from a pane died with that pane.
+ * A process created through WMI (Win32_Process.Create) is parented to the WMI service, not to us, so it
+ * survives. The console is hidden (ShowWindow = 0); the command line travels in an environment variable so
+ * PowerShell never re-parses it. Returns the new pid, or null when WMI is unavailable.
+ */
+export function startOutsideJobWindows(commandLine: string, cwd: string): number | null {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }",
+    "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:AGY_FIXPACK_WMI_CMD; CurrentDirectory = $env:AGY_FIXPACK_WMI_CWD; ProcessStartupInformation = $si }",
+    "if ($r.ReturnValue -ne 0) { exit 1 }",
+    "[Console]::Out.Write($r.ProcessId)",
+  ].join("; ");
+  try {
+    const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      timeout: 15_000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, AGY_FIXPACK_WMI_CMD: commandLine, AGY_FIXPACK_WMI_CWD: cwd },
+    });
+    const pid = Number.parseInt(out.trim(), 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** cmd.exe command line that runs the daemon with its output appended to daemon.log. */
+export function windowsDaemonCommandLine(bunBin: string, entry: string, stateDir: string, logFile: string): string {
+  const inner = [bunBin, "run", entry, "daemon", "--state-dir", stateDir].map(quoteWindowsBatchArg).join(" ");
+  return `cmd.exe /d /s /c "${inner} >>${quoteWindowsBatchArg(logFile)} 2>&1"`;
+}
+
 export function defaultEnsureBackgroundDaemon(
   stateDir: string,
   pluginDir: string,
   repoRoot: string,
   env: Record<string, string | undefined>,
   probe: (pid: number) => DaemonPidVerdict = (pid) => probeDaemonPid(pid, { pluginDir }),
+  windows: { platform?: NodeJS.Platform; startOutsideJob?: (commandLine: string, cwd: string) => number | null } = {},
 ): boolean {
   const pidFile = daemonPidFilePath(pluginDir);
   if (existsSync(pidFile)) {
@@ -584,6 +624,16 @@ export function defaultEnsureBackgroundDaemon(
 
   const entry = join(repoRoot, "bin", "agy-fixpack.ts");
   if (!existsSync(entry)) return false;
+
+  if ((windows.platform ?? process.platform) === "win32") {
+    // The WMI-created daemon gets the user's default environment, not ours (pane identity is irrelevant to it
+    // anyway). Falls back to a plain detached spawn below when WMI is unavailable.
+    try {
+      mkdirSync(pluginDir, { recursive: true });
+      const cmdLine = windowsDaemonCommandLine(process.execPath, entry, stateDir, join(pluginDir, "daemon.log"));
+      if ((windows.startOutsideJob ?? startOutsideJobWindows)(cmdLine, repoRoot) !== null) return true;
+    } catch {}
+  }
 
   let logFd: number | null = null;
   try {
@@ -771,10 +821,15 @@ export async function runAgyWrapper(
   const spawnInherit = deps.spawnInherit ?? defaultSpawnInherit;
   const spawnCapture = deps.spawnCapture ?? defaultSpawnCapture;
   const classification = classifyAgyInvocation(argv, { env, isTTY: deps.isTTY });
+  // Only the real agy we start directly gets the bypass marker. herdr (`hc server start` may spawn the long-lived
+  // server, `hc run` may auto-start it) and the daemon must never inherit it, or every later pane would run with
+  // AGY_FIXPACK_BYPASS=1 and skip the daemon and the headless relay.
   const bypassEnv: Record<string, string | undefined> = {
     ...env,
     AGY_FIXPACK_BYPASS: "1",
   };
+  const hostEnv: Record<string, string | undefined> = { ...env };
+  delete hostEnv["AGY_FIXPACK_BYPASS"];
 
   // Path 1: Meta / subcommands / explicit bypass -> direct real `agy`
   if (classification.route === "meta-bypass") {
@@ -792,7 +847,7 @@ export async function runAgyWrapper(
 
   // Path 2: Already inside `herdr` -> ZERO double-wrapping!
   if (classification.route === "in-herdr-interactive") {
-    ensureDaemon(stateDir, bypassEnv);
+    ensureDaemon(stateDir, hostEnv);
     const res = await spawnInherit([realAgy, ...argv], { cwd, env: bypassEnv });
     return res.exitCode;
   }
@@ -806,8 +861,8 @@ export async function runAgyWrapper(
     }
 
     // Best-effort ensure hc server is running
-    await spawnCapture([hcBin, "server", "start"], { cwd, env: bypassEnv, timeoutMs: 5_000 }).catch(() => null);
-    ensureDaemon(stateDir, bypassEnv);
+    await spawnCapture([hcBin, "server", "start"], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
+    ensureDaemon(stateDir, hostEnv);
 
     const runRes = await spawnCapture(
       [
@@ -823,7 +878,7 @@ export async function runAgyWrapper(
         realAgy,
         ...argv,
       ],
-      { cwd, env: bypassEnv, timeoutMs: 10_000 },
+      { cwd, env: hostEnv, timeoutMs: 10_000 },
     ).catch(() => null);
 
     const address = runRes && runRes.exitCode === 0 ? parseHcRunAddress(runRes.stdout) : null;
@@ -833,13 +888,13 @@ export async function runAgyWrapper(
       return res.exitCode;
     }
 
-    const attachRes = await spawnInherit([hcBin, "attach", address], { cwd, env: bypassEnv });
+    const attachRes = await spawnInherit([hcBin, "attach", address], { cwd, env: hostEnv });
     // Propagate agy's own exit code. A detached-but-live terminal keeps running and returns 0.
-    const info = await spawnCapture([hcBin, "get", address, "--json"], { cwd, env: bypassEnv, timeoutMs: 5_000 }).catch(() => null);
+    const info = await spawnCapture([hcBin, "get", address, "--json"], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
     try {
       const parsed = info && info.exitCode === 0 ? JSON.parse(info.stdout) : null;
       if (parsed && parsed.state === "finished") {
-        await spawnCapture([hcBin, "rm", address], { cwd, env: bypassEnv, timeoutMs: 5_000 }).catch(() => null);
+        await spawnCapture([hcBin, "rm", address], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
         if (typeof parsed.exit_code === "number") return parsed.exit_code;
         return parsed.signal ? 128 : attachRes.exitCode;
       }

@@ -21,6 +21,23 @@ const winCmd = (cmd: string) =>
 const linTool = (name: string, args: Record<string, unknown>) =>
   classifyPreToolUse({ toolCall: { name, args }, cwd: "/home/u/repo", workspacePaths: ["/home/u/repo"], conversationId: CONV }, L);
 
+/**
+ * File symlinks on Windows need admin rights or Developer Mode; without them symlinkSync throws EPERM.
+ * Those cases are then skipped (they run on Linux, macOS and privileged Windows).
+ */
+function trySymlink(target: string, path: string): boolean {
+  try {
+    symlinkSync(target, path, "file");
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as { code?: string }).code === "EPERM") {
+      console.warn(`[skip] cannot create file symlinks without privilege: ${path}`);
+      return false;
+    }
+    throw err;
+  }
+}
+
 describe("Windows path normalisation in the gate", () => {
   it("strips NTFS alternate data stream suffixes before classifying", () => {
     expect(winTool("read_file", { Path: "D:\\ws\\.env::$DATA" }).verdict).toBe("grey");
@@ -134,14 +151,15 @@ describe("workspace-fs resolveSafePath", () => {
   writeFileSync(join(ws, "src", "a.ts"), "x");
 
   it("rejects a dangling symlink that points outside the workspace", () => {
-    symlinkSync(join(outside, "new-file.txt"), join(ws, "evil-link"));
-    symlinkSync(join(outside, "missing-dir"), join(ws, "evil-dir"));
-    expect(() => resolveSafePath(ws, "evil-link")).toThrow();
+    // Directory junctions need no privilege on Windows, so this half always runs.
+    symlinkSync(join(outside, "missing-dir"), join(ws, "evil-dir"), process.platform === "win32" ? "junction" : "dir");
     expect(() => resolveSafePath(ws, "evil-dir/x.txt")).toThrow();
+    if (!trySymlink(join(outside, "new-file.txt"), join(ws, "evil-link"))) return;
+    expect(() => resolveSafePath(ws, "evil-link")).toThrow();
   });
 
   it("follows a dangling symlink that stays inside the workspace", () => {
-    symlinkSync(join(ws, "src", "later.ts"), join(ws, "inner-link"));
+    if (!trySymlink(join(ws, "src", "later.ts"), join(ws, "inner-link"))) return;
     expect(resolveSafePath(ws, "inner-link")).toBe(join(resolveSafePath(ws), "src", "later.ts"));
   });
 
