@@ -127,7 +127,7 @@ export interface AgyWrapperDeps {
  * Classifies an `agy` CLI invocation into one of 4 deterministic Tier-2 routing paths:
  * 1. `meta-bypass`: bypass env, `-h`/`--help`/`-v`/`--version`, meta subcommands, or non-TTY without `-p`.
  * 2. `headless-print`: `-p`/`--print`/`--prompt` (NO `herdr` — uses PreInvocation cap-stop + 4-layer relay).
- * 3. `in-herdr-interactive`: interactive inside existing `herdr` (`HC_TERMINAL_ID`/`HERDR_PANE_ID`/`HERDR_TERMINAL_ID`) -> zero double-wrap!
+ * 3. `in-herdr-interactive`: interactive inside existing `herdr` (`HC_TERMINAL_ID`/`HERDR_PANE_ID`/`HERDR_TERMINAL_ID`): runs agy in that pane.
  * 4. `plain-tty-interactive`: interactive in plain terminal -> auto-host in `hc` + `hc attach`.
  */
 export function classifyAgyInvocation(
@@ -791,7 +791,7 @@ function parseHcRunAddress(stdout: string): string | null {
 /**
  * Executes an `agy` command through the 100% CLI-compatible Tier-2 wrapper:
  * - Meta/subcommands/bypass -> direct real `agy`.
- * - In-`herdr` interactive -> reuses existing `herdr` (ZERO double-wrap) + background daemon + direct real `agy`.
+ * - In-`herdr` interactive -> runs agy in the current herdr pane + background daemon + direct real `agy`.
  * - Plain-TTY interactive -> `hc server start` + background daemon + `hc run` + `hc attach` (graceful fallback if no `hc`).
  * - Headless `-p` -> NO `herdr`; outer-loop `PreInvocation` cap-stop sentinel + 4-layer compaction + `--conversation` ID map.
  */
@@ -844,7 +844,7 @@ export async function runAgyWrapper(
     ((sDir: string, dEnv: Record<string, string | undefined>) =>
       defaultEnsureBackgroundDaemon(sDir, pluginDir, repoRoot, dEnv));
 
-  // Path 2: Already inside `herdr` -> ZERO double-wrapping!
+  // Path 2: already inside a herdr pane -> run agy right here
   if (classification.route === "in-herdr-interactive") {
     ensureDaemon(stateDir, hostEnv);
     const res = await spawnInherit([realAgy, ...argv], { cwd, env: bypassEnv });

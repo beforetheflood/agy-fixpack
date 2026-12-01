@@ -232,7 +232,7 @@ agy-fixpack feature uninstall <featureId>
 | `stop-guard` | T1 | Off | `enabled=true\|false`, `verifyCmd=auto\|<command>\|""` |
 | `session-binding` | T1 | On | `enabled=true\|false` (reads `HC_TERMINAL_ID` and `HERDR_PANE_ID`) |
 | `agy-shim` | T2 | Off | `enabled=true\|false` (wrapper named `agy` placed first on your PATH) |
-| `compaction` | T2 | On | `contextCap=400000` (`30000–450000`), `rawUserTailTokens=20000`, `strategy=clear-splice\|native-compact` |
+| `compaction` | T2 | On | `contextCap=400000` (`30000–450000`), `rawUserTailTokens=20000`, `summaryTimeoutMs=60000` (how long the session may take to write its summary), `strategy=clear-splice\|native-compact` |
 | `keepalive` | T2 | On | `enabled=true\|false`, `intervalsSec=195`, `maxPingsPerIdle=5`, `minTokensRoi=120000`, `compactOnMaxPings=false` (Idle-to-Compact) |
 | `safety-monitor` | T2 | On | `enabled=true\|false` (`429` bursts, silent token burn, redacted cloud safety logs) |
 

@@ -231,7 +231,7 @@ agy-fixpack feature uninstall <功能ID>
 | `stop-guard` | T1 | 关 | `enabled=true\|false`、`verifyCmd=auto\|<命令>\|""` |
 | `session-binding` | T1 | 开 | `enabled=true\|false`（读取 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`） |
 | `agy-shim` | T2 | 关 | `enabled=true\|false`（在 PATH 最前面放一个名为 `agy` 的包装器） |
-| `compaction` | T2 | 开 | `contextCap=400000`（`30000–450000`）、`rawUserTailTokens=20000`、`strategy=clear-splice\|native-compact` |
+| `compaction` | T2 | 开 | `contextCap=400000`（`30000–450000`）、`rawUserTailTokens=20000`、`summaryTimeoutMs=60000`（会话写摘要的最长等待时间）、`strategy=clear-splice\|native-compact` |
 | `keepalive` | T2 | 开 | `enabled=true\|false`、`intervalsSec=195`、`maxPingsPerIdle=5`、`minTokensRoi=120000`、`compactOnMaxPings=false`（Idle-to-Compact） |
 | `safety-monitor` | T2 | 开 | `enabled=true\|false`（`429` 突发、静默消耗 token、脱敏的云端安全日志） |
 
