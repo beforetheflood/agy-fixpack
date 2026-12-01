@@ -1919,7 +1919,7 @@ function classifyFileMutation(n, args, st, opts) {
       const pr = checkPathWord(tgt, "meta", st, ctx);
       if (pr.verdict !== "approve") r = worst(r, grey(`symlink target is sensitive (${tgt.text})`));
       const abs = resolvePath(expandHomeAndEnv(tgt.text, ctx), ctx, st.base);
-      if (isHostCredential(ctx, abs)) r = worst(r, grey(`symlink to credential store (${tgt.text})`));
+      if (isHostCredential(ctx, abs)) return deny(`symlink into a host credential store (${tgt.text})`);
     }
     return r;
   }

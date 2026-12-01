@@ -319,6 +319,12 @@ function preflightJsonObjectFile(filePath: string): string | null {
   }
 }
 
+function stripStatusline(sel: ModuleSelections): unknown {
+  const copy = JSON.parse(JSON.stringify(sel)) as Record<string, unknown>;
+  delete copy["statusline"];
+  return copy;
+}
+
 export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesResult {
   const errors = validateModuleSelections(opts.selections);
   if (errors.length > 0) {
@@ -502,7 +508,12 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       pluginVersion: "1.0.0",
       installedAt: prev?.installedAt ?? nowIso,
       updatedAt: nowIso,
-      preset: opts.preset ?? "custom",
+      preset:
+        opts.preset && opts.preset !== "custom"
+          ? opts.preset
+          : (["unattended", "minimal"] as const).find(
+              (p) => JSON.stringify(stripStatusline(normalizedSelections)) === JSON.stringify(stripStatusline(normalizeModuleSelections(PRESET_SELECTIONS[p]))),
+            ) ?? "custom",
       selections: normalizedSelections,
       hooksFilePath: hookStatus.hooksFilePath,
       installedHookKeys: hookStatus.installedKeys,

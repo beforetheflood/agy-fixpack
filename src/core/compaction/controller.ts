@@ -1,5 +1,5 @@
 import { buildInSessionSummaryInstruction } from "../../shared/summary-instruction.mjs";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   COMPACT_SUMMARIZE_MARKER_PREFIX,
@@ -12,7 +12,7 @@ import {
 import { resolveAgyStoreFromHook } from "../agy-binding.ts";
 import { createHerdrBridge, hasPendingPromptDraft, type HerdrBridge } from "../herdr-bridge.ts";
 import { getAgyFixpackState, type AgyFixpackState } from "../state.ts";
-import { extractCompactionBundleAsync, readTranscriptTelemetry } from "./extractor.ts";
+import { extractCompactionBundleAsync, parseAgyTranscriptSteps, readBoundedTail, readTranscriptTelemetry } from "./extractor.ts";
 import { assembleFourLayerHandoff, generatePrecomputedHandoff } from "./summarizer.ts";
 
 export interface CompactionDeps {
@@ -46,6 +46,29 @@ const MAX_HANDOFF_FILES_PER_PANE = 20;
 
 function isIdleStatus(status: HerdrPane["agent_status"] | null | undefined): boolean {
   return status === "idle" || status === "done" || status === null || status === undefined;
+}
+
+/** Genuine user messages after `afterStepIndex` (synthetic agy-fixpack markers and summary acks excluded). */
+export function readUserMessagesAfter(transcriptPath: string, afterStepIndex: number | null | undefined): string[] {
+  try {
+    const { text } = readBoundedTail(transcriptPath, 512 * 1024);
+    const steps = parseAgyTranscriptSteps(text);
+    const out: string[] = [];
+    for (const st of steps) {
+      if (typeof afterStepIndex === "number" && st.stepIndex <= afterStepIndex) continue;
+      if (!/USER_INPUT|user_input/i.test(st.type)) continue;
+      const body = String(st.content || "")
+        .replace(/<\/?USER_REQUEST>/g, "")
+        .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
+        .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, "")
+        .trim();
+      if (!body || /^\[AGY_(?:FIXPACK|NEXT)_[A-Z_]+:/.test(body)) continue;
+      out.push(body.replace(/\s+/g, " ").slice(0, 2000));
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function brainRootOf(transcriptPath: string): string {
@@ -575,6 +598,36 @@ export async function executeCompactionForPane(
           handoffFile,
           message: `Deferred /clear: user began typing a draft during summary generation (handoff saved at ${handoffFile}).`,
         };
+      }
+    }
+
+    // CP-07: a message the user sent after the summary snapshot runs in the OLD generation; never wipe it with
+    // /clear while that turn is running, and copy every late user message into the handoff so nothing is lost.
+    if (getPaneStatus) {
+      const liveNow = await getPaneStatus(pane.pane_id).catch(() => null);
+      if (liveNow === "working" || liveNow === "blocked") {
+        return {
+          ok: false,
+          paneId: pane.pane_id,
+          strategy: "clear-splice",
+          summarizerUsed,
+          usedPrecomputed,
+          tokensBefore,
+          handoffFile,
+          message: `Deferred /clear: the pane is ${liveNow} (a user turn arrived during compaction); will retry on a later tick.`,
+        };
+      }
+    }
+    if (oldTranscriptPath) {
+      const late = readUserMessagesAfter(oldTranscriptPath, handoff.lastStepIndex);
+      if (late.length > 0) {
+        try {
+          appendFileSync(
+            handoffFile,
+            ["", "## Messages received during compaction (verbatim, newest last)", "", ...late.map((m) => `- ${m}`), ""].join("\n"),
+            "utf8",
+          );
+        } catch {}
       }
     }
 

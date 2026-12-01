@@ -348,7 +348,7 @@ export function evaluateStopGate(payload, opts = {}) {
     opts.verifyCmd ?? process.env.AGY_FIXPACK_VERIFY_CMD ?? process.env.AGY_NEXT_VERIFY_CMD ?? readConfiguredVerifyCmd(stateDir)
   ).trim();
   const verifyCmd = configured === "auto" ? detectProjectVerifyCmd(cwd) : configured;
-  if (!verifyCmd) return { decision: "allow" };
+  if (!verifyCmd) return { decision: "allow", reason: "no verification command configured or detected" };
 
   const conversationId = payload?.conversationId || payload?.conversation_id || null;
   const maxRetries = Math.max(1, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
@@ -373,14 +373,14 @@ export function evaluateStopGate(payload, opts = {}) {
     if (stateDir && conversationId) {
       writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null });
     }
-    return { decision: "allow" };
+    return { decision: "allow", reason: "workspace has no uncommitted changes" };
   }
 
   // Optional 3-strike failure ledger release so broken-tool loops reach the user
   if (stateDir && conversationId && opts.failureLedger !== false) {
     const ledger = checkFailureLedger(stateDir, conversationId, strikeLimit);
     if (ledger.struck) {
-      return { decision: "allow" };
+      return { decision: "allow", reason: `released: tool ${ledger.tool} failed ${ledger.count} times in a row` };
     }
   }
 
@@ -388,7 +388,7 @@ export function evaluateStopGate(payload, opts = {}) {
 
   // Bounded retry cap per conversation
   if (stateDir && conversationId && state.retries >= maxRetries) {
-    return { decision: "allow" };
+    return { decision: "allow", reason: `released after ${state.retries}/${maxRetries} verification retries` };
   }
 
   // No-progress stall guard: if continuation produced zero workspace change, release to user
@@ -400,7 +400,7 @@ export function evaluateStopGate(payload, opts = {}) {
     fingerprint &&
     state.lastFingerprint === fingerprint
   ) {
-    return { decision: "allow" };
+    return { decision: "allow", reason: "released: no workspace progress since the last retry (stall)" };
   }
 
   try {
@@ -412,7 +412,7 @@ export function evaluateStopGate(payload, opts = {}) {
     if (stateDir && conversationId) {
       writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null });
     }
-    return { decision: "allow" };
+    return { decision: "allow", reason: `verification passed: ${verifyCmd}` };
   } catch (err) {
     const nextRetries = state.retries + 1;
     if (stateDir && conversationId) {
@@ -461,6 +461,25 @@ export function detectProjectVerifyCmd(cwd) {
   return "";
 }
 
+/** Append the stop decision to <state>/debug/events.jsonl so releases and retries are auditable (SG-02/03). */
+function logStopDecision(stateDir, payload, result) {
+  if (!stateDir) return;
+  try {
+    const dir = join(resolvePluginDir(stateDir), "debug");
+    mkdirSync(dir, { recursive: true });
+    const entry = {
+      ts: new Date().toISOString(),
+      category: "stop-guard",
+      event: "check",
+      level: result.decision === "continue" ? "warn" : "info",
+      sessionId: payload?.conversationId || undefined,
+      summary: `decision=${result.decision}`,
+      data: { decision: result.decision, reason: String(result.reason || result.why || "").slice(0, 400), terminationReason: payload?.terminationReason ?? null },
+    };
+    writeFileSync(join(dir, "events.jsonl"), JSON.stringify(entry) + "\n", { flag: "a" });
+  } catch {}
+}
+
 function isMainModule() {
   if (!process.argv[1]) return false;
   const target = pathToFileURL(resolve(process.argv[1])).href;
@@ -487,6 +506,7 @@ async function main() {
   }
   const result = evaluateStopGate(payload);
   process.stdout.write(JSON.stringify(result) + "\n");
+  logStopDecision(DEFAULT_STATE_DIR, payload, result);
 }
 
 if (isMainModule()) {

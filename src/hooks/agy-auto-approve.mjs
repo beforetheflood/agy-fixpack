@@ -194,7 +194,11 @@ export async function decidePreToolUse(payload, opts = {}) {
   } catch (err) {
     return { decision: fallback, reason: `L2 judge error (${err?.message || err}); L3 fallback -> ${fallback}`, layer: "L3" };
   }
-  if (judged?.decision === "allow" || judged?.decision === "auto_approve") return { decision: "auto_approve", reason: judged.reason, layer: "L2" };
+  if (judged?.decision === "allow" || judged?.decision === "auto_approve") {
+    // Record the user words the approval rests on, so the decision log is auditable (AA-05).
+    const said = typeof payload?.lastUserInput === "string" ? payload.lastUserInput.replace(/\s+/g, " ").trim().slice(0, 160) : "";
+    return { decision: "auto_approve", reason: said ? `${judged.reason} (user said: "${said}")` : judged.reason, layer: "L2" };
+  }
   if (judged?.decision === "deny" && !/L3 fallback/i.test(judged.reason || "")) return { decision: "deny", reason: judged.reason, layer: "L2" };
   return { decision: fallback, reason: judged?.reason || `L2 escalated; L3 fallback -> ${fallback}`, layer: "L3" };
 }

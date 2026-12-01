@@ -296,7 +296,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
           { isSubagent: true, terminationReason: "NO_TOOL_CALL", cwd: "/repo" },
           { verifyCmd: "bun test", hasDirtyChanges: () => true, runVerify: () => { throw new Error("fail"); } },
         ),
-      ).toEqual({ decision: "allow" });
+      ).toMatchObject({ decision: "allow" });
 
       const subTr = join(tmp, "sub-transcript.jsonl");
       writeFileSync(subTr, JSON.stringify({ type: "SYSTEM", content: "You are a subagent assigned to inspect tests." }) + "\n");
@@ -306,7 +306,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
           { terminationReason: "NO_TOOL_CALL", cwd: "/repo", transcriptPath: subTr },
           { verifyCmd: "bun test", hasDirtyChanges: () => true, runVerify: () => { throw new Error("fail"); } },
         ),
-      ).toEqual({ decision: "allow" });
+      ).toMatchObject({ decision: "allow" });
 
       for (const prompt of ["/goal finish overnight refactor", "/swarm fix all bugs"]) {
         expect(
@@ -314,7 +314,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
             { terminationReason: "NO_TOOL_CALL", lastUserInput: prompt, cwd: "/repo" },
             { verifyCmd: "bun test", hasDirtyChanges: () => true, runVerify: () => { throw new Error("fail"); } },
           ),
-        ).toEqual({ decision: "allow" });
+        ).toMatchObject({ decision: "allow" });
       }
 
       // Synthetic [AGY_FIXPACK_*] and legacy [AGY_NEXT_*] markers both skip
@@ -326,7 +326,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
             { terminationReason: "NO_TOOL_CALL", continuationActive: false, cwd: "/repo", transcriptPath: synthTr },
             { verifyCmd: "bun test", hasDirtyChanges: () => true, runVerify: () => { throw new Error("should not run"); } },
           ),
-        ).toEqual({ decision: "allow" });
+        ).toMatchObject({ decision: "allow" });
       }
 
       // Bounded 3-retry cap
@@ -346,7 +346,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
       expect(runRetry().decision).toBe("continue");
       expect(runRetry().decision).toBe("continue");
       expect(runRetry().decision).toBe("continue");
-      expect(runRetry()).toEqual({ decision: "allow" });
+      expect(runRetry()).toMatchObject({ decision: "allow" });
       expect(existsSync(join(stateDir, "agy-fixpack", "stop-state", "conv-retry-3.json"))).toBe(true);
 
       // No-progress stall guard
@@ -363,7 +363,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
         );
       expect(stallRun().decision).toBe("continue");
       expect(verifyCalls).toBe(1);
-      expect(stallRun()).toEqual({ decision: "allow" });
+      expect(stallRun()).toMatchObject({ decision: "allow" });
       expect(verifyCalls).toBe(1);
 
       // 3-strike failure ledger release
@@ -376,7 +376,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
           { conversationId: "conv-3strike", terminationReason: "NO_TOOL_CALL", cwd: "/repo" },
           { stateDir, verifyCmd: "bun test", getWorkspaceFingerprint: () => "fp-strike", runVerify: () => { throw new Error("fail"); } },
         ),
-      ).toEqual({ decision: "allow" });
+      ).toMatchObject({ decision: "allow" });
 
       // Real git repo + real node subprocess stall release
       const gitRepo = join(tmp, "repo");
@@ -397,7 +397,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
 
       const p2 = runNodeHook("agy-stop-guard.mjs", ["--state-dir", stateDir], subPayload, subEnv);
       expect(p2.status).toBe(0);
-      expect(JSON.parse(p2.stdout.trim())).toEqual({ decision: "allow" });
+      expect(JSON.parse(p2.stdout.trim())).toMatchObject({ decision: "allow" });
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

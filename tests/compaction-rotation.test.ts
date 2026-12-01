@@ -4,7 +4,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executeCompactionForPane } from "../src/core/compaction/controller.ts";
+import { executeCompactionForPane, readUserMessagesAfter } from "../src/core/compaction/controller.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 import type { HerdrPane } from "../src/shared/types.ts";
 
@@ -42,6 +42,20 @@ describe("compaction: /clear rotation without an immediate SessionStart (V2 CP-0
       expect(res.ok).toBe(true);
       expect(sent.some((l) => l.includes("AGY-FIXPACK HANDOFF"))).toBe(true);
       expect(store.getPane("p1")?.sessionId).toBe("22222222-aaaa-bbbb-cccc-000000000002");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("collects genuine user messages that arrived after the summary snapshot (CP-07)", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-fp-late-"));
+    try {
+      const tx = join(root, "t.jsonl");
+      writeFileSync(tx, [
+        { step_index: 3, type: "USER_INPUT", content: "<USER_REQUEST>\nold\n</USER_REQUEST>" },
+        { step_index: 5, type: "USER_INPUT", content: "<USER_REQUEST>\n[AGY_FIXPACK_COMPACT_SUMMARIZE:x] write summary\n</USER_REQUEST>" },
+        { step_index: 7, type: "USER_INPUT", content: "<USER_REQUEST>\nremember marker ALPHA-99\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>" },
+      ].map((o) => JSON.stringify(o)).join("\n") + "\n");
+      expect(readUserMessagesAfter(tx, 4)).toEqual(["remember marker ALPHA-99"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -718,13 +718,18 @@ export function uninstallAgyFixpackStatusLine(opts: {
     return { status: getStatusLineInstallStatus(home), restored: false, removed: false };
   }
 
+  // The pre-install backup is shared with the output-filter allow rule: while that rule is still managed,
+  // keep the backup for the final restore instead of consuming it here (IN-03).
+  const keepBackup = hasOutputFilterPermission(home);
+  const write = (data: HooksFileMap) =>
+    keepBackup ? writeHooksJson(settingsFilePath, data) : writeJsonWithByteExactRestore(settingsFilePath, data, opts.stateDir, "settings");
   if (opts.hadPrevious && opts.previousValue !== undefined) {
     settings["statusLine"] = opts.previousValue;
-    writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
+    write(settings);
     return { status: getStatusLineInstallStatus(home), restored: true, removed: false };
   }
 
   delete settings["statusLine"];
-  writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
+  write(settings);
   return { status: getStatusLineInstallStatus(home), restored: false, removed: true };
 }
