@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -13,6 +13,7 @@ import { daemonPidFilePath, parseDaemonPidFile, probeDaemonPid, type DaemonPidVe
 import { resolveHcBinary } from "./herdr-bridge.ts";
 import { defaultShimDir, resolveRealAgyBinary } from "./shim-manager.ts";
 import { AgyFixpackState, defaultAgyFixpackStateDir } from "./state.ts";
+import { planWindowsBatchSpawn } from "./windows-batch.ts";
 
 export const AGY_META_SUBCOMMANDS = new Set([
   "acp",
@@ -157,7 +158,7 @@ export function classifyAgyInvocation(
       continue;
     }
 
-    if (!afterDoubleDash && arg.startsWith("-")) {
+    if (!afterDoubleDash && isFlagShaped(arg)) {
       if (arg === "-h" || arg === "--help" || arg === "-v" || arg === "--version") {
         hasMetaFlag = true;
         continue;
@@ -179,11 +180,6 @@ export function classifyAgyInvocation(
 
       if (PRINT_FLAGS.has(arg)) {
         hasPrintFlag = true;
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith("-")) {
-          headlessPrompt = next;
-          i += 1;
-        }
         continue;
       }
 
@@ -204,9 +200,11 @@ export function classifyAgyInvocation(
     // First positional token
     if (subcommand === null && !hasPrintFlag && !afterDoubleDash) {
       subcommand = arg;
-    } else if (hasPrintFlag && headlessPrompt === null) {
-      headlessPrompt = arg;
     }
+  }
+  if (hasPrintFlag && headlessPrompt === null) {
+    const loc = locateHeadlessPrompt(argv);
+    if (loc.promptIndex >= 0) headlessPrompt = argv[loc.promptIndex]!;
   }
 
   if (env["AGY_FIXPACK_BYPASS"] === "1") {
@@ -387,29 +385,95 @@ export function rewriteConversationArg(argv: readonly string[], mappedId: string
   return out;
 }
 
+/**
+ * Option-shaped tokens (`-c`, `--sandbox`, `--model=x`). Anything else that merely starts with "-"
+ * (`- fix A`, `-- notes`, `-1 is wrong`) is text, e.g. a headless prompt.
+ */
+function isFlagShaped(arg: string): boolean {
+  return arg === "--" || /^--?[A-Za-z][A-Za-z0-9_-]*(?:=[\s\S]*)?$/.test(arg);
+}
+
+/**
+ * Finds the headless prompt token in `argv`: the value right after `-p`/`--print`/`--prompt` unless that is
+ * an option, otherwise the first positional after the print flag, otherwise the first positional before it
+ * (`agy "task" -p`). `promptIndex` is -1 when the prompt is inline (`--print=task`) or absent.
+ */
+function locateHeadlessPrompt(argv: readonly string[]): { printIndex: number; promptIndex: number; inline: boolean } {
+  let printIndex = -1;
+  let promptIndex = -1;
+  let inline = false;
+  const positionals: number[] = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (afterDoubleDash || !isFlagShaped(arg)) {
+      positionals.push(i);
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0) {
+      if (printIndex < 0 && PRINT_FLAGS.has(arg.slice(0, eqIdx))) {
+        printIndex = i;
+        inline = true;
+      }
+      continue;
+    }
+    if (PRINT_FLAGS.has(arg)) {
+      if (printIndex >= 0) continue;
+      printIndex = i;
+      const next = argv[i + 1];
+      if (next !== undefined && !isFlagShaped(next)) {
+        promptIndex = i + 1;
+        i += 1;
+      }
+      continue;
+    }
+    if ((FLAGS_WITH_VALUE.has(arg) || CONVERSATION_FLAGS.has(arg)) && argv[i + 1] !== undefined) {
+      i += 1;
+    }
+  }
+  if (printIndex >= 0 && !inline && promptIndex < 0 && positionals.length > 0) {
+    promptIndex = positionals.find((idx) => idx > printIndex) ?? positionals[0]!;
+  }
+  return { printIndex, promptIndex, inline };
+}
+
 export function buildNextHeadlessArgs(
   originalArgv: readonly string[],
   bootstrapPrompt: string,
 ): string[] {
   const out: string[] = [];
-  let replacedPrint = false;
-  let consumedPrintValue = false;
+  const loc = locateHeadlessPrompt(originalArgv);
+  let afterDoubleDash = false;
 
   for (let i = 0; i < originalArgv.length; i += 1) {
     const arg = originalArgv[i]!;
-    if (CONTINUE_FLAGS.has(arg)) {
+    // The previous prompt is replaced by the bootstrap prompt, wherever it stood.
+    if (i === loc.promptIndex) continue;
+    if (i === loc.printIndex) {
+      const eqIdx = arg.indexOf("=");
+      out.push(eqIdx > 0 ? arg.slice(0, eqIdx) : arg, bootstrapPrompt);
       continue;
     }
+    if (afterDoubleDash || !isFlagShaped(arg)) {
+      out.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      afterDoubleDash = true;
+      out.push(arg);
+      continue;
+    }
+    if (CONTINUE_FLAGS.has(arg)) continue;
     const eqIdx = arg.indexOf("=");
     if (eqIdx > 0) {
       const flag = arg.slice(0, eqIdx);
-      if (CONVERSATION_FLAGS.has(flag)) continue;
-      if (PRINT_FLAGS.has(flag)) {
-        out.push(flag, bootstrapPrompt);
-        replacedPrint = true;
-        consumedPrintValue = true;
-        continue;
-      }
+      // Duplicate print flags or a stale conversation pointer must not leak into the next generation.
+      if (CONVERSATION_FLAGS.has(flag) || PRINT_FLAGS.has(flag)) continue;
       out.push(arg);
       continue;
     }
@@ -418,27 +482,18 @@ export function buildNextHeadlessArgs(
       continue;
     }
     if (PRINT_FLAGS.has(arg)) {
-      out.push(arg, bootstrapPrompt);
-      replacedPrint = true;
-      if (originalArgv[i + 1] !== undefined && !originalArgv[i + 1]!.startsWith("-")) {
-        consumedPrintValue = true;
-        i += 1;
-      }
+      const next = originalArgv[i + 1];
+      if (next !== undefined && !isFlagShaped(next) && i + 1 !== loc.promptIndex) i += 1;
       continue;
     }
     if (FLAGS_WITH_VALUE.has(arg) && originalArgv[i + 1] !== undefined) {
       out.push(arg, originalArgv[++i]!);
       continue;
     }
-    // Skip trailing positional prompt when `-p` was separated from its prompt by other flags (e.g. `agy -p -c "prompt"`)
-    if (replacedPrint && !consumedPrintValue && !arg.startsWith("-")) {
-      consumedPrintValue = true;
-      continue;
-    }
     out.push(arg);
   }
 
-  if (!replacedPrint) {
+  if (loc.printIndex < 0) {
     out.push("-p", bootstrapPrompt);
   }
   return out;
@@ -460,20 +515,15 @@ function cleanEnv(env: Record<string, string | undefined>): Record<string, strin
   return out;
 }
 
-function wrapWindowsBatchCmd(cmd: string[], platform: NodeJS.Platform = process.platform): string[] {
-  if (platform === "win32" && cmd.length > 0 && /\.(?:cmd|bat)$/i.test(cmd[0]!)) {
-    return ["cmd.exe", "/d", "/c", ...cmd];
-  }
-  return cmd;
-}
-
 async function defaultSpawnInherit(
   cmd: string[],
   opts: { cwd: string; env: Record<string, string | undefined> },
 ): Promise<SpawnInheritResult> {
-  const proc = Bun.spawn(wrapWindowsBatchCmd(cmd), {
+  const plan = planWindowsBatchSpawn(cmd);
+  const proc = Bun.spawn(plan.cmd, {
     cwd: opts.cwd,
     env: cleanEnv(opts.env),
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
@@ -486,9 +536,11 @@ async function defaultSpawnCapture(
   cmd: string[],
   opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number },
 ): Promise<SpawnCaptureResult> {
-  const proc = Bun.spawn(wrapWindowsBatchCmd(cmd), {
+  const plan = planWindowsBatchSpawn(cmd);
+  const proc = Bun.spawn(plan.cmd, {
     cwd: opts.cwd,
     env: cleanEnv(opts.env),
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -653,6 +705,25 @@ function parseSentinelFile(filePath: string): {
   }
 }
 
+const HANDOFF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Headless handoff files are read once by the next generation; drop the ones left by old relay runs. */
+function pruneStaleHandoffs(handoffDir: string, nowMs: number): void {
+  let names: string[];
+  try {
+    names = readdirSync(handoffDir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!/^headless-gen-\d+-.+\.md$/.test(name)) continue;
+    const file = join(handoffDir, name);
+    try {
+      if (nowMs - statSync(file).mtimeMs > HANDOFF_RETENTION_MS) rmSync(file, { force: true });
+    } catch {}
+  }
+}
+
 function parseHcRunAddress(stdout: string): string | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
@@ -806,6 +877,7 @@ export async function runAgyWrapper(
   mkdirSync(handoffDir, { recursive: true });
 
   const originalObjective = classification.headlessPrompt ?? "Continue the task from the handoff.";
+  pruneStaleHandoffs(handoffDir, Date.now());
   let lastExitCode = 0;
 
   for (let gen = 1; gen <= maxGens; gen += 1) {
@@ -837,7 +909,10 @@ export async function runAgyWrapper(
     // The model may answer the summary request with SUMMARY_WRITTEN and end its turn before any further
     // PreInvocation fires: a written summary file still means "relay", never "task finished".
     const inSessionSummaryFile = sentinel?.summaryFile ?? (request?.summaryFile && existsSync(request.summaryFile) ? request.summaryFile : null);
-    if (!sentinel && request && inSessionSummaryFile) {
+    // A summary request means the cap was reached in this generation. When the model ended its turn without
+    // writing the summary (plan mode, restricted tools, refusal), that is still a relay: the external
+    // summarizer below takes over instead of reporting the unfinished task as done.
+    if (!sentinel && request) {
       sentinel = { sessionId: request.sessionId, transcriptPath: request.transcriptPath, usedTokens: request.usedTokens, summaryFile: inSessionSummaryFile };
     }
     let inSessionSummary: string | null = null;
@@ -896,7 +971,8 @@ export async function runAgyWrapper(
     }
 
     const bundleTokens = sentinel.usedTokens ?? bundle.telemetry.usedTokens;
-    const handoffFile = join(handoffDir, `headless-gen-${gen + 1}-${nowFn()}.md`);
+    // Unique per relay run (pid + random nonce) so concurrent headless relays never share a handoff file.
+    const handoffFile = join(handoffDir, `headless-gen-${gen + 1}-${nonce}.md`);
     writeFileSync(
       handoffFile,
       [fullHandoffPrompt, "", "# Original Task (verbatim)", "", originalObjective].join("\n") + "\n",

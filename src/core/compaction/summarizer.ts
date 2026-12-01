@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AgyFixpackConfig, PrecomputedHandoff } from "../../shared/types.ts";
 import { extractCompactionBundleAsync, type ExtractedCompactionBundle } from "./extractor.ts";
 import { resolveRealAgyBinary } from "../shim-manager.ts";
+import { planWindowsBatchSpawn } from "../windows-batch.ts";
 
 export const SUMMARY_TEMPLATE = `## Objective
 <1-3 sentences stating the primary engineering goal and current scope.>
@@ -105,28 +106,28 @@ async function summarizeViaAgyCli(
   const agyBin = resolveRealAgyBinary({ env: process.env }) ?? "agy";
 
   const runOnce = async (): Promise<string> => {
-    const proc = Bun.spawn(
-      [
-        agyBin,
-        "--model",
-        model,
-        "--mode",
-        "plan",
-        "--sandbox",
-        "--disable-slash-commands",
-        "--print-timeout",
-        `${timeoutSec}s`,
-        "-p",
-        shortInstruction,
-      ],
-      {
-        cwd: callDir,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: childEnv,
-        windowsHide: true,
-      },
-    );
+    // On Windows the resolved agy may be agy.cmd / agy.bat, which only runs through cmd.exe.
+    const plan = planWindowsBatchSpawn([
+      agyBin,
+      "--model",
+      model,
+      "--mode",
+      "plan",
+      "--sandbox",
+      "--disable-slash-commands",
+      "--print-timeout",
+      `${timeoutSec}s`,
+      "-p",
+      shortInstruction,
+    ]);
+    const proc = Bun.spawn(plan.cmd, {
+      cwd: callDir,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: childEnv,
+      windowsHide: true,
+      windowsVerbatimArguments: plan.windowsVerbatimArguments,
+    });
 
     const timer = setTimeout(() => {
       try { proc.kill(); } catch {}

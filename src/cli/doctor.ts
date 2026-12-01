@@ -651,7 +651,6 @@ function extractStepUsageAndTime(raw: Record<string, unknown>): {
 
   const nested = (raw["usage"] ?? raw["token_usage"]) as Record<string, unknown> | undefined;
   const src = nested && typeof nested === "object" ? nested : raw;
-  const inputTokens = readNum(src, ["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"]);
   const cacheReadTokens = readNum(src, [
     "cache_read_input_tokens",
     "cache_read_tokens",
@@ -663,9 +662,16 @@ function extractStepUsageAndTime(raw: Record<string, unknown>): {
   const cacheCreationTokens = readNum(src, [
     "cache_creation_input_tokens",
     "cache_creation_tokens",
+    "cache_write_tokens",
     "cachedWriteTokens",
     "cacheCreationTokens",
   ]);
+  // Same rule as the extractor: agy's `input_tokens` excludes the cached part, raw `prompt*` counts include it.
+  const exclusiveInput = readNum(src, ["input_tokens", "inputTokens"]);
+  const inclusivePrompt = readNum(src, ["prompt_tokens", "promptTokens", "promptTokenCount", "prompt_token_count"]);
+  const inputTokens = exclusiveInput > 0 || inclusivePrompt === 0
+    ? exclusiveInput
+    : Math.max(0, inclusivePrompt - cacheReadTokens);
   const totalPromptTokens = inputTokens + cacheReadTokens + cacheCreationTokens;
   if (totalPromptTokens <= 0) return null;
   return { createdAtMs, totalPromptTokens, cacheReadTokens };

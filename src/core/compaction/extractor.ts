@@ -56,6 +56,7 @@ export const TRANSCRIPT_LEVELS = [0, 1, 2, 3, 4] as const;
 export const TRANSCRIPT_CLIP = 2_000;
 const ERROR_LINE_RE = /(?:error|exception|failed|exit code [1-9]|traceback|panic|ERR!|TS\d{4})/i;
 const TELEMETRY_TAIL_BYTES = 256 * 1024;
+const TELEMETRY_TAIL_WINDOWS = [TELEMETRY_TAIL_BYTES, 1024 * 1024, 4 * 1024 * 1024] as const;
 const MAX_TELEMETRY_CACHE = 32;
 
 const telemetryCache = new Map<string, { sig: string; value: TokenTelemetry }>();
@@ -173,7 +174,6 @@ function parseUsage(raw: Record<string, unknown>): AgyTranscriptStep["usage"] {
     return 0;
   };
 
-  const inputTokens = num(["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"]);
   const outputTokens = num(["output_tokens", "completion_tokens", "candidatesTokenCount", "outputTokens"]);
   const cacheReadTokens = num([
     "cache_read_input_tokens",
@@ -186,9 +186,18 @@ function parseUsage(raw: Record<string, unknown>): AgyTranscriptStep["usage"] {
   const cacheCreationTokens = num([
     "cache_creation_input_tokens",
     "cache_creation_tokens",
+    "cache_write_tokens",
     "cachedWriteTokens",
     "cacheCreationTokens",
   ]);
+  // `inputTokens` is normalised to the UNCACHED prompt part, so context = input + cacheRead + cacheCreation.
+  // agy writes `input_tokens` already without the cached part (e.g. 2496 input + 8272 cache_read after a
+  // 10329-token first turn); raw Gemini/OpenAI `prompt*` counts include the cached tokens and are reduced.
+  const exclusiveInput = num(["input_tokens", "inputTokens"]);
+  const inclusivePrompt = num(["prompt_tokens", "promptTokens", "promptTokenCount", "prompt_token_count"]);
+  const inputTokens = exclusiveInput > 0 || inclusivePrompt === 0
+    ? exclusiveInput
+    : Math.max(0, inclusivePrompt - cacheReadTokens);
 
   if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheCreationTokens === 0) return null;
   return { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens };
@@ -348,9 +357,19 @@ export function readTranscriptTelemetry(transcriptPath: string): TokenTelemetry 
       return cached.value;
     }
 
-    const { text, fullFile, fileSize } = readBoundedTail(transcriptPath, TELEMETRY_TAIL_BYTES);
-    const steps = parseAgyTranscriptSteps(text);
-    const telemetry = computeTokenTelemetry(steps);
+    // A single huge tool output can push every usage-bearing PLANNER_RESPONSE out of a small tail, so the
+    // window grows until a usage record is found (same idea as the headless cap hook).
+    let telemetry: TokenTelemetry | null = null;
+    let fullFile = false;
+    let fileSize = 0;
+    for (const windowBytes of TELEMETRY_TAIL_WINDOWS) {
+      const tail = readBoundedTail(transcriptPath, windowBytes);
+      fullFile = tail.fullFile;
+      fileSize = tail.fileSize;
+      telemetry = computeTokenTelemetry(parseAgyTranscriptSteps(tail.text));
+      if (telemetry.source === "usage" || fullFile) break;
+    }
+    if (!telemetry) return null;
 
     if (telemetry.source === "estimated" && !fullFile && fileSize > TELEMETRY_TAIL_BYTES) {
       const scaled = Math.ceil(fileSize / 5);

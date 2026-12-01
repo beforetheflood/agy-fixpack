@@ -125,7 +125,7 @@ function parseUsageTotalFromLines(lines) {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
     if (!line || !line.startsWith("{")) continue;
-    if (!/usage|input_tokens|prompt_tokens|promptTokens|inputTokens/i.test(line)) continue;
+    if (!/usage|input_tokens|prompt_tokens|promptTokens|promptTokenCount|prompt_token_count|inputTokens/i.test(line)) continue;
     try {
       const entry = JSON.parse(line);
       const src = (entry.usage && typeof entry.usage === "object")
@@ -139,10 +139,15 @@ function parseUsageTotalFromLines(lines) {
         }
         return 0;
       };
-      const input = num(["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"]);
       const cacheRead = num(["cache_read_tokens", "cache_read_input_tokens", "cached_content_token_count", "cachedContentTokenCount", "cacheReadTokens", "cachedReadTokens"]);
-      const cacheCreate = num(["cache_creation_tokens", "cache_creation_input_tokens", "cacheCreationTokens", "cachedWriteTokens"]);
-      const total = input + cacheRead + cacheCreate;
+      const cacheCreate = num(["cache_creation_tokens", "cache_creation_input_tokens", "cache_write_tokens", "cacheCreationTokens", "cachedWriteTokens"]);
+      // agy records `input_tokens` WITHOUT the cached part (next to `cache_read_tokens`), so the context is
+      // the sum. Raw Gemini/OpenAI `prompt*` counts already include the cached tokens and are used as-is.
+      const exclusiveInput = num(["input_tokens", "inputTokens"]);
+      const inclusivePrompt = num(["prompt_tokens", "promptTokens", "promptTokenCount", "prompt_token_count"]);
+      const total = exclusiveInput > 0 || inclusivePrompt === 0
+        ? exclusiveInput + cacheRead + cacheCreate
+        : Math.max(inclusivePrompt, cacheRead) + cacheCreate;
       if (total > 0) return total;
     } catch {
       // ignore partial/malformed line
@@ -315,7 +320,7 @@ export function evaluateHeadlessCap(payload, options = {}) {
         const artifactDir = typeof payload?.artifactDirectoryPath === "string" && payload.artifactDirectoryPath ? payload.artifactDirectoryPath : "";
         const baseDir = artifactDir && existsSync(artifactDir) ? artifactDir : (payload?.cwd && existsSync(payload.cwd) ? payload.cwd : dirname(headlessSentinel));
         const summaryFile = join(baseDir, `.agy-fixpack-summary-${nonce}.tmp.md`);
-        writeSentinelAtomic(requestFile, {
+        const requested = writeSentinelAtomic(requestFile, {
           conversationId: convId,
           transcriptPath,
           summaryFile,
@@ -325,7 +330,9 @@ export function evaluateHeadlessCap(payload, options = {}) {
           requestedAtInvocation: typeof payload?.invocationNum === "number" ? payload.invocationNum : null,
           timestamp: new Date().toISOString(),
         });
-        return {
+        // Without a recorded request every later PreInvocation would inject the instruction again; fall
+        // through to the hard stop instead and let the wrapper's external summarizer write the handoff.
+        if (requested) return {
           terminationBehavior: "",
           injectSteps: [
             {
