@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 function pathEntries(env, platform) {
@@ -23,6 +23,7 @@ function pathEntries(env, platform) {
  * .cmd/.bat files without a shell (EINVAL), and the shell route needs careful escaping.
  */
 export function findBunBinary(env = process.env, platform = process.platform, exists = existsSync) {
+  const { join } = platform === "win32" ? win32 : posix;
   const dirs = pathEntries(env, platform);
   const exeNames = platform === "win32" ? ["bun.exe", "bun"] : ["bun"];
   for (const dir of dirs) {
@@ -58,7 +59,8 @@ export function resolveBatchShimTarget(cmdPath, readFile = (p) => readFileSync(p
   }
   const m = /"%(?:dp0%|~dp0)\\?([^"%\r\n]*?\.exe)"/i.exec(text);
   if (!m) return null;
-  const target = join(dirname(cmdPath), ...m[1].split(/[\\/]+/).filter(Boolean));
+  // A batch shim is a Windows file: always use Windows path rules for it.
+  const target = win32.join(win32.dirname(cmdPath), ...m[1].split(/[\\/]+/).filter(Boolean));
   return exists(target) ? target : null;
 }
 

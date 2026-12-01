@@ -455,7 +455,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     } finally {
       rmSync(tmpHome, { recursive: true, force: true });
     }
-  });
+  }, 30_000); // on Windows uninstall waits up to 10 s for a graceful stop before the hard kill
 
   it("Audit #6: LLM judge parses real agy uppercase USER_INPUT transcripts across turns and scopes allow cache to userIntent", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-judge-"));

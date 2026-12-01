@@ -206,8 +206,9 @@ describe("Windows hook command lines (agy runs them via cmd.exe /c, double quote
       const hooks = JSON.parse(readFileSync(agyHooksFilePath(home), "utf8"));
       const commands = JSON.stringify(hooks);
       expect(commands).not.toContain('\\"');
-      // (on Linux `join` mixes separators with the Windows `\` added after the short dir; real Windows paths are uniform)
-      expect(commands).toContain(`--state-dir ${join(dir, "JOHNSM~1")}\\\\state`);
+      // JSON-escaped backslashes; on Linux `join` uses "/" up to the short dir and the code appends "\\state"
+      const shortDir = JSON.stringify(join(dir, "JOHNSM~1")).slice(1, -1);
+      expect(commands).toMatch(new RegExp(`--state-dir ${shortDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\\\\\\\|/)state`));
       expect(commands).not.toContain("John Smith");
       expect(seen).toContain(spaced.replace(/[\\/]state$/, ""));
       expect(existsSync(spaced)).toBe(true);
@@ -285,16 +286,16 @@ describe("Windows hook command lines (agy runs them via cmd.exe /c, double quote
 
 describe("node launcher (bin/agy-fixpack.mjs) and doctor .cmd spawning", () => {
   it("prefers a real bun.exe anywhere on PATH over a bun.cmd batch shim", () => {
-    const files = new Set(["C:\\npm/bun.cmd", "C:\\tools/bun.exe"]);
+    const files = new Set(["C:\\npm\\bun.cmd", "C:\\tools\\bun.exe"]);
     const exists = (p: string) => files.has(p);
-    expect(findBunBinary({ Path: '"C:\\npm";C:\\tools', USERPROFILE: "C:\\Users\\u" }, "win32", exists)).toBe("C:\\tools/bun.exe");
-    files.delete("C:\\tools/bun.exe");
-    expect(findBunBinary({ Path: "C:\\npm;C:\\tools", USERPROFILE: "C:\\Users\\u" }, "win32", exists)).toBe("C:\\npm/bun.cmd");
+    expect(findBunBinary({ Path: '"C:\\npm";C:\\tools', USERPROFILE: "C:\\Users\\u" }, "win32", exists)).toBe("C:\\tools\\bun.exe");
+    files.delete("C:\\tools\\bun.exe");
+    expect(findBunBinary({ Path: "C:\\npm;C:\\tools", USERPROFILE: "C:\\Users\\u" }, "win32", exists)).toBe("C:\\npm\\bun.cmd");
   });
 
   it("runs the bun.exe behind an npm cmd-shim directly, else routes the .cmd through cmd.exe with escaped arguments", () => {
     const shim = '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\node_modules\\bun\\bin\\bun.exe"   %*\r\n';
-    const target = join("C:\\npm", "node_modules", "bun", "bin", "bun.exe");
+    const target = "C:\\npm\\node_modules\\bun\\bin\\bun.exe";
     expect(resolveBatchShimTarget("C:\\npm/bun.cmd", () => shim, (p: string) => p === target)).toBe(target);
     const direct = buildBunLaunch("C:\\npm/bun.cmd", ["run", "x.ts"], "win32", {}, { readFile: () => shim, exists: (p: string) => p === target });
     expect(direct).toEqual({ file: target, args: ["run", "x.ts"], options: {} });

@@ -440,7 +440,7 @@ describe("doctor: #1890 custom-agent check, CJK Turn-0 prefix audit, volatile ho
       writeFileSync(
         mockAgy,
         process.platform === "win32"
-          ? "@echo off\r\necho MOCK_AGY_ARGS:%*\r\n"
+          ? "@echo off\r\necho MOCK_AGY_ARGS:%~1 %~2 %~3 %~4\r\n" // %~N strips the quotes cmd.exe passes through
           : "#!/bin/sh\necho \"MOCK_AGY_ARGS:$*\"\n",
         { mode: 0o755 },
       );
