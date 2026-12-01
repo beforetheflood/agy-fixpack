@@ -190,11 +190,12 @@ describe("auto-approve decision mapping (real agy semantics: allow=neutral, auto
     expect((await decidePreToolUse(rf("/home/u/repo/.env"), { ...o, mode: "blacklist-only" })).decision).toBe("auto_approve");
     expect((await decidePreToolUse(rf("/home/u/.ssh/id_rsa"), { ...o, mode: "blacklist-only" })).decision).toBe("deny");
   });
-  it("internal summarizer only gets read-only tools", async () => {
-    const env = { AGY_FIXPACK_INTERNAL_SUMMARIZER: "1" };
-    expect((await decidePreToolUse(rf("/home/u/repo/a.ts"), { ...o, env })).decision).toBe("auto_approve");
+  it("the removed internal-summarizer env var no longer changes any decision", async () => {
+    const env = { AGY_FIXPACK_INTERNAL_SUMMARIZER: "1", AGY_NEXT_INTERNAL_SUMMARIZER: "1" };
     const edit = { toolCall: { name: "edit_file", args: { Path: "/home/u/repo/a.ts", Target: "a", Replacement: "b" } }, cwd: "/home/u/repo" };
-    expect((await decidePreToolUse(edit, { ...o, env })).decision).toBe("deny");
+    for (const payload of [rf("/home/u/repo/a.ts"), rf("/home/u/.ssh/id_rsa"), edit]) {
+      expect((await decidePreToolUse(payload, { ...o, env })).decision).toBe((await decidePreToolUse(payload, { ...o, env: {} })).decision);
+    }
   });
   it("L2 verdicts map to auto_approve / deny / L3 fallback", async () => {
     const grey = { toolCall: { name: "run_command", args: { CommandLine: "python scripts/x.py" } }, cwd: "/home/u/repo", workspacePaths: ["/home/u/repo"] };

@@ -18,16 +18,15 @@ import {
 } from "../src/core/shim-manager.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 
-describe("state: 100k-450k contextCap clamping, adaptive precomputeLead & statusline config", () => {
-  it("clamps contextCap to 30k-450k, scales precomputeLead and the raw user tail for small caps, and mirrors config.json", () => {
+describe("state: 100k-450k contextCap clamping, raw user tail scaling & statusline config", () => {
+  it("clamps contextCap to 30k-450k, scales the raw user tail for small caps, and mirrors config.json", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-state-cap-"));
     try {
       const store = new AgyFixpackState(dir);
-      const tooLow = store.updateConfig({ contextCap: 20_000, precomputeLead: 60_000 });
+      const tooLow = store.updateConfig({ contextCap: 20_000 });
       expect(tooLow.contextCap).toBe(30_000);
-      const low = store.updateConfig({ contextCap: 40_000, precomputeLead: 60_000, rawUserTailTokens: 20_000 });
+      const low = store.updateConfig({ contextCap: 40_000, rawUserTailTokens: 20_000 });
       expect(low.contextCap).toBe(40_000);
-      expect(low.precomputeLead).toBe(12_000);
       expect(low.rawUserTailTokens).toBe(10_000);
 
       const high = store.updateConfig({ contextCap: 900_000 });
@@ -305,7 +304,7 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
     try {
       const stateDir = join(dir, "state");
       const store = new AgyFixpackState(stateDir);
-      store.updateConfig({ contextCap: 200_000, precomputeLead: 40_000 });
+      store.updateConfig({ contextCap: 200_000 });
 
       const tx1 = join(dir, "tx-gen1.jsonl");
       writeFileSync(
@@ -355,24 +354,27 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
         resolveRealAgy: () => "/usr/bin/agy",
         resolveHc: () => "/usr/local/bin/hc",
         spawnCapture: async () => { hcCalls += 1; return { exitCode: 0, stdout: "", stderr: "" }; },
-        customSummarizeFn: async () => "## Objective\nFinish parser refactor.\n\n## Next Move\nRun full test suite.",
         spawnInherit: async (cmd, opts) => {
           calls.push({ cmd, env: opts.env });
           const sentinelPath = opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"];
           if (calls.length === 1 && sentinelPath) {
-            // Gen #1 hits cap sentinel
+            // Gen #1 wrote its in-session summary and hit the cap sentinel
+            const summaryFile = join(dir, "summary-gen1.md");
+            writeFileSync(summaryFile, "## Objective\nFinish parser refactor.\n\n## Next Move\nRun full test suite in tests/parser.test.ts.");
             writeFileSync(
               sentinelPath,
-              JSON.stringify({ conversationId: "conv-logical-1", transcriptPath: tx1, usedTokens: 205_000 }),
+              JSON.stringify({ conversationId: "conv-logical-1", transcriptPath: tx1, usedTokens: 205_000, summaryFile }),
               "utf8",
             );
             return { exitCode: 1 };
           }
           if (calls.length === 2 && sentinelPath) {
             // Gen #2 hits cap sentinel with new physical conversationId
+            const summaryFile = join(dir, "summary-gen2.md");
+            writeFileSync(summaryFile, "## Objective\nFinish parser tests.\n\n## Next Move\nRun the remaining parser test cases and commit.");
             writeFileSync(
               sentinelPath,
-              JSON.stringify({ conversationId: "conv-phys-gen2", transcriptPath: tx2, usedTokens: 205_000 }),
+              JSON.stringify({ conversationId: "conv-phys-gen2", transcriptPath: tx2, usedTokens: 205_000, summaryFile }),
               "utf8",
             );
             return { exitCode: 1 };
@@ -436,7 +438,6 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
       writeFileSync(tx, JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "Read the four modules" }) + "\n");
       const longTask = "Read the four modules and write REPORT.md. " + "Constraint ".repeat(120);
       const calls: Array<{ cmd: string[]; env: Record<string, string | undefined> }> = [];
-      let externalSummarizerUsed = false;
       const code = await runAgyWrapper(["-p", longTask], {
         env: {},
         cwd: dir,
@@ -458,7 +459,6 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
       });
       expect(code).toBe(0);
       expect(calls.length).toBe(2);
-      expect(externalSummarizerUsed).toBe(false);
       const prompt = calls[1]!.cmd[calls[1]!.cmd.indexOf("-p") + 1]!;
       const handoffPath = /read "([^"]+)" with read_file/i.exec(prompt)![1]!;
       const body = readFileSync(handoffPath, "utf8");

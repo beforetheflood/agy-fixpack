@@ -9,7 +9,7 @@ import {
   type InstalledManifest,
 } from "../shared/types.ts";
 import { extractCompactionBundleAsync } from "./compaction/extractor.ts";
-import { assembleFourLayerHandoff, generatePrecomputedHandoff } from "./compaction/summarizer.ts";
+import { assembleFourLayerHandoff } from "./compaction/handoff.ts";
 import { daemonPidFilePath, parseDaemonPidFile, probeDaemonPid, type DaemonPidVerdict } from "./daemon-pid.ts";
 import { resolveHcBinary } from "./herdr-bridge.ts";
 import { defaultShimDir, resolveRealAgyBinary } from "./shim-manager.ts";
@@ -120,7 +120,6 @@ export interface AgyWrapperDeps {
   ensureDaemon?: (stateDir: string, env: Record<string, string | undefined>) => boolean;
   spawnInherit?: (cmd: string[], opts: { cwd: string; env: Record<string, string | undefined> }) => Promise<SpawnInheritResult>;
   spawnCapture?: (cmd: string[], opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number }) => Promise<SpawnCaptureResult>;
-  customSummarizeFn?: (prompt: string) => Promise<string>;
   now?: () => number;
 }
 
@@ -964,12 +963,6 @@ export async function runAgyWrapper(
     // The model may answer the summary request with SUMMARY_WRITTEN and end its turn before any further
     // PreInvocation fires: a written summary file still means "relay", never "task finished".
     const inSessionSummaryFile = sentinel?.summaryFile ?? (request?.summaryFile && existsSync(request.summaryFile) ? request.summaryFile : null);
-    // A summary request means the cap was reached in this generation. When the model ended its turn without
-    // writing the summary (plan mode, restricted tools, refusal), that is still a relay: the external
-    // summarizer below takes over instead of reporting the unfinished task as done.
-    if (!sentinel && request) {
-      sentinel = { sessionId: request.sessionId, transcriptPath: request.transcriptPath, usedTokens: request.usedTokens, summaryFile: inSessionSummaryFile };
-    }
     let inSessionSummary: string | null = null;
     if (inSessionSummaryFile) {
       try {
@@ -977,6 +970,9 @@ export async function runAgyWrapper(
         if (text.length >= 80) inSessionSummary = text;
       } catch {}
       try { rmSync(inSessionSummaryFile, { force: true }); } catch {}
+    }
+    if (inSessionSummary && !sentinel && request) {
+      sentinel = { sessionId: request.sessionId, transcriptPath: request.transcriptPath, usedTokens: request.usedTokens, summaryFile: inSessionSummaryFile };
     }
 
     const activeSessionId = sentinel?.sessionId ?? observedSession?.sessionId ?? null;
@@ -988,8 +984,13 @@ export async function runAgyWrapper(
       }
     }
 
-    if (!sentinel) {
-      // Normal completion (did not hit cap sentinel); any new physical session ID has already been recorded above!
+    if (!sentinel || !inSessionSummary) {
+      // Either the run finished below the cap, or the session never wrote its summary (it ignored the bounded
+      // requests, or the run ended first). There is nothing to relay: agy's own compaction handled the context
+      // and its exit code is the result.
+      if (request && !inSessionSummary) {
+        console.error("[agy-fixpack] The context cap was reached but the session did not write its handoff summary; agy's own compaction handled the context (no relay).");
+      }
       return lastExitCode;
     }
 
@@ -997,33 +998,13 @@ export async function runAgyWrapper(
       return lastExitCode;
     }
 
-    const sessionId = sentinel.sessionId ?? `headless-gen-${gen}`;
     const bundle = await extractCompactionBundleAsync({
       transcriptPath: sentinel.transcriptPath,
       cwd,
       rawUserTailTokens: config.rawUserTailTokens,
     });
-    let fullHandoffPrompt: string;
-    if (inSessionSummary && !deps.customSummarizeFn) {
-      // Preferred path: the session summarized itself while its prompt cache was warm.
-      fullHandoffPrompt = assembleFourLayerHandoff({ generation: gen, summaryText: inSessionSummary, bundle });
-    } else {
-      // Fallback: external summarizer (in-session-cached maps to the sandboxed agy-cli summarizer here).
-      const relayConfig: AgyFixpackConfig =
-        config.summarizer.backend === "in-session-cached"
-          ? { ...config, summarizer: { ...config.summarizer, backend: "agy-cli" } }
-          : config;
-      const handoff = await generatePrecomputedHandoff({
-        sessionId,
-        transcriptPath: sentinel.transcriptPath,
-        generation: gen,
-        cwd,
-        promptDir: join(pluginDir, "prompts"),
-        config: relayConfig,
-        customSummarizeFn: deps.customSummarizeFn,
-      });
-      fullHandoffPrompt = handoff.fullHandoffPrompt;
-    }
+    // The session summarized itself while its prompt cache was warm; L0/L2/L3 come from the extractor.
+    const fullHandoffPrompt = assembleFourLayerHandoff({ generation: gen, summaryText: inSessionSummary, bundle });
 
     const bundleTokens = sentinel.usedTokens ?? bundle.telemetry.usedTokens;
     // Unique per relay run (pid + random nonce) so concurrent headless relays never share a handoff file.

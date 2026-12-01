@@ -716,9 +716,6 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
       pieces.push(style("KA off", ANSI.gray));
     }
   }
-  if (pr.precompute?.phase === "ready" && !compact) {
-    pieces.push(style("pre:ready", ANSI.brightGreen));
-  }
   const joiner = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";
   return compact ? pieces.join(colorize ? `${ANSI.gray}·${ANSI.reset}` : "·") : `${style("Tier2:", ANSI.brightBlue)} ${pieces.join(joiner)}`;
 }

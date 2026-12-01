@@ -439,4 +439,42 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
       }
     }
   });
+
+  it("Idle-to-Compact is off by default and still runs (when enabled) after keepalive aborted on a cold cache", async () => {
+    expect(new AgyFixpackState(join(tmpdir(), "agy-fixpack-ka-default-unused"), { persist: false }).getConfig().keepalive.compactOnMaxPings).toBe(false);
+    const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-idlecompact-cold-"));
+    try {
+      const store = new AgyFixpackState(dir);
+      store.updateConfig({
+        rawUserTailTokens: 20_000,
+        keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 5, minTokensRoi: 120_000, jitterSec: 0, compactOnMaxPings: true },
+      });
+      const pane = makePane("pane-cold", "agy", "idle");
+      let now = 60_000_000;
+      store.updateTelemetry("pane-cold", makeTelemetry({ model: "gemini-4-neon-high", updatedAtMs: now }));
+      const compacted: string[] = [];
+      const deps = {
+        store,
+        sendPing: async () => {},
+        now: () => now,
+        random: () => 0.5,
+        idleCompact: async (p: { pane_id: string }) => { compacted.push(p.pane_id); },
+      };
+      await tickAgyKeepaliveMonitor([pane], deps);
+      now += 195_000;
+      await tickAgyKeepaliveMonitor([pane], deps);
+      expect(store.getPane("pane-cold")!.keepalive.pingsInCurrentIdle).toBe(1);
+      // The ping missed the cache twice: keepalive gave up for this idle stretch.
+      store.getPane("pane-cold")!.keepalive.abortedByCold120s = true;
+      now += 100_000;
+      await tickAgyKeepaliveMonitor([pane], deps);
+      expect(compacted).toEqual([]);
+      now += 100_000;
+      await tickAgyKeepaliveMonitor([pane], deps);
+      expect(store.getPane("pane-cold")!.keepalive.inactiveReason).toBe("cold");
+      expect(compacted).toEqual(["pane-cold"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

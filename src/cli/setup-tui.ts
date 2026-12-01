@@ -13,7 +13,6 @@ import {
   type ModuleSelections,
   type RulesTargetChoice,
   type StatusLinePreset,
-  type SummarizerBackend,
 } from "../shared/types.ts";
 import { getAgyFixpackState } from "../core/state.ts";
 import { tr, type CliLang } from "./i18n.ts";
@@ -629,8 +628,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     groupZh: "四层无损上下文压缩",
     labelEn: "Enable Auto Compaction",
     labelZh: "启用自动上下文压缩",
-    descEn: "Compacts long sessions cleanly at your custom cap (interactive /clear + handoff and headless `-p` relay).",
-    descZh: "达到自定义上限时执行 L0-L3 四层无损压缩交接（同时支持交互式 /clear 与无头 `-p` 自动换代）。",
+    descEn: "At your cap, the live session writes its own handoff summary, then /clear + handoff (headless `-p`: relay to a new run). If no summary is written, agy keeps its context and its own compaction.",
+    descZh: "达到上限时由当前会话自己写交接摘要，再 /clear 并交接（无头 `-p`：接力到新一轮）。若未写出摘要，则保留上下文，交给 agy 自带的压缩。",
     kind: "bool",
     getValue: (s) => s.selections.moduleA.contextCompaction400k,
     setValue: (s, v) => {
@@ -660,124 +659,6 @@ export const TUI_FIELDS: TuiFieldDef[] = [
         return `Range: ${CONTEXT_CAP_MIN_TOKENS} - ${CONTEXT_CAP_MAX_TOKENS}`;
       }
       s.config.contextCap = clampContextCap(n);
-      return null;
-    },
-  },
-  {
-    id: "compaction.precomputeLead",
-    tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层无损上下文压缩",
-    labelEn: "Precompute Lead Tokens",
-    labelZh: "预计算提前量 (tokens)",
-    descEn: "Starts background summary generation this many tokens before hitting contextCap (10,000 - 150,000, default 60,000).",
-    descZh: "距离上限还剩多少 Token 时提前触发后台摘要预计算（10,000 - 150,000，默认 60,000）。",
-    kind: "number",
-    min: 10_000,
-    max: 150_000,
-    step: 10_000,
-    unit: "tok",
-    getValue: (s) => s.config.precomputeLead,
-    setValue: (s, v) => {
-      const n = Number(v);
-      if (!Number.isFinite(n) || n < 10_000 || n > 150_000) return "Range: 10000 - 150000";
-      s.config.precomputeLead = Math.floor(n);
-      return null;
-    },
-  },
-  {
-    id: "compaction.summarizer",
-    tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层无损上下文压缩",
-    labelEn: "Summarizer Backend",
-    labelZh: "摘要器后端模式",
-    descEn: "in-session-cached = live session warm cache (recommended); agy-cli = isolated agy call; openai-compatible = custom API.",
-    descZh: "in-session-cached = 复用当前热缓存原模型（推荐）；agy-cli = 独立 agy 子进程；openai-compatible = 外部 OpenAI 接口。",
-    kind: "select",
-    options: [
-      { value: "in-session-cached", labelEn: "in-session-cached", labelZh: "in-session-cached (推荐)" },
-      { value: "agy-cli", labelEn: "agy-cli", labelZh: "agy-cli 独立调用" },
-      { value: "openai-compatible", labelEn: "openai-compatible", labelZh: "openai-compatible 外部接口" },
-    ],
-    getValue: (s) => s.selections.moduleA.summarizerMode,
-    setValue: (s, v) => {
-      const backend = String(v) as SummarizerBackend;
-      s.selections.moduleA.summarizerMode = backend;
-      s.config.summarizer.backend = backend;
-      return null;
-    },
-  },
-  {
-    id: "compaction.summarizerModel",
-    tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层无损上下文压缩",
-    labelEn: "Summarizer agy Model",
-    labelZh: "摘要兜底 / CLI 模型",
-    descEn: "Model passed to sandboxed `agy-cli` fallback / headless summarizer (default: Gemini 4 Hydrogen (Medium)).",
-    descZh: "独立 `agy-cli` 摘要或兜底时使用的模型名称（默认 Gemini 4 Hydrogen (Medium)）。",
-    kind: "text",
-    placeholder: "Gemini 4 Hydrogen (Medium)",
-    getValue: (s) => s.selections.moduleA.summarizerModel || s.config.summarizer.agyModel,
-    setValue: (s, v) => {
-      const m = String(v).trim();
-      if (!m) return "Model cannot be empty";
-      s.selections.moduleA.summarizerModel = m;
-      s.config.summarizer.agyModel = m;
-      return null;
-    },
-  },
-  {
-    id: "compaction.summarizerApiBaseUrl",
-    tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层无损上下文压缩",
-    labelEn: "OpenAI Summarizer Base URL",
-    labelZh: "外部摘要 OpenAI 接口地址",
-    descEn: "Used when Summarizer Backend is `openai-compatible` (e.g. http://127.0.0.1:8000/v1 or https://api.openai.com/v1).",
-    descZh: "当摘要后端设为 `openai-compatible` 时使用的接口地址（如 http://127.0.0.1:8000/v1）。",
-    kind: "text",
-    placeholder: "https://api.openai.com/v1",
-    getValue: (s) => s.config.summarizer.apiBaseUrl,
-    setValue: (s, v) => {
-      const str = String(v).trim();
-      if (str && !/^https?:\/\//i.test(str)) return "Must start with http:// or https://";
-      s.config.summarizer.apiBaseUrl = str;
-      return null;
-    },
-  },
-  {
-    id: "compaction.summarizerApiModel",
-    tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层无损上下文压缩",
-    labelEn: "OpenAI Summarizer Model",
-    labelZh: "外部摘要模型名称",
-    descEn: "Model ID used by the `openai-compatible` compaction summarizer (e.g. gpt-4.1-mini).",
-    descZh: "外部 `openai-compatible` 摘要器调用的模型名称（如 gpt-4.1-mini）。",
-    kind: "text",
-    placeholder: "gpt-4.1-mini",
-    getValue: (s) => s.config.summarizer.apiModel,
-    setValue: (s, v) => {
-      s.config.summarizer.apiModel = String(v).trim();
-      return null;
-    },
-  },
-  {
-    id: "compaction.summarizerApiKeyEnv",
-    tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层无损上下文压缩",
-    labelEn: "OpenAI Summarizer Key Env",
-    labelZh: "外部摘要 Key 环境变量名",
-    descEn: "Env var holding the API key for `openai-compatible` summarizer (leave empty for unauthenticated local gateways).",
-    descZh: "存放外部摘要器 API Key 的环境变量名（本地免鉴权网关可留空）。",
-    kind: "text",
-    placeholder: "OPENAI_API_KEY",
-    getValue: (s) => s.config.summarizer.apiKeyEnv,
-    setValue: (s, v) => {
-      s.config.summarizer.apiKeyEnv = String(v).trim();
       return null;
     },
   },
@@ -861,6 +742,22 @@ export const TUI_FIELDS: TuiFieldDef[] = [
       const n = Number(v);
       if (!Number.isFinite(n) || n < 1 || n > 20) return "Range: 1 - 20";
       s.config.keepalive.maxPingsPerIdle = Math.floor(n);
+      return null;
+    },
+  },
+  {
+    id: "keepalive.compactOnMaxPings",
+    tab: "tier2",
+    groupEn: "Closed-Loop Cache Keepalive",
+    groupZh: "闭环提示词缓存保活",
+    labelEn: "Idle-to-Compact (optional)",
+    labelZh: "空闲后压缩（可选）",
+    descEn: "Off by default. After keepalive has sent its last ping (or the cache went cold) and you stay away one more interval, compact once using the in-session summary, so your return starts from a small context.",
+    descZh: "默认关闭。保活发完最后一次心跳（或缓存已冷）后若仍空闲一个间隔，则用会话内摘要压缩一次，回来时从较小的上下文继续。",
+    kind: "bool",
+    getValue: (s) => s.config.keepalive.compactOnMaxPings,
+    setValue: (s, v) => {
+      s.config.keepalive.compactOnMaxPings = Boolean(v);
       return null;
     },
   },
@@ -988,13 +885,7 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
     outputCapBytes: state.outputCapBytes,
     configPatch: {
       contextCap: state.config.contextCap,
-      precomputeLead: state.config.precomputeLead,
       autoCompact: state.selections.moduleA.contextCompaction400k,
-      summarizer: {
-        ...state.config.summarizer,
-        backend: state.selections.moduleA.summarizerMode,
-        agyModel: state.selections.moduleA.summarizerModel || state.config.summarizer.agyModel,
-      },
       keepalive: {
         ...state.config.keepalive,
         enabled: state.selections.moduleA.keepaliveCacheWarm,

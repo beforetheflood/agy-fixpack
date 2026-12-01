@@ -1,7 +1,5 @@
 /**
- * Standalone shared types and defaults for agy-fixpack (zero Ovis source dependencies).
- * Structural types (`HerdrPane`, `AgyStore`) match upstream `devswha/ovis` contracts so
- * Tier 3 (`ovis-plugin/`) plugs into Ovis without adapters.
+ * Shared types and defaults for agy-fixpack.
  */
 
 export type AgentStatus = "idle" | "done" | "working" | "blocked" | "unknown" | (string & {});
@@ -28,19 +26,6 @@ export interface AgyStore {
 }
 
 export type CompactionStrategy = "clear-splice" | "native-compact";
-export type SummarizerBackend = "in-session-cached" | "agy-cli" | "openai-compatible";
-export type PrecomputePhase = "idle" | "precomputing" | "ready" | "error";
-
-export interface AgyFixpackSummarizerConfig {
-  backend: SummarizerBackend;
-  /** Fallback or standalone agy CLI model (default: "Gemini 4 Hydrogen (Medium)"). */
-  agyModel: string;
-  /** Custom OpenAI-compatible API endpoint when backend === "openai-compatible". */
-  apiBaseUrl: string;
-  apiKeyEnv: string;
-  apiModel: string;
-  timeoutMs: number;
-}
 
 export interface AgyFixpackKeepaliveConfig {
   enabled: boolean;
@@ -57,8 +42,9 @@ export interface AgyFixpackKeepaliveConfig {
   /** Random jitter +/- seconds; default 12. */
   jitterSec: number;
   /**
-   * Idle-to-Compact: once maxPingsPerIdle warm pings were spent and the user is still away for one more
-   * interval, compact once so the next return / cold resume does not re-prefill the whole context. Default false.
+   * Idle-to-Compact (optional, default false): once maxPingsPerIdle warm pings were spent, or the cache went cold,
+   * and the user is still away for one more interval, compact once (in-session summary + /clear) so the user's
+   * return does not re-read the whole context.
    */
   compactOnMaxPings: boolean;
 }
@@ -120,8 +106,6 @@ export interface AgyFixpackAutoApproveRules {
 export interface AgyFixpackConfig {
   /** Customizable context cap in tokens (30k-450k); default 400_000. */
   contextCap: number;
-  /** Background precompute lead before contextCap; default 60_000. */
-  precomputeLead: number;
   /** Raw user tail budget retained verbatim (Codex-style); default 20_000. */
   rawUserTailTokens: number;
   /** Auto-trigger compaction when context reaches contextCap; default true. */
@@ -129,7 +113,8 @@ export interface AgyFixpackConfig {
   /** Cooldown between automatic compactions per pane (ms); default 90_000. */
   compactCooldownMs: number;
   strategy: CompactionStrategy;
-  summarizer: AgyFixpackSummarizerConfig;
+  /** How long a compaction waits for the live session to write its handoff summary (ms); default 60_000. */
+  summaryTimeoutMs: number;
   keepalive: AgyFixpackKeepaliveConfig;
   statusline: AgyFixpackStatusLineConfig;
   autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
@@ -148,21 +133,6 @@ export interface PaneSegment {
   tokensAfter: number | null;
   /** Highest step_index recorded in this segment when archived. */
   lastStepIndex: number | null;
-}
-
-export interface PrecomputedHandoff {
-  sessionId: string;
-  transcriptPath: string;
-  computedAt: number;
-  computedAtTokens: number;
-  lastStepIndex: number;
-  summaryText: string;
-  l0HardState: string;
-  l2TailMarkdown: string;
-  l3Pointer: string;
-  fullHandoffPrompt: string;
-  usedFallback?: boolean;
-  fallbackError?: string;
 }
 
 export interface KeepalivePaneState {
@@ -219,14 +189,6 @@ export interface AgyFixpackPaneRuntime {
   generation: number;
   segments: PaneSegment[];
   telemetry: TokenTelemetry | null;
-  precompute: {
-    phase: PrecomputePhase;
-    readyAt: number | null;
-    computedAtTokens: number | null;
-    error: string | null;
-    /** When the last precompute attempt failed (summarizer error or fallback placeholder); drives retry backoff. */
-    failedAtMs?: number | null;
-  };
   keepalive: KeepalivePaneState;
   compacting: boolean;
   lastCompactedAtMs: number | null;
@@ -247,9 +209,7 @@ export interface AgyFixpackPaneStatus {
   generation: number;
   segmentCount: number;
   contextCap: number;
-  precomputeThreshold: number;
   telemetry: TokenTelemetry | null;
-  precompute: AgyFixpackPaneRuntime["precompute"];
   keepalive: {
     effectiveEnabled: boolean;
     enabledOverride: boolean | null;
@@ -291,8 +251,6 @@ export type RulesTargetChoice = "global-rule" | "project-rule" | "fenced-agents-
 export interface ModuleSelections {
   moduleA: {
     contextCompaction400k: boolean;
-    summarizerMode: SummarizerBackend;
-    summarizerModel: string;
     keepaliveCacheWarm: boolean;
   };
   moduleB: ModuleBChoice;
@@ -416,19 +374,11 @@ export const DEFAULT_AUTO_APPROVE_RULES: AgyFixpackAutoApproveRules = {
 
 export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   contextCap: CONTEXT_CAP_DEFAULT_TOKENS,
-  precomputeLead: 60_000,
   rawUserTailTokens: 20_000,
   autoCompact: true,
   compactCooldownMs: 90_000,
   strategy: "clear-splice",
-  summarizer: {
-    backend: "in-session-cached",
-    agyModel: "Gemini 4 Hydrogen (Medium)",
-    apiBaseUrl: "",
-    apiKeyEnv: "OPENAI_API_KEY",
-    apiModel: "gpt-4o-mini",
-    timeoutMs: 90_000,
-  },
+  summaryTimeoutMs: 60_000,
   keepalive: {
     enabled: false,
     intervalsSec: [KEEPALIVE_GEMINI4_DEFAULT_SEC],
@@ -446,8 +396,6 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
 export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {
   moduleA: {
     contextCompaction400k: true,
-    summarizerMode: "in-session-cached",
-    summarizerModel: "Gemini 4 Hydrogen (Medium)",
     keepaliveCacheWarm: false,
   },
   moduleB: "builtin-output-cap",

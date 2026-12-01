@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Zero-dependency PreInvocation hook for agy-fixpack headless `-p` compaction relay.
-// - Handles opt-in headless `-p` main-session cap-stop sentinel ONLY when AGY_FIXPACK_HEADLESS_SENTINEL
-//   is explicitly set by `agy-wrapper.ts` (which performs lossless 4-layer compaction + Gen #2 relaunch).
+// - Only active when AGY_FIXPACK_HEADLESS_SENTINEL is set by `agy-wrapper.ts`. At the cap it asks the live session
+//   to write its own handoff summary; once written it stops the run so the wrapper relays to Gen #2. When the
+//   session ignores the request (bounded retries) the run simply continues under agy's own compaction.
 // - Optionally emits non-destructive 3-strike failure-ledger advisory for main sessions when enabled.
 
 import { randomBytes } from "node:crypto";
@@ -23,6 +24,20 @@ export function summaryRequestPath(sentinelPath) {
   return `${sentinelPath}.summary-request.json`;
 }
 
+/** How many times one generation asks the session for its handoff summary before leaving the context to agy. */
+export const MAX_HEADLESS_SUMMARY_REQUESTS = 2;
+
+/** The summary file when the session has written a usable summary into it, otherwise null. */
+function writtenSummaryFile(summaryFile) {
+  if (typeof summaryFile !== "string" || !summaryFile) return null;
+  try {
+    const st = statSync(summaryFile);
+    return st.isFile() && st.size >= 80 ? summaryFile : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseNumArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
   if (idx >= 0 && idx + 1 < process.argv.length) {
@@ -39,7 +54,7 @@ function parseStrArg(flag, fallback = "") {
 
 const DEFAULT_STATE_DIR = parseStrArg(
   "--state-dir",
-  process.env.AGY_FIXPACK_STATE_DIR || process.env.OVIS_STATE_DIR || "",
+  process.env.AGY_FIXPACK_STATE_DIR || "",
 );
 const DEFAULT_STRIKE_LIMIT = parseNumArg(
   "--strike-limit",
@@ -314,12 +329,44 @@ export function evaluateHeadlessCap(payload, options = {}) {
     if (usedTokens !== null && usedTokens >= headlessCap) {
       const requestFile = summaryRequestPath(headlessSentinel);
       const existingRequest = existsSync(requestFile) ? readJsonSafe(requestFile) : null;
-      if (!existingRequest && options.inSessionSummary !== false) {
+      const writtenSummary = existingRequest ? writtenSummaryFile(existingRequest.summaryFile) : null;
+      if (writtenSummary) {
+        // Step 2: the session wrote its summary. Stop before the next model call; the wrapper relays the task to a
+        // fresh generation built from that summary.
+        writeSentinelAtomic(headlessSentinel, {
+          reason: "context_cap_reached",
+          conversationId: convId,
+          transcriptPath,
+          usedTokens,
+          capTokens: headlessCap,
+          summaryFile: writtenSummary,
+          cwd: payload?.cwd || process.cwd(),
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          terminationBehavior: "terminate",
+          injectSteps: [
+            {
+              errorMessage: {
+                userMessage: `[agy-fixpack] Context budget reached (${usedTokens.toLocaleString()} / ${headlessCap.toLocaleString()} tokens). Handing off to a fresh generation — this is expected, not a failure.`,
+              },
+            },
+          ],
+        };
+      }
+
+      const requestCount = existingRequest
+        ? (Number.isInteger(existingRequest.requests) && existingRequest.requests > 0 ? existingRequest.requests : 1)
+        : 0;
+      if (requestCount < MAX_HEADLESS_SUMMARY_REQUESTS) {
         // Step 1: ask the still-warm session to write its own summary (reuses the prompt cache; no cold re-read).
+        // Asked again on the next call when the previous request was ignored, up to the limit.
         const nonce = sentinelNonce(headlessSentinel);
         const artifactDir = typeof payload?.artifactDirectoryPath === "string" && payload.artifactDirectoryPath ? payload.artifactDirectoryPath : "";
         const baseDir = artifactDir && existsSync(artifactDir) ? artifactDir : (payload?.cwd && existsSync(payload.cwd) ? payload.cwd : dirname(headlessSentinel));
-        const summaryFile = join(baseDir, `.agy-fixpack-summary-${nonce}.tmp.md`);
+        const summaryFile = typeof existingRequest?.summaryFile === "string" && existingRequest.summaryFile
+          ? existingRequest.summaryFile
+          : join(baseDir, `.agy-fixpack-summary-${nonce}.tmp.md`);
         const requested = writeSentinelAtomic(requestFile, {
           conversationId: convId,
           transcriptPath,
@@ -327,11 +374,12 @@ export function evaluateHeadlessCap(payload, options = {}) {
           usedTokens,
           capTokens: headlessCap,
           cwd: payload?.cwd || process.cwd(),
+          requests: requestCount + 1,
           requestedAtInvocation: typeof payload?.invocationNum === "number" ? payload.invocationNum : null,
           timestamp: new Date().toISOString(),
         });
-        // Without a recorded request every later PreInvocation would inject the instruction again; fall
-        // through to the hard stop instead and let the wrapper's external summarizer write the handoff.
+        // Only ask when the request was recorded: an unrecorded request could not be counted, and asking on every
+        // call would never stop.
         if (requested) return {
           terminationBehavior: "",
           injectSteps: [
@@ -342,29 +390,11 @@ export function evaluateHeadlessCap(payload, options = {}) {
             },
           ],
         };
+      } else if (existingRequest && existingRequest.abandoned !== true) {
+        // The session ignored every request. Stop asking for this generation and let the run continue: agy's own
+        // compaction handles the context from here, and the wrapper returns agy's exit code when the run ends.
+        writeSentinelAtomic(requestFile, { ...existingRequest, abandoned: true, abandonedAt: new Date().toISOString() });
       }
-      // Step 2 (or in-session summary disabled): stop before the next model call; the wrapper relays to a fresh generation.
-      const summaryFile = existingRequest?.summaryFile && existsSync(existingRequest.summaryFile) ? existingRequest.summaryFile : null;
-      writeSentinelAtomic(headlessSentinel, {
-        reason: "context_cap_reached",
-        conversationId: convId,
-        transcriptPath,
-        usedTokens,
-        capTokens: headlessCap,
-        summaryFile,
-        cwd: payload?.cwd || process.cwd(),
-        timestamp: new Date().toISOString(),
-      });
-      return {
-        terminationBehavior: "terminate",
-        injectSteps: [
-          {
-            errorMessage: {
-              userMessage: `[agy-fixpack] Context budget reached (${usedTokens.toLocaleString()} / ${headlessCap.toLocaleString()} tokens). Handing off to a fresh generation — this is expected, not a failure.`,
-            },
-          },
-        ],
-      };
     }
   }
 
@@ -405,15 +435,8 @@ function isMainModule() {
     : import.meta.url === target;
 }
 
-function isInternalSummarizer() {
-  return process.env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || process.env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
-}
 
 async function main() {
-  if (isInternalSummarizer()) {
-    process.stdout.write("{}\n");
-    return;
-  }
   const raw = await readStdin();
   let payload = {};
   try {

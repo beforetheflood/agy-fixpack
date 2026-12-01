@@ -53,7 +53,7 @@ export interface CreateHerdrBridgeOptions {
   hcBin?: string;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
-  /** Optional injected Ovis herdr-socket bridge (supplied by Tier 3 `ovis-plugin`). */
+  /** Optional externally supplied herdr bridge used by `herdr-socket` mode (embedding hosts, tests). */
   socketBridge?: HerdrBridge;
 }
 
@@ -363,8 +363,7 @@ export function createHcCliBridge(options: {
 }
 
 /**
- * Standalone bridge factory supporting both Tier-2 (`hc` CLI) and optional injected Tier-3 (`socketBridge`).
- * Zero imports from Ovis source code.
+ * Bridge factory: the `hc` CLI bridge, or an injected `socketBridge` when one is supplied.
  */
 export function createHerdrBridge(options: CreateHerdrBridgeOptions = {}): HerdrBridge {
   const mode = options.mode ?? "auto";
@@ -372,7 +371,7 @@ export function createHerdrBridge(options: CreateHerdrBridgeOptions = {}): Herdr
 
   if (mode === "herdr-socket") {
     if (!options.socketBridge) {
-      throw new Error("herdr-socket mode requires an injected socketBridge (provided by Tier 3 Ovis plugin).");
+      throw new Error("herdr-socket mode requires an injected socketBridge.");
     }
     return options.socketBridge;
   }

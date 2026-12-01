@@ -22,7 +22,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildFilteredCommandLine, isWindowsArgSafe } from "./cli-filter.mjs";
 import { makePathCtx } from "./approve/paths.mjs";
 import { parseShell } from "./approve/shell-parse.mjs";
-import { classifyToolCall, READ_TOOLS, META_SAFE_TOOLS } from "./approve/tools.mjs";
+import { classifyToolCall } from "./approve/tools.mjs";
 
 let _judgeModulePromise = null;
 function loadJudgeModule() {
@@ -225,9 +225,6 @@ function classifyWithUnwrap(payload, opts = {}) {
   return { result, payload };
 }
 
-function isInternalSummarizer(env) {
-  return env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
-}
 
 /**
  * Full decision pipeline. Returns { decision, reason, layer } where decision is the exact agy PreToolUse value.
@@ -247,12 +244,6 @@ export async function decidePreToolUse(payload, opts = {}) {
     return { decision: "allow", reason: `agy-fixpack gate error, deferring to native policy: ${err?.message || err}`, layer: "native" };
   }
   if (c.verdict === "deny") return { decision: "deny", reason: c.reason, layer: "L0" };
-
-  if (isInternalSummarizer(env)) {
-    const name = String(payload?.toolCall?.name || "").toLowerCase();
-    if (READ_TOOLS.has(name) || META_SAFE_TOOLS.has(name)) return { decision: "auto_approve", reason: "internal summarizer read-only tool", layer: "L1" };
-    return { decision: "deny", reason: "internal summarizer may only use read-only tools", layer: "L0" };
-  }
 
   // Wrapper-shaped but not our exact wrapper: never approved and never neutral (the managed rule would run it).
   if (c.wrapperInvalid) return { decision: "ask", reason: c.reason, layer: "L3" };

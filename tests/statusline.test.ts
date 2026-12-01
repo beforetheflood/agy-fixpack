@@ -152,7 +152,6 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       store.observePaneSession("pane-1", "conv-hud-gen2", join(tmp, "t2.jsonl"), tmp);
       store.getPane("pane-1")!.generation = 2;
       store.getPane("pane-1")!.keepalive.currentIntervalSec = 195;
-      store.setPrecompute("pane-1", { phase: "ready" });
       store.recordDaemonHeartbeat(15_000);
       store.save(true);
 

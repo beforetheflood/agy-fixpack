@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { buildNextHeadlessArgs, classifyAgyInvocation, runAgyWrapper } from "../src/core/agy-wrapper.ts";
@@ -8,7 +8,7 @@ import { planWindowsBatchSpawn, quoteWindowsBatchArg } from "../src/core/windows
 import { computeCacheSurvivalHistogram } from "../src/cli/doctor.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 // @ts-expect-error zero-dep ESM hook script
-import { evaluateHeadlessCap } from "../src/hooks/agy-headless-cap.mjs";
+import { evaluateHeadlessCap, MAX_HEADLESS_SUMMARY_REQUESTS } from "../src/hooks/agy-headless-cap.mjs";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -31,8 +31,8 @@ function agyPlannerStep(stepIndex: number, input: number, cacheRead: number, cre
   });
 }
 
-describe("headless relay: cap reached but no in-session summary", () => {
-  it("falls back to the external summarizer and launches Gen #2 when agy exits 0 without writing the summary", async () => {
+describe("headless relay: the in-session summary is the only relay path", () => {
+  it("does not relay and returns agy's own exit code when the session never wrote its summary", async () => {
     const dir = tempDir("agy-fp-relay-nosummary-");
     try {
       const stateDir = join(dir, "state");
@@ -44,42 +44,72 @@ describe("headless relay: cap reached but no in-session summary", () => {
         agyPlannerStep(1, 3_000, 28_000),
       ].join("\n") + "\n");
       const calls: string[][] = [];
-      let externalCalls = 0;
       const code = await runAgyWrapper(["-p", "Refactor the parser"], {
         env: {},
         cwd: dir,
         stateDir,
         isTTY: false,
         resolveRealAgy: () => "/usr/bin/agy",
-        customSummarizeFn: async () => {
-          externalCalls += 1;
-          return "## Objective\nEXTERNAL-SUMMARY-MARKER refactor the parser.\n\n## Next Move\nContinue.";
+        spawnInherit: async (cmd, opts) => {
+          calls.push(cmd);
+          const sentinel = opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"]!;
+          // The cap hook asked twice, the model ignored both requests, and agy (with its own compaction) finished.
+          writeFileSync(`${sentinel}.summary-request.json`, JSON.stringify({
+            conversationId: "c1",
+            transcriptPath: tx,
+            usedTokens: 31_000,
+            summaryFile: join(dir, ".agy-fixpack-summary-never-written.tmp.md"),
+            requests: 2,
+            abandoned: true,
+          }));
+          return { exitCode: 3 };
         },
+      });
+      expect(code).toBe(3);
+      expect(calls.length).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("relays to Gen #2 from the summary file when the model wrote it and ended its turn", async () => {
+    const dir = tempDir("agy-fp-relay-summary-");
+    try {
+      const stateDir = join(dir, "state");
+      const store = new AgyFixpackState(stateDir);
+      store.updateConfig({ contextCap: 30_000 });
+      const tx = join(dir, "tx.jsonl");
+      writeFileSync(tx, [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "Refactor the parser" }),
+        agyPlannerStep(1, 3_000, 28_000),
+      ].join("\n") + "\n");
+      const calls: string[][] = [];
+      const code = await runAgyWrapper(["-p", "Refactor the parser"], {
+        env: {},
+        cwd: dir,
+        stateDir,
+        isTTY: false,
+        resolveRealAgy: () => "/usr/bin/agy",
         spawnInherit: async (cmd, opts) => {
           calls.push(cmd);
           const sentinel = opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"]!;
           if (calls.length === 1) {
-            // Step 1 recorded the request, but the model could not write the file and simply ended its turn.
-            writeFileSync(`${sentinel}.summary-request.json`, JSON.stringify({
-              conversationId: "c1",
-              transcriptPath: tx,
-              usedTokens: 31_000,
-              summaryFile: join(dir, ".agy-fixpack-summary-never-written.tmp.md"),
-            }));
+            const summaryFile = join(dir, ".agy-fixpack-summary-gen1.tmp.md");
+            writeFileSync(summaryFile, "## Objective\nIN-SESSION-SUMMARY-MARKER refactor the parser.\n\n## Next Move\nContinue in src/parser.ts.");
+            writeFileSync(`${sentinel}.summary-request.json`, JSON.stringify({ conversationId: "c1", transcriptPath: tx, usedTokens: 31_000, summaryFile, requests: 1 }));
           }
           return { exitCode: 0 };
         },
       });
       expect(code).toBe(0);
       expect(calls.length).toBe(2);
-      expect(externalCalls).toBe(1);
       const prompt = calls[1]![calls[1]!.indexOf("-p") + 1]!;
       expect(prompt).toContain("[AGY-FIXPACK HANDOFF Gen #2]");
       const handoffPath = /read "([^"]+)" with read_file/i.exec(prompt)![1]!;
       // pid + random nonce in the name so concurrent relays never collide
       expect(basename(handoffPath)).toMatch(new RegExp(`^headless-gen-2-${process.pid}-1-[0-9a-f]{8}\\.md$`));
       const body = readFileSync(handoffPath, "utf8");
-      expect(body).toContain("EXTERNAL-SUMMARY-MARKER");
+      expect(body).toContain("IN-SESSION-SUMMARY-MARKER");
       expect(body.trimEnd().endsWith("Refactor the parser")).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -115,7 +145,7 @@ describe("headless -p argument parsing", () => {
 });
 
 describe("headless cap hook", () => {
-  it("hard-stops instead of re-injecting forever when the summary request cannot be recorded", () => {
+  it("neither asks nor stops when the summary request cannot be recorded", () => {
     const dir = tempDir("agy-fp-cap-reqfail-");
     try {
       const sentinel = join(dir, "cap-n1.json");
@@ -126,9 +156,48 @@ describe("headless cap hook", () => {
       const out = evaluateHeadlessCap(
         { conversationId: "c1", transcriptPath: tx, cwd: dir },
         { headlessSentinel: sentinel, headlessCap: 30_000, headlessSessionFile: "" },
-      ) as { terminationBehavior?: string };
-      expect(out.terminationBehavior).toBe("terminate");
-      expect(JSON.parse(readFileSync(sentinel, "utf8")).reason).toBe("context_cap_reached");
+      );
+      expect(out).toEqual({});
+      expect(existsSync(sentinel)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("asks a bounded number of times when the summary is ignored, never hard-stops, and stops once it is written", () => {
+    const dir = tempDir("agy-fp-cap-bounded-");
+    try {
+      const sentinel = join(dir, "cap-n2.json");
+      const tx = join(dir, "transcript_full.jsonl");
+      writeFileSync(tx, agyPlannerStep(1, 5_000, 30_000) + "\n");
+      const call = () => evaluateHeadlessCap(
+        { conversationId: "c1", transcriptPath: tx, cwd: dir },
+        { headlessSentinel: sentinel, headlessCap: 30_000, headlessSessionFile: "" },
+      ) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage: string } }> };
+      const requestFile = `${sentinel}.summary-request.json`;
+
+      const outs = [];
+      for (let i = 0; i < MAX_HEADLESS_SUMMARY_REQUESTS; i += 1) outs.push(call());
+      for (const out of outs) {
+        expect(out.terminationBehavior).toBe("");
+        expect(out.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("[AGY_FIXPACK_COMPACT_SUMMARIZE:n2]");
+      }
+      const request = JSON.parse(readFileSync(requestFile, "utf8"));
+      expect(request.requests).toBe(MAX_HEADLESS_SUMMARY_REQUESTS);
+      // every request names the same summary file
+      expect(outs[0]!.injectSteps![0]!.systemMessage!.systemMessage).toContain(request.summaryFile);
+
+      // Ignored every time: stop asking, keep running (agy's own compaction takes over), never terminate.
+      expect(call()).toEqual({});
+      expect(JSON.parse(readFileSync(requestFile, "utf8")).abandoned).toBe(true);
+      expect(call()).toEqual({});
+      expect(existsSync(sentinel)).toBe(false);
+
+      // A late summary still relays.
+      writeFileSync(request.summaryFile, "## Objective\nLate summary for the parser refactor.\n\n## Next Move\nContinue in src/parser.ts.");
+      const late = call();
+      expect(late.terminationBehavior).toBe("terminate");
+      expect(JSON.parse(readFileSync(sentinel, "utf8")).summaryFile).toBe(request.summaryFile);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -142,11 +211,11 @@ describe("headless cap hook", () => {
         writeFileSync(tx, JSON.stringify(line) + "\n");
         return evaluateHeadlessCap(
           { conversationId: name, transcriptPath: tx, cwd: dir },
-          { headlessSentinel: join(dir, `cap-${name}.json`), headlessCap: 15_000, headlessSessionFile: "", inSessionSummary: false },
-        ) as { terminationBehavior?: string };
+          { headlessSentinel: join(dir, `cap-${name}.json`), headlessCap: 15_000, headlessSessionFile: "" },
+        ) as { terminationBehavior?: string; injectSteps?: unknown[] };
       };
-      // agy shape: 6000 uncached + 9000 cached = 15000 -> cap reached
-      expect(run({ step_index: 1, type: "PLANNER_RESPONSE", input_tokens: 6_000, cache_read_tokens: 9_000 }, "agy").terminationBehavior).toBe("terminate");
+      // agy shape: 6000 uncached + 9000 cached = 15000 -> cap reached (the summary request is injected)
+      expect(run({ step_index: 1, type: "PLANNER_RESPONSE", input_tokens: 6_000, cache_read_tokens: 9_000 }, "agy").injectSteps).toHaveLength(1);
       // raw Gemini shape: promptTokenCount 10000 already contains the 9000 cached tokens -> under the cap
       expect(run({ usage: { promptTokenCount: 10_000, cachedContentTokenCount: 9_000 } }, "gemini")).toEqual({});
       expect(run({ usage: { prompt_tokens: 10_000, cached_content_token_count: 9_000 } }, "openai")).toEqual({});

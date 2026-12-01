@@ -1,22 +1,19 @@
 // Regression tests for interactive /clear compaction state, daemon pid/lock handling, the cloud safety log scan and
 // keepalive token-spend guards. Everything runs in temp dirs with injected probes; no real daemon state is touched.
 import { describe, expect, it } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireDaemonLock } from "../src/cli/daemon.ts";
 import { stopRunningDaemonIfAny } from "../src/cli/installer.ts";
 import { defaultEnsureBackgroundDaemon } from "../src/core/agy-wrapper.ts";
-import {
-  executeCompactionForPane,
-  precomputeTokenDrift,
-  triggerPrecomputeForPane,
-} from "../src/core/compaction/controller.ts";
+import { executeCompactionForPane } from "../src/core/compaction/controller.ts";
 import { commandLineLooksLikeDaemon, daemonStopFilePath } from "../src/core/daemon-pid.ts";
 import { classifyKeepaliveModelFamily, tickAgyKeepaliveMonitor } from "../src/core/keepalive.ts";
 import { scanAntigravitySafetyLogs, tickAgySafetyMonitor } from "../src/core/safety-monitor.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 import type { HerdrPane, TokenTelemetry } from "../src/shared/types.ts";
+import { answeringSummaryRequests, steppingClock } from "./in-session-summary.ts";
 
 const OLD_ID = "11111111-aaaa-bbbb-cccc-000000000001";
 const NEW_ID = "22222222-aaaa-bbbb-cccc-000000000002";
@@ -26,7 +23,7 @@ function txPathFor(brain: string, id: string): string {
   return join(brain, id, ".system_generated", "logs", "transcript_full.jsonl");
 }
 
-function setupCompaction(root: string, backend: "agy-cli" | "in-session-cached" = "agy-cli") {
+function setupCompaction(root: string) {
   const brain = join(root, "brain");
   const oldTx = txPathFor(brain, OLD_ID);
   mkdirSync(join(oldTx, ".."), { recursive: true });
@@ -38,7 +35,7 @@ function setupCompaction(root: string, backend: "agy-cli" | "in-session-cached" 
   const ws = join(root, "ws");
   mkdirSync(ws, { recursive: true });
   const store = new AgyFixpackState(join(root, "state"), { persist: true });
-  store.updateConfig({ contextCap: 100_000, summarizer: { ...store.getConfig().summarizer, backend } });
+  store.updateConfig({ contextCap: 100_000 });
   store.observePaneSession("p1", OLD_ID, oldTx, ws);
   const pane: HerdrPane = { workspace_id: "w", tab_id: "t", pane_id: "p1", agent: "agy", agent_status: "idle", cwd: ws, foreground_cwd: ws };
   return { brain, oldTx, ws, store, pane };
@@ -75,11 +72,10 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "## Objective\nBuild the parser",
           sendCommand: async (_p, cmd) => {
             if (cmd === "/clear") mkdirSync(join(brain, NEW_ID), { recursive: true });
           },
-          sendLine: async () => {},
+          sendLine: answeringSummaryRequests(),
           resolveSession: async () => OLD_ID, // SessionStart has not fired yet: the binding still names the old id
           getPaneStatus: async () => "idle",
           sleep: async () => {},
@@ -112,9 +108,8 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "## Objective\nBuild the parser",
           sendCommand: async () => {}, // no new conversation dir appears
-          sendLine: async () => {},
+          sendLine: answeringSummaryRequests(),
           resolveSession: async () => OLD_ID,
           getPaneStatus: async () => "idle",
           sleep: async () => {},
@@ -134,7 +129,7 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
     }
   });
 
-  it("ignores new conversation dirs owned by other panes, used by a summarizer, or created by subagents", async () => {
+  it("ignores new conversation dirs owned by other panes, used by another run, or created by subagents", async () => {
     const root = mkdtempSync(join(tmpdir(), "agy-fp-ds-race-"));
     try {
       const { brain, store, pane } = setupCompaction(root);
@@ -146,7 +141,6 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "## Objective\nBuild the parser",
           sendCommand: async (_p, cmd) => {
             sent.push(cmd);
             if (cmd !== "/clear") return;
@@ -163,7 +157,7 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
             const later = new Date(Date.now() + 60_000);
             for (const id of [OTHER_ID, summarizerId, subagentId]) utimesSync(join(brain, id), later, later);
           },
-          sendLine: async (_p, line) => { sent.push(line); },
+          sendLine: answeringSummaryRequests(async (_p, line) => { sent.push(line); }),
           resolveSession: async () => OLD_ID,
           getPaneStatus: async () => "idle",
           sleep: async () => {},
@@ -186,7 +180,6 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "## Objective\nBuild the parser",
           sendCommand: async (_p, cmd) => {
             sent.push(cmd);
             if (cmd === "/clear") {
@@ -194,7 +187,7 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
               mkdirSync(join(brain, OTHER_ID), { recursive: true });
             }
           },
-          sendLine: async (_p, line) => { sent.push(line); },
+          sendLine: answeringSummaryRequests(async (_p, line) => { sent.push(line); }),
           resolveSession: async () => OLD_ID,
           getPaneStatus: async () => "idle",
           sleep: async () => {},
@@ -209,57 +202,81 @@ describe("interactive /clear compaction: compacted sessions stay closed", () => 
   });
 });
 
-describe("interactive /clear compaction: summarizer fallback, drift and in-flight tracking", () => {
-  it("refuses /clear when only a fallback placeholder summary exists and backs off automatic retries", async () => {
-    const root = mkdtempSync(join(tmpdir(), "agy-fp-ds-fallback-"));
+describe("interactive /clear compaction: in-session summary only, and in-flight tracking", () => {
+  it("does not /clear when the session never writes its summary, records lastError and backs off automatic retries", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-fp-ds-nosummary-"));
     try {
-      const { store, pane } = setupCompaction(root);
+      const { store, pane, ws } = setupCompaction(root);
       const sent: string[] = [];
       const deps = {
         store,
-        customSummarizeFn: async (): Promise<string> => { throw new Error("summarizer unreachable"); },
+        // The session ignores the request: nothing is written.
         sendCommand: async (_p: string, cmd: string) => { sent.push(cmd); },
         sendLine: async (_p: string, line: string) => { sent.push(line); },
         resolveSession: async () => OLD_ID,
         getPaneStatus: async () => "idle" as const,
         sleep: async () => {},
+        now: steppingClock(),
       };
       const res = await executeCompactionForPane(pane, { manual: true, deps });
       expect(res.ok).toBe(false);
+      expect(res.inSessionSummary).toBe(false);
+      expect(res.handoffFile).toBeNull();
+      expect(sent.filter((l) => l.includes("COMPACT_SUMMARIZE"))).toHaveLength(1);
       expect(sent).not.toContain("/clear");
-      expect(store.getPane("p1")?.sessionId).toBe(OLD_ID);
-      expect(store.getPane("p1")?.lastError ?? "").toMatch(/summarizer unavailable/i);
+      expect(sent.some((l) => l.includes("AGY-FIXPACK HANDOFF"))).toBe(false);
+      const rt = store.getPane("p1")!;
+      expect(rt.sessionId).toBe(OLD_ID);
+      expect(rt.generation).toBe(1);
+      expect(rt.lastError ?? "").toMatch(/did not write its handoff summary/);
+      expect(rt.lastError ?? "").toMatch(/\/clear was not sent/);
+      expect(typeof rt.lastCompactFailureAtMs).toBe("number");
+      // the temporary summary file never stays behind in the workspace
+      expect(readdirSync(ws).filter((f) => f.startsWith(".agy-fixpack-summary-"))).toEqual([]);
 
       const again = await executeCompactionForPane(pane, { manual: false, deps });
       expect(again.ok).toBe(false);
       expect(again.message).toMatch(/backing off/i);
       expect(sent).not.toContain("/clear");
+      expect(sent.filter((l) => l.includes("COMPACT_SUMMARIZE"))).toHaveLength(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("never caches a fallback precompute as ready", async () => {
-    const root = mkdtempSync(join(tmpdir(), "agy-fp-ds-precompute-"));
+  it("uses the summary the session wrote as L1 of the handoff and keeps the deterministic L0/L2/L3 layers", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-fp-ds-l1-"));
     try {
-      const { store, pane } = setupCompaction(root);
-      const res = await triggerPrecomputeForPane(pane, {
-        store,
-        customSummarizeFn: async () => { throw new Error("summarizer unreachable"); },
+      const { brain, oldTx, store, pane } = setupCompaction(root);
+      writeFileSync(
+        oldTx,
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nBuild the parser\n</USER_REQUEST>" }) + "\n" +
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "ok", usage: { input_tokens: 140_000, output_tokens: 10 } }) + "\n",
+      );
+      const res = await executeCompactionForPane(pane, {
+        manual: true,
+        deps: {
+          store,
+          sendCommand: async (_p, cmd) => {
+            if (cmd === "/clear") mkdirSync(join(brain, NEW_ID), { recursive: true });
+          },
+          sendLine: answeringSummaryRequests(async () => {}, "## Objective\nKeep decision MARKER-L1-77 across generations.\n\n## Next Move\n- Resume work on src/parser.ts."),
+          resolveSession: async () => OLD_ID,
+          getPaneStatus: async () => "idle",
+          sleep: async () => {},
+        },
       });
-      expect(res).toBeNull();
-      expect(store.getPrecomputed("p1")).toBeNull();
-      expect(store.getPane("p1")?.precompute.phase).toBe("error");
-      expect(typeof store.getPane("p1")?.precompute.failedAtMs).toBe("number");
+      expect(res.ok).toBe(true);
+      expect(res.inSessionSummary).toBe(true);
+      const handoff = readFileSync(res.handoffFile!, "utf8");
+      expect(handoff).toContain("# L1 Semantic Decision Summary");
+      expect(handoff).toContain("MARKER-L1-77");
+      expect(handoff).toContain("# L0 Deterministic Hard State");
+      expect(handoff).toContain("## L2 Verbatim Recent User Requests");
+      expect(handoff).toContain("## L3 Raw Transcript Archive Pointer");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
-
-  it("scales the precompute token drift with the context window", () => {
-    expect(precomputeTokenDrift({ contextCap: 100_000, precomputeLead: 30_000 })).toBe(40_000);
-    expect(precomputeTokenDrift({ contextCap: 30_000, precomputeLead: 10_000 })).toBe(13_000);
-    expect(precomputeTokenDrift({ contextCap: 400_000, precomputeLead: 60_000 })).toBe(80_000);
   });
 
   it("tracks a running compaction until the bootstrap is injected so shutdown can wait for it", async () => {
@@ -273,15 +290,14 @@ describe("interactive /clear compaction: summarizer fallback, drift and in-fligh
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "## Objective\nBuild the parser",
           sendCommand: async (_p, cmd) => {
             sent.push(cmd);
             if (cmd === "/clear") mkdirSync(join(brain, NEW_ID), { recursive: true });
           },
-          sendLine: async (_p, line) => {
+          sendLine: answeringSummaryRequests(async (_p, line) => {
             await gate;
             sent.push(line);
-          },
+          }),
           resolveSession: async () => OLD_ID,
           getPaneStatus: async () => "idle",
           sleep: async () => {},

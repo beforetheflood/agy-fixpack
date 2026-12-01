@@ -91,7 +91,7 @@ function readBindingFile(filePath: string): SessionStartBindingRecord | null {
 }
 
 /**
- * 0ms SessionStart hook lookup for standalone Tier-2 daemon and Tier-3 Ovis integration.
+ * 0ms SessionStart hook lookup for the Tier-2 daemon.
  * Strictly returns `null` for any non-agy pane, uninitialized unit-test runs (unless explicit stateDir passed),
  * expired bindings, missing transcript files, or dead recorded PIDs, allowing clean fallback.
  */

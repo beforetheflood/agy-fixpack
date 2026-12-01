@@ -69,7 +69,6 @@ function defaultBindingDir() {
   if (process.env.AGY_FIXPACK_BINDING_DIR) return process.env.AGY_FIXPACK_BINDING_DIR;
   if (process.env.AGY_NEXT_BINDING_DIR) return process.env.AGY_NEXT_BINDING_DIR;
   if (process.env.AGY_FIXPACK_STATE_DIR) return join(resolvePluginDir(process.env.AGY_FIXPACK_STATE_DIR), "bindings");
-  if (process.env.OVIS_STATE_DIR) return join(resolvePluginDir(process.env.OVIS_STATE_DIR), "bindings");
   return join(homedir(), ".local", "state", "agy-fixpack", "bindings");
 }
 
@@ -159,15 +158,8 @@ function isMainModule() {
     : import.meta.url === target;
 }
 
-function isInternalSummarizer() {
-  return process.env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || process.env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
-}
 
 async function main() {
-  if (isInternalSummarizer()) {
-    process.stdout.write("{}\n");
-    return;
-  }
   const raw = await readStdin();
   let payload = {};
   try {

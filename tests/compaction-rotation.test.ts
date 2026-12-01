@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { executeCompactionForPane, readUserMessagesAfter } from "../src/core/compaction/controller.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 import type { HerdrPane } from "../src/shared/types.ts";
+import { answeringSummaryRequests } from "./in-session-summary.ts";
 
 describe("compaction: /clear rotation without an immediate SessionStart", () => {
   it("injects the handoff once a new conversation directory appears after /clear", async () => {
@@ -20,7 +21,7 @@ describe("compaction: /clear rotation without an immediate SessionStart", () => 
       const ws = join(root, "ws");
       mkdirSync(ws, { recursive: true });
       const store = new AgyFixpackState(join(root, "state"), { persist: true });
-      store.updateConfig({ contextCap: 100_000, summarizer: { ...store.getConfig().summarizer, backend: "agy-cli" } });
+      store.updateConfig({ contextCap: 100_000 });
       store.observePaneSession("p1", "11111111-aaaa-bbbb-cccc-000000000001", oldTx, ws);
       const pane: HerdrPane = { workspace_id: "w", tab_id: "t", pane_id: "p1", agent: "agy", agent_status: "idle", cwd: ws, foreground_cwd: ws };
       const sent: string[] = [];
@@ -28,12 +29,11 @@ describe("compaction: /clear rotation without an immediate SessionStart", () => 
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "## Objective\nBuild the parser",
           sendCommand: async (_p, cmd) => {
             sent.push(cmd);
             if (cmd === "/clear") mkdirSync(join(brain, "22222222-aaaa-bbbb-cccc-000000000002"), { recursive: true });
           },
-          sendLine: async (_p, line) => { sent.push(line); },
+          sendLine: answeringSummaryRequests(async (_p, line) => { sent.push(line); }),
           resolveSession: async () => "11111111-aaaa-bbbb-cccc-000000000001", // SessionStart has not fired yet
           getPaneStatus: async () => "idle",
           sleep: async () => {},

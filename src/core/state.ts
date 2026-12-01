@@ -10,7 +10,6 @@ import {
   type AgyFixpackConfig,
   type AgyFixpackPaneRuntime,
   type PaneSegment,
-  type PrecomputedHandoff,
   type SafetyAlert,
   type StatusLinePreset,
   type TokenTelemetry,
@@ -112,7 +111,6 @@ interface PersistedState {
         lastPingAtMs: number | null;
         inactiveReason?: string | null;
       };
-      precompute?: { phase: string; error: string | null };
       compacting?: boolean;
       lastError?: string | null;
     }
@@ -177,14 +175,6 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
     typeof partial.contextCap === "number" && Number.isFinite(partial.contextCap)
       ? clampContextCap(partial.contextCap)
       : base.contextCap;
-  const rawLead =
-    typeof partial.precomputeLead === "number" && Number.isFinite(partial.precomputeLead) && partial.precomputeLead >= 10_000
-      ? Math.floor(partial.precomputeLead)
-      : base.precomputeLead;
-  // Scale lead smoothly for smaller caps (e.g. 100k cap -> max 30k lead -> triggers at 70k; 400k cap -> keeps 60k -> 340k)
-  const maxLeadForCap = Math.max(10_000, Math.min(contextCap - 20_000, Math.floor(contextCap * 0.3)));
-  const precomputeLead = Math.min(rawLead, maxLeadForCap);
-
   const intervalsSec =
     Array.isArray(partial.keepalive?.intervalsSec) &&
     partial.keepalive.intervalsSec.length > 0 &&
@@ -198,7 +188,6 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
 
   return {
     contextCap,
-    precomputeLead,
     // The verbatim user tail must stay well inside the cap (20k tail on a 30k cap would overflow the next generation).
     rawUserTailTokens: Math.min(
       typeof partial.rawUserTailTokens === "number" && Number.isFinite(partial.rawUserTailTokens) && partial.rawUserTailTokens >= 2_000
@@ -212,31 +201,12 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
         ? Math.floor(partial.compactCooldownMs)
         : base.compactCooldownMs,
     strategy: partial.strategy === "native-compact" ? "native-compact" : "clear-splice",
-    summarizer: {
-      backend:
-        partial.summarizer?.backend === "openai-compatible"
-          ? "openai-compatible"
-          : partial.summarizer?.backend === "agy-cli"
-            ? "agy-cli"
-            : "in-session-cached",
-      agyModel:
-        typeof partial.summarizer?.agyModel === "string" && partial.summarizer.agyModel.trim()
-          ? partial.summarizer.agyModel.trim()
-          : base.summarizer.agyModel,
-      apiBaseUrl: typeof partial.summarizer?.apiBaseUrl === "string" ? partial.summarizer.apiBaseUrl.trim() : base.summarizer.apiBaseUrl,
-      apiKeyEnv:
-        typeof partial.summarizer?.apiKeyEnv === "string" && partial.summarizer.apiKeyEnv.trim()
-          ? partial.summarizer.apiKeyEnv.trim()
-          : base.summarizer.apiKeyEnv,
-      apiModel:
-        typeof partial.summarizer?.apiModel === "string" && partial.summarizer.apiModel.trim()
-          ? partial.summarizer.apiModel.trim()
-          : base.summarizer.apiModel,
-      timeoutMs:
-        typeof partial.summarizer?.timeoutMs === "number" && Number.isFinite(partial.summarizer.timeoutMs) && partial.summarizer.timeoutMs >= 5_000
-          ? Math.floor(partial.summarizer.timeoutMs)
-          : base.summarizer.timeoutMs,
-    },
+    // Fields from removed summarizer options (`summarizer`, `precomputeLead`) are simply not read here, so an old
+    // config.json still loads and the next save drops them.
+    summaryTimeoutMs:
+      typeof partial.summaryTimeoutMs === "number" && Number.isFinite(partial.summaryTimeoutMs) && partial.summaryTimeoutMs >= 5_000
+        ? Math.min(300_000, Math.floor(partial.summaryTimeoutMs))
+        : base.summaryTimeoutMs,
     keepalive: {
       enabled: typeof partial.keepalive?.enabled === "boolean" ? partial.keepalive.enabled : base.keepalive.enabled,
       intervalsSec,
@@ -345,11 +315,8 @@ export class AgyFixpackState {
   private lastConfigStatSig = "";
   private config: AgyFixpackConfig;
   private panes = new Map<string, AgyFixpackPaneRuntime>();
-  private precomputed = new Map<string, PrecomputedHandoff>();
   private daemonHeartbeat: DaemonHeartbeat | null = null;
   private alerts = new Map<string, SafetyAlert[]>();
-  /** Per-instance in-flight precompute promises (avoids module-global cross-server leakage). */
-  readonly inFlightPrecomputes = new Map<string, Promise<PrecomputedHandoff | null>>();
   /** Running compactions (summary -> /clear -> bootstrap); shutdown and `--once` wait for these. */
   readonly inFlightCompactions = new Set<Promise<unknown>>();
   /** Per-instance safety monitor samples (evicted with closed panes). */
@@ -555,7 +522,6 @@ export class AgyFixpackState {
             lastPingAtMs: rt.keepalive.lastPingAtMs,
             inactiveReason: rt.keepalive.inactiveReason ?? null,
           },
-          precompute: { phase: rt.precompute.phase, error: rt.precompute.error ?? null },
           compacting: rt.compacting,
           lastError: rt.lastError,
         };
@@ -625,7 +591,6 @@ export class AgyFixpackState {
     const merged: Partial<AgyFixpackConfig> = {
       ...this.config,
       ...patch,
-      summarizer: { ...this.config.summarizer, ...(patch.summarizer ?? {}) },
       keepalive: { ...this.config.keepalive, ...(patch.keepalive ?? {}) },
       statusline: { ...this.config.statusline, ...(patch.statusline ?? {}) },
       autoApproveJudge: { ...this.config.autoApproveJudge, ...(patch.autoApproveJudge ?? {}) },
@@ -648,7 +613,6 @@ export class AgyFixpackState {
         generation: 1,
         segments: [],
         telemetry: null,
-        precompute: { phase: "idle", readyAt: null, computedAtTokens: null, error: null },
         keepalive: {
           enabledOverride: null,
           idleSinceMs: null,
@@ -695,9 +659,7 @@ export class AgyFixpackState {
     for (const paneId of [...this.panes.keys()]) {
       if (!livePaneIds.has(paneId)) {
         this.panes.delete(paneId);
-        this.precomputed.delete(paneId);
         this.alerts.delete(paneId);
-        this.inFlightPrecomputes.delete(paneId);
         this.safetySamples.delete(paneId);
         removed = true;
       }
@@ -711,7 +673,7 @@ export class AgyFixpackState {
   /**
    * Registers the live transcript segment for an agy pane.
    * When `/clear` starts a new `conversationId` under the same pane, closes the previous segment,
-   * clears stale telemetry/precompute, and appends the new generation.
+   * clears stale telemetry, and appends the new generation.
    * Deduplicates if a previously seen `sessionId` is resumed (`/resume`).
    */
   observePaneSession(paneId: string, sessionId: string, transcriptPath: string, cwd?: string | null): AgyFixpackPaneRuntime {
@@ -775,8 +737,6 @@ export class AgyFixpackState {
       rt.sessionId = sessionId;
       rt.transcriptPath = transcriptPath;
       rt.telemetry = null;
-      this.precomputed.delete(paneId);
-      rt.precompute = { phase: "idle", readyAt: null, computedAtTokens: null, error: null };
       this.dirty = true;
       this.save();
     }
@@ -877,56 +837,6 @@ export class AgyFixpackState {
     this.dirty = true;
     this.save();
     return rt;
-  }
-
-  setPrecompute(paneId: string, patch: Partial<AgyFixpackPaneRuntime["precompute"]>): void {
-    const rt = this.ensurePane(paneId);
-    rt.precompute = { ...rt.precompute, ...patch };
-  }
-
-  getPrecomputed(paneId: string): PrecomputedHandoff | null {
-    return this.precomputed.get(paneId) ?? null;
-  }
-
-  getPrecomputedHandoff(paneId: string): PrecomputedHandoff | null {
-    return this.getPrecomputed(paneId);
-  }
-
-  setPrecomputed(paneId: string, handoff: PrecomputedHandoff | null): void {
-    const rt = this.ensurePane(paneId);
-    if (!handoff) {
-      this.precomputed.delete(paneId);
-      rt.precompute = { phase: "idle", readyAt: null, computedAtTokens: null, error: null };
-      return;
-    }
-    if (handoff.usedFallback) {
-      // A deterministic placeholder is not a summary: never cache it as "ready" (that would block retries and
-      // let a later /clear wipe the user's context with it).
-      this.precomputed.delete(paneId);
-      rt.precompute = {
-        phase: "error",
-        readyAt: null,
-        computedAtTokens: null,
-        error: handoff.fallbackError ?? "summarizer unavailable (fallback placeholder discarded)",
-        failedAtMs: handoff.computedAt,
-      };
-      return;
-    }
-    this.precomputed.set(paneId, handoff);
-    rt.precompute = {
-      phase: "ready",
-      readyAt: handoff.computedAt,
-      computedAtTokens: handoff.computedAtTokens,
-      error: handoff.fallbackError ?? null,
-    };
-  }
-
-  setPrecomputedHandoff(paneId: string, handoff: PrecomputedHandoff): void {
-    this.setPrecomputed(paneId, handoff);
-  }
-
-  clearPrecomputedHandoff(paneId: string): void {
-    this.setPrecomputed(paneId, null);
   }
 
   addAlert(alert: SafetyAlert): void {

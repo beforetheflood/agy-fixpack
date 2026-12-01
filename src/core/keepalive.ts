@@ -196,7 +196,10 @@ export async function warmPaneOnce(
   return { ok: true, tag };
 }
 
-/** F3 Idle-to-Compact: the user stayed away through the whole keepalive stretch plus one more interval. */
+/**
+ * Idle-to-Compact (optional, `keepalive.compactOnMaxPings`): the user stayed away through the whole keepalive
+ * stretch plus one more interval.
+ */
 async function maybeIdleCompact(
   pane: HerdrPane,
   rt: AgyFixpackPaneRuntime,
@@ -230,7 +233,7 @@ async function maybeIdleCompact(
   } catch {
     // compaction failures are reported by the controller; never break the keepalive loop
   }
-  // A deferred or refused attempt (unsent draft, pane busy, summarizer down) must not lock Idle-to-Compact for the
+  // A deferred or refused attempt (unsent draft, pane busy, summary not written) must not lock Idle-to-Compact for the
   // rest of the stretch; the controller's own failure backoff keeps retries from spending tokens every tick.
   if (result && typeof result === "object" && (result as { ok?: unknown }).ok === false) {
     rt.keepalive.idleCompactRequestedAtMs = null;
@@ -362,11 +365,10 @@ export async function tickAgyKeepaliveMonitor(
     if (rt.keepalive.abortedByCold120s) {
       rt.keepalive.inactiveReason = "cold";
       rt.keepalive.nextPingAtMs = null;
-      // The idle stretch ended cold, so Idle-to-Compact may still shrink the context before the user returns, but
-      // only with an external summarizer: an in-session summary would itself pay the cold prefill.
-      if (config.summarizer.backend !== "in-session-cached") {
-        await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps);
-      }
+      // The cache already went cold. Idle-to-Compact still runs: the in-session summary pays one cold read now,
+      // but the user would pay that same cold read on return anyway, and afterwards works on a small context
+      // instead of re-reading the full one on every turn.
+      await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps);
       rt.keepalive.currentIntervalSec = null;
       continue;
     }

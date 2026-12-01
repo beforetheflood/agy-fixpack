@@ -844,14 +844,14 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
       });
     }
   }
-  // 3. Compaction refused or failing on a pane (e.g. summarizer unreachable -> /clear refused)
+  // 3. Compaction postponed or failing on a pane (e.g. the session did not write its summary -> /clear not sent)
   for (const rt of store.listPanes()) {
-    const err = rt.lastError || rt.precompute?.error;
+    const err = rt.lastError;
     if (!err) continue;
     health.push({
       id: "compaction-error",
       message: `Pane ${rt.paneId}: ${err}`,
-      fix: "Check the summarizer settings (agy-fixpack feature config compaction) and that its endpoint or agy-cli is reachable.",
+      fix: "Nothing is lost: the session keeps its context and compaction is retried after the cooldown. If it keeps failing, check that the agent can write files in its workspace, or raise summaryTimeoutMs (agy-fixpack feature config compaction --set summaryTimeoutMs=120000).",
     });
   }
   const prefixBudget = auditTurn0PrefixBudget(home, projectDir);

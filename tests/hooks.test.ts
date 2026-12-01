@@ -204,7 +204,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(proc0.stdout).toContain("utf8-ok: 中文测试");
   }, 20_000);
 
-  it("agy-output-filter handles PreToolUse overwrite, --default-decision ask/allow, PostToolUse audit, and internal summarizer env", () => {
+  it("agy-output-filter handles PreToolUse overwrite, --default-decision ask/allow, and PostToolUse audit", () => {
     expect(shouldWrapCommand("bun test tests/hooks.test.ts")).toBe(true);
     expect(shouldWrapCommand("npm run build")).toBe(true);
     expect(shouldWrapCommand("pytest tests/test_app.py")).toBe(true);
@@ -255,15 +255,6 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
       { defaultDecision: "ask" },
     );
     expect(standaloneAsk).toEqual({ decision: "ask" });
-
-    // Recognizes both AGY_FIXPACK_INTERNAL_SUMMARIZER=1 and legacy AGY_NEXT_INTERNAL_SUMMARIZER=1
-    const sumNew = runNodeHook("agy-output-filter.mjs", ["--phase", "pre"], undefined, { AGY_FIXPACK_INTERNAL_SUMMARIZER: "1" });
-    expect(sumNew.status).toBe(0);
-    expect(JSON.parse(sumNew.stdout.trim())).toEqual({ decision: "allow" });
-
-    const sumLegacy = runNodeHook("agy-output-filter.mjs", ["--phase", "pre"], undefined, { AGY_NEXT_INTERNAL_SUMMARIZER: "1" });
-    expect(sumLegacy.status).toBe(0);
-    expect(JSON.parse(sumLegacy.stdout.trim())).toEqual({ decision: "allow" });
 
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-audit-"));
     try {

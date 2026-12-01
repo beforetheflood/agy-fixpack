@@ -47,8 +47,20 @@ import { checksumText, removeFencedBlock, renderManagedRulesContent, upsertFence
 const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap"]);
 const VALID_MODULE_D = new Set<ModuleDChoice>(["unchanged", "smart-pretooluse-gate", "herdr-skip-perms-blacklist"]);
 const VALID_RULES_TARGETS = new Set<RulesTargetChoice>(["global-rule", "project-rule", "fenced-agents-md"]);
-const VALID_SUMMARIZER_MODES = new Set(["in-session-cached", "agy-cli", "openai-compatible"]);
 const VALID_STATUSLINE_PRESETS = new Set<StatusLinePreset>(["compact", "balanced", "full"]);
+/** `feature config compaction` keys of the removed external summarizers; rejected with a clear message. */
+const REMOVED_COMPACTION_KEYS = new Set([
+  "summarizerMode",
+  "summarizerModel",
+  "summarizerApiBaseUrl",
+  "summarizerApiModel",
+  "summarizerApiKeyEnv",
+  "apiBaseUrl",
+  "apiModel",
+  "apiKeyEnv",
+  "agyModel",
+  "precomputeLead",
+]);
 
 export const TIER1_FEATURE_IDS = [
   "statusline",
@@ -81,8 +93,6 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
   minimal: {
     moduleA: {
       contextCompaction400k: true,
-      summarizerMode: "in-session-cached",
-      summarizerModel: "Gemini 4 Hydrogen (Medium)",
       keepaliveCacheWarm: false,
     },
     moduleB: "none",
@@ -107,8 +117,6 @@ export const PRESET_SELECTIONS: Record<"minimal" | "unattended", ModuleSelection
   unattended: {
     moduleA: {
       contextCompaction400k: true,
-      summarizerMode: "in-session-cached",
-      summarizerModel: "Gemini 4 Hydrogen (Medium)",
       keepaliveCacheWarm: true,
     },
     moduleB: "builtin-output-cap",
@@ -154,12 +162,8 @@ export function validateModuleSelections(selections: unknown): string[] {
     for (const k of ["contextCompaction400k", "keepaliveCacheWarm"] as const) {
       if (typeof s.moduleA[k] !== "boolean") errors.push(`moduleA.${k} must be a boolean.`);
     }
-    if (s.moduleA.summarizerMode !== undefined && !VALID_SUMMARIZER_MODES.has(s.moduleA.summarizerMode)) {
-      errors.push(`Invalid moduleA.summarizerMode '${String(s.moduleA.summarizerMode)}'.`);
-    }
-    if (s.moduleA.summarizerModel !== undefined && typeof s.moduleA.summarizerModel !== "string") {
-      errors.push("moduleA.summarizerModel must be a string.");
-    }
+    // `summarizerMode` / `summarizerModel` from older manifests belong to removed summarizer options; they are
+    // ignored rather than rejected so existing installs keep validating.
   }
   if (!VALID_MODULE_B.has(s.moduleB as ModuleBChoice)) {
     errors.push(`Invalid Module B choice '${String(s.moduleB)}'. Module B is mutually exclusive single-select.`);
@@ -417,7 +421,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     const currentCfg: AgyFixpackConfig = {
       ...baseCfg,
       ...cfgPatch,
-      summarizer: { ...baseCfg.summarizer, ...(cfgPatch.summarizer ?? {}) },
       keepalive: { ...baseCfg.keepalive, ...(cfgPatch.keepalive ?? {}) },
       statusline: { ...baseCfg.statusline, ...(cfgPatch.statusline ?? {}) },
       autoApproveJudge: { ...baseCfg.autoApproveJudge, ...(cfgPatch.autoApproveJudge ?? {}) },
@@ -542,11 +545,6 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     store.updateConfig({
       ...cfgPatch,
       autoCompact: normalizedSelections.moduleA.contextCompaction400k,
-      summarizer: {
-        ...currentCfg.summarizer,
-        backend: normalizedSelections.moduleA.summarizerMode ?? currentCfg.summarizer.backend,
-        agyModel: normalizedSelections.moduleA.summarizerModel?.trim() || currentCfg.summarizer.agyModel,
-      },
       keepalive: {
         ...currentCfg.keepalive,
         enabled: normalizedSelections.moduleA.keepaliveCacheWarm,
@@ -915,12 +913,6 @@ export function normalizeModuleSelections(raw: unknown): ModuleSelections {
   const s = raw as Partial<ModuleSelections>;
   if (s.moduleA && typeof s.moduleA === "object") {
     if (typeof s.moduleA.contextCompaction400k === "boolean") base.moduleA.contextCompaction400k = s.moduleA.contextCompaction400k;
-    if (s.moduleA.summarizerMode && VALID_SUMMARIZER_MODES.has(s.moduleA.summarizerMode)) {
-      base.moduleA.summarizerMode = s.moduleA.summarizerMode;
-    }
-    if (typeof s.moduleA.summarizerModel === "string" && s.moduleA.summarizerModel.trim().length > 0) {
-      base.moduleA.summarizerModel = s.moduleA.summarizerModel.trim();
-    }
     if (typeof s.moduleA.keepaliveCacheWarm === "boolean") base.moduleA.keepaliveCacheWarm = s.moduleA.keepaliveCacheWarm;
   }
   if ((s.moduleB as string) === "context-mode") {
@@ -994,8 +986,6 @@ function buildNeutralBaseSelections(): ModuleSelections {
   return {
     moduleA: {
       contextCompaction400k: false,
-      summarizerMode: "in-session-cached",
-      summarizerModel: "Gemini 4 Hydrogen (Medium)",
       keepaliveCacheWarm: false,
     },
     moduleB: "none",
@@ -1138,16 +1128,14 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 2,
       enabled: selections.moduleA.contextCompaction400k,
       installed: selections.moduleA.contextCompaction400k,
-      summaryEn: `4-layer compaction (cap=${capK}, range 30k-450k, summarizer=${cfg.summarizer.backend})`,
-      summaryZh: `四层无损压缩 (上限=${capK}, 可调 30k-450k, 摘要器=${cfg.summarizer.backend})`,
+      summaryEn: `4-layer compaction with in-session summary (cap=${capK}, range 30k-450k)`,
+      summaryZh: `四层压缩，摘要由当前会话生成 (上限=${capK}, 可调 30k-450k)`,
       config: {
         enabled: selections.moduleA.contextCompaction400k,
         contextCap: cfg.contextCap,
-        precomputeLead: cfg.precomputeLead,
         rawUserTailTokens: cfg.rawUserTailTokens,
         strategy: cfg.strategy,
-        summarizerMode: cfg.summarizer.backend,
-        summarizerModel: cfg.summarizer.agyModel,
+        summaryTimeoutMs: cfg.summaryTimeoutMs,
       },
     },
     {
@@ -1155,8 +1143,8 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 2,
       enabled: selections.moduleA.keepaliveCacheWarm,
       installed: selections.moduleA.keepaliveCacheWarm,
-      summaryEn: `Closed-loop cache keepalive (intervals=${cfg.keepalive.intervalsSec.join(",")}s, max=${cfg.keepalive.maxPingsPerIdle})`,
-      summaryZh: `闭环缓存保活心跳 (间隔=${cfg.keepalive.intervalsSec.join(",")}s, 最大=${cfg.keepalive.maxPingsPerIdle}次)`,
+      summaryEn: `Closed-loop cache keepalive (intervals=${cfg.keepalive.intervalsSec.join(",")}s, max=${cfg.keepalive.maxPingsPerIdle}, idle-to-compact=${cfg.keepalive.compactOnMaxPings ? "on" : "off"})`,
+      summaryZh: `闭环缓存保活心跳 (间隔=${cfg.keepalive.intervalsSec.join(",")}s, 最大=${cfg.keepalive.maxPingsPerIdle}次, 空闲后压缩=${cfg.keepalive.compactOnMaxPings ? "开" : "关"})`,
       config: {
         enabled: selections.moduleA.keepaliveCacheWarm,
         intervalsSec: cfg.keepalive.intervalsSec,
@@ -1485,24 +1473,10 @@ export function configureFeature(
           const b = parseBool(rawVal);
           if (b === null) errors.push(`Invalid boolean for ${k}`);
           else next.moduleA.contextCompaction400k = b;
-        } else if (k === "summarizerMode") {
-          const val = String(rawVal);
-          if (!VALID_SUMMARIZER_MODES.has(val)) errors.push(`Invalid summarizerMode '${val}'`);
-          else next.moduleA.summarizerMode = val as ModuleSelections["moduleA"]["summarizerMode"];
-        } else if (k === "summarizerModel") {
-          const val = String(rawVal).trim();
-          if (!val) errors.push("summarizerModel cannot be empty");
-          else next.moduleA.summarizerModel = val;
-        } else if (k === "summarizerApiBaseUrl" || k === "apiBaseUrl") {
-          const val = String(rawVal).trim();
-          if (val && !/^https?:\/\//i.test(val)) errors.push("summarizerApiBaseUrl must start with http:// or https://");
-          else cfgPatch.summarizer = { ...(cfgPatch.summarizer ?? ctx.cfg.summarizer), apiBaseUrl: val };
-        } else if (k === "summarizerApiModel" || k === "apiModel") {
-          const val = String(rawVal).trim();
-          if (!val) errors.push("summarizerApiModel cannot be empty");
-          else cfgPatch.summarizer = { ...(cfgPatch.summarizer ?? ctx.cfg.summarizer), apiModel: val };
-        } else if (k === "summarizerApiKeyEnv" || k === "apiKeyEnv") {
-          cfgPatch.summarizer = { ...(cfgPatch.summarizer ?? ctx.cfg.summarizer), apiKeyEnv: String(rawVal).trim() };
+        } else if (REMOVED_COMPACTION_KEYS.has(k)) {
+          errors.push(
+            `'${k}' is no longer supported: compaction summaries are always written by the live session (in-session summary); the separate summarizer options were removed.`,
+          );
         } else if (k === "contextCap") {
           const n = parsePositiveInt(rawVal);
           if (!n || n < CONTEXT_CAP_MIN_TOKENS || n > CONTEXT_CAP_MAX_TOKENS) {
@@ -1512,10 +1486,10 @@ export function configureFeature(
           } else {
             cfgPatch.contextCap = n;
           }
-        } else if (k === "precomputeLead") {
+        } else if (k === "summaryTimeoutMs") {
           const n = parsePositiveInt(rawVal);
-          if (!n || n < 10_000) errors.push("precomputeLead must be >= 10000");
-          else cfgPatch.precomputeLead = n;
+          if (!n || n < 5_000 || n > 300_000) errors.push("summaryTimeoutMs must be between 5000 and 300000");
+          else cfgPatch.summaryTimeoutMs = n;
         } else if (k === "rawUserTailTokens") {
           const n = parsePositiveInt(rawVal);
           if (!n || n < 2_000) errors.push("rawUserTailTokens must be >= 2000");

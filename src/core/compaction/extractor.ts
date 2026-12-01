@@ -45,15 +45,11 @@ export interface L0HardState {
 export interface ExtractedCompactionBundle {
   telemetry: TokenTelemetry;
   l0: L0HardState;
-  degradedTranscript: string;
-  degradationLevel: 0 | 1 | 2 | 3 | 4;
   l2RawUserTail: string;
   l3Pointer: string;
   lastStepIndex: number;
 }
 
-export const TRANSCRIPT_LEVELS = [0, 1, 2, 3, 4] as const;
-export const TRANSCRIPT_CLIP = 2_000;
 const ERROR_LINE_RE = /(?:error|exception|failed|exit code [1-9]|traceback|panic|ERR!|TS\d{4})/i;
 const TELEMETRY_TAIL_BYTES = 256 * 1024;
 const TELEMETRY_TAIL_WINDOWS = [TELEMETRY_TAIL_BYTES, 1024 * 1024, 4 * 1024 * 1024] as const;
@@ -118,7 +114,7 @@ export function isKeepaliveStepText(text: string): boolean {
 }
 
 /**
- * Computes a boolean mask of internal synthetic steps to omit from L0 and degraded transcripts:
+ * Computes a boolean mask of internal synthetic steps to omit from L0:
  * - Any `[AGY_FIXPACK_COMPACT_SUMMARIZE:...]` / legacy `[AGY_NEXT_COMPACT_SUMMARIZE:...]` turn AND subsequent non-USER_INPUT steps.
  * - Any `[AGY_FIXPACK_KEEPALIVE:...]` / legacy `[AGY_NEXT_KEEPALIVE:...]` turn AND its immediate `OK`/`pong` PLANNER_RESPONSE.
  */
@@ -598,88 +594,6 @@ export async function extractL0HardStateAsync(steps: readonly AgyTranscriptStep[
   return buildL0FromStepsAndGit(steps, gitStatusSummary, gitDiffStat);
 }
 
-function renderStepAtLevel(
-  step: AgyTranscriptStep,
-  level: 0 | 1 | 2 | 3 | 4,
-  userClipChars: number,
-  skipAsKeepaliveAck: boolean,
-): string | null {
-  if (level === 4 || skipAsKeepaliveAck) return null;
-  if (step.type === "USER_INPUT") {
-    const clean = extractUserEnvelope(step.content);
-    if (isKeepaliveStepText(clean)) return null;
-    const text = level >= 2 ? clipHeadTail(clean, userClipChars) : clean;
-    return `[step ${step.stepIndex} USER]\n${text}`;
-  }
-  if (level === 3) return null;
-  if (step.type === "PLANNER_RESPONSE") {
-    const parts: string[] = [];
-    if (step.content.trim()) {
-      parts.push(level >= 2 ? clipHeadTail(step.content, TRANSCRIPT_CLIP) : step.content);
-    }
-    if (step.toolCalls.length > 0) {
-      const callStr = step.toolCalls
-        .map((c) => {
-          const argStr = JSON.stringify(c.args);
-          const clipped = level >= 2 ? argStr.slice(0, 400) : level === 1 ? argStr.slice(0, TRANSCRIPT_CLIP) : argStr;
-          return `${c.name}(${clipped})`;
-        })
-        .join("; ");
-      parts.push(`Tools: ${callStr}`);
-    }
-    if (parts.length === 0) return null;
-    return `[step ${step.stepIndex} ASSISTANT]\n${parts.join("\n")}`;
-  }
-  if (step.type === "GENERIC") {
-    if (level === 2) return null;
-    const out = level === 1 && step.content.length > TRANSCRIPT_CLIP
-      ? `${step.content.slice(0, TRANSCRIPT_CLIP)}\n...[clipped ${step.content.length - TRANSCRIPT_CLIP} chars]`
-      : step.content;
-    if (!out.trim()) return null;
-    return `[step ${step.stepIndex} TOOL_OUTPUT]\n${out}`;
-  }
-  return null;
-}
-
-export function buildDegradedTranscript(
-  steps: readonly AgyTranscriptStep[],
-  maxInputTokens = 80_000,
-): { text: string; maxLevelUsed: 0 | 1 | 2 | 3 | 4 } {
-  const skipSynthetic = buildSyntheticStepMask(steps);
-
-  const userClipChars = Math.max(1_000, Math.min(8_000, Math.floor((maxInputTokens * 4) / 3)));
-  const levels = new Array<0 | 1 | 2 | 3 | 4>(steps.length).fill(0);
-  const rendered = steps.map((s, idx) => renderStepAtLevel(s, 0, userClipChars, skipSynthetic[idx]!));
-  const costs = rendered.map((r) => (r ? estimateTokens(r) + 1 : 0));
-  let totalTokens = costs.reduce((a, b) => a + b, 0);
-
-  const joinRendered = (): string => rendered.filter((r): r is string => r !== null).join("\n\n");
-
-  let maxLevelUsed: 0 | 1 | 2 | 3 | 4 = 0;
-  if (totalTokens <= maxInputTokens) return { text: joinRendered(), maxLevelUsed };
-
-  for (const targetLevel of [1, 2, 3, 4] as const) {
-    maxLevelUsed = targetLevel;
-    const stopIdx = targetLevel === 4 ? Math.max(0, steps.length - 2) : steps.length;
-    for (let i = 0; i < stopIdx; i += 1) {
-      if (levels[i] === targetLevel) continue;
-      levels[i] = targetLevel;
-      const nextStr = renderStepAtLevel(steps[i]!, targetLevel, userClipChars, skipSynthetic[i]!);
-      const nextCost = nextStr ? estimateTokens(nextStr) + 1 : 0;
-      totalTokens += nextCost - costs[i]!;
-      rendered[i] = nextStr;
-      costs[i] = nextCost;
-      if (totalTokens <= maxInputTokens) {
-        return { text: joinRendered(), maxLevelUsed };
-      }
-    }
-  }
-
-  const finalJoined = joinRendered();
-  const charBudget = Math.max(400, maxInputTokens * 4);
-  return { text: finalJoined.length > charBudget ? finalJoined.slice(-charBudget) : finalJoined, maxLevelUsed: 4 };
-}
-
 export function extractL2RawUserTail(steps: readonly AgyTranscriptStep[], tokenBudget = 20_000): string {
   const blocks: string[] = [];
   let used = 0;
@@ -731,21 +645,17 @@ export function extractCompactionBundle(params: {
   rawJsonl?: string;
   cwd?: string | null;
   rawUserTailTokens?: number;
-  maxSummarizerInputTokens?: number;
 }): ExtractedCompactionBundle {
   const raw = params.rawJsonl ?? (existsSync(params.transcriptPath) ? readFileSync(params.transcriptPath, "utf8") : "");
   const steps = parseAgyTranscriptSteps(raw);
   const telemetry = computeTokenTelemetry(steps);
   const l0 = extractL0HardState(steps, params.cwd);
-  const degraded = buildDegradedTranscript(steps, params.maxSummarizerInputTokens ?? 80_000);
   const l2RawUserTail = extractL2RawUserTail(steps, params.rawUserTailTokens ?? 20_000);
   const l3Pointer = buildL3Pointer(params.transcriptPath, steps);
 
   return {
     telemetry,
     l0,
-    degradedTranscript: degraded.text,
-    degradationLevel: degraded.maxLevelUsed,
     l2RawUserTail,
     l3Pointer,
     lastStepIndex: telemetry.lastStepIndex,
@@ -757,21 +667,17 @@ export async function extractCompactionBundleAsync(params: {
   rawJsonl?: string;
   cwd?: string | null;
   rawUserTailTokens?: number;
-  maxSummarizerInputTokens?: number;
 }): Promise<ExtractedCompactionBundle> {
   const raw = params.rawJsonl ?? (existsSync(params.transcriptPath) ? await Bun.file(params.transcriptPath).text() : "");
   const steps = parseAgyTranscriptSteps(raw);
   const telemetry = computeTokenTelemetry(steps);
   const l0 = await extractL0HardStateAsync(steps, params.cwd);
-  const degraded = buildDegradedTranscript(steps, params.maxSummarizerInputTokens ?? 80_000);
   const l2RawUserTail = extractL2RawUserTail(steps, params.rawUserTailTokens ?? 20_000);
   const l3Pointer = buildL3Pointer(params.transcriptPath, steps);
 
   return {
     telemetry,
     l0,
-    degradedTranscript: degraded.text,
-    degradationLevel: degraded.maxLevelUsed,
     l2RawUserTail,
     l3Pointer,
     lastStepIndex: telemetry.lastStepIndex,

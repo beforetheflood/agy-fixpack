@@ -99,7 +99,7 @@ function printUsage(lang: CliLang): void {
     tr(
       lang,
       `Usage: agy-fixpack feature <list|install|uninstall|config> [featureId] [options]
-Features (11): ${FEATURE_IDS.join(", ")}
+Features (${FEATURE_IDS.length}): ${FEATURE_IDS.join(", ")}
 Options:
   --set key=val        Configuration pair (repeatable, for 'config')
   --home <dir>         Target home directory (default: OS home)
@@ -107,9 +107,11 @@ Options:
   --cwd, --project <d> Project directory (for project rules / AGENTS.md)
   --shim-dir <dir>     Custom directory for agy PATH shim
   --lang <en|zh>       CLI language
-  --json               JSON output`,
+  --json               JSON output
+Example (optional Idle-to-Compact, off by default):
+  agy-fixpack feature config keepalive --set compactOnMaxPings=true`,
       `用法: agy-fixpack feature <list|install|uninstall|config> [功能ID] [选项]
-支持的功能 ID (共 10 项): ${FEATURE_IDS.join(", ")}
+支持的功能 ID (共 ${FEATURE_IDS.length} 项): ${FEATURE_IDS.join(", ")}
 选项:
   --set key=val        配置键值对 (可重复，用于 config)
   --home <dir>         指定 Home 目录 (默认系统 Home)
@@ -117,7 +119,9 @@ Options:
   --cwd, --project <d> 指定项目目录 (用于项目规则 / AGENTS.md)
   --shim-dir <dir>     指定 agy PATH 包装器安装目录
   --lang <en|zh>       界面语言
-  --json               输出 JSON`,
+  --json               输出 JSON
+示例（可选的空闲后压缩，默认关闭）:
+  agy-fixpack feature config keepalive --set compactOnMaxPings=true`,
     ),
   );
 }

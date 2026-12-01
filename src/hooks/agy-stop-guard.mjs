@@ -41,7 +41,7 @@ function parseArg(flag, fallback = "") {
 
 const DEFAULT_STATE_DIR = parseArg(
   "--state-dir",
-  process.env.AGY_FIXPACK_STATE_DIR || process.env.OVIS_STATE_DIR || "",
+  process.env.AGY_FIXPACK_STATE_DIR || "",
 );
 const DEFAULT_MAX_RETRIES = Math.max(
   1,
@@ -637,15 +637,8 @@ function isMainModule() {
     : import.meta.url === target;
 }
 
-function isInternalSummarizer() {
-  return process.env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || process.env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
-}
 
 async function main() {
-  if (isInternalSummarizer()) {
-    process.stdout.write(JSON.stringify({ decision: "allow" }) + "\n");
-    return;
-  }
   const raw = await readStdin();
   let payload = {};
   try {

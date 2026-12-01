@@ -30,6 +30,7 @@ import { evaluateGreyZoneWithLlm, extractTrustedUserIntent } from "../src/hooks/
 import { evaluateHeadlessCap } from "../src/hooks/agy-headless-cap.mjs";
 import type { HerdrBridge } from "../src/core/herdr-bridge.ts";
 import type { HerdrPane } from "../src/shared/types.ts";
+import { answeringSummaryRequests, TEST_SUMMARY } from "./in-session-summary.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, "..");
@@ -65,7 +66,6 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         AGY_FIXPACK_STATE_DIR: undefined,
-        OVIS_STATE_DIR: undefined,
       };
 
       // 1. Run default CLI WITHOUT --state-dir (exact README flow)
@@ -275,13 +275,15 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         cwd: tmp,
         isTTY: false,
         resolveRealAgy: () => "/usr/bin/agy",
-        customSummarizeFn: async () => "## L1 Summary\n- Ready to continue",
         spawnInherit: async (_cmd, opts) => {
           callNum += 1;
           if (callNum === 1) {
+            // Gen #1 wrote its in-session summary, then the cap hook stopped it.
+            const summaryFile = join(tmp, "gen1-summary.md");
+            writeFileSync(summaryFile, TEST_SUMMARY, "utf8");
             writeFileSync(
               opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"]!,
-              JSON.stringify({ conversationId: "conv-gen1", transcriptPath: transcript1, usedTokens: 205_000 }),
+              JSON.stringify({ conversationId: "conv-gen1", transcriptPath: transcript1, usedTokens: 205_000, summaryFile }),
               "utf8",
             );
             return { exitCode: 1 };
@@ -341,9 +343,6 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-clear-"));
     try {
       const store = new AgyFixpackState(tmp, { persist: true });
-      store.updateConfig({
-        summarizer: { ...store.getConfig().summarizer, backend: "agy-cli" },
-      });
       const transcript = join(tmp, "sess-old.jsonl");
       writeFileSync(
         transcript,
@@ -370,9 +369,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           store,
           sleep: async () => {},
           sendCommand: async (_id: string, cmd: string) => { sentCommands.push(cmd); },
-          sendLine: async (_id: string, line: string) => { sentLines.push(line); },
+          sendLine: answeringSummaryRequests(async (_id: string, line: string) => { sentLines.push(line); }),
           resolveSession: async () => "sess-old", // Stuck on old session for all 6 attempts!
-          customSummarizeFn: async () => "## L1 Summary\n- Still working",
         },
       });
 
@@ -631,7 +629,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     }
   });
 
-  it("Release-readiness regressions (U1/F1/F2/S3): --help is read-only, corrupt settings.json aborts preflight atomically, output-filter/summarizer CLI args match docs, and judge cache/timeout scale cleanly", async () => {
+  it("Release-readiness regressions (U1/F1/F2/S3): --help is read-only, corrupt settings.json aborts preflight atomically, output-filter/compaction CLI args match docs, and judge cache/timeout scale cleanly", async () => {
     const tmpHome = mkdtempSync(join(tmpdir(), "agy-fp-rel-"));
     const tmpProj = join(tmpHome, "proj");
     mkdirSync(tmpProj, { recursive: true });
@@ -641,7 +639,6 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         AGY_FIXPACK_STATE_DIR: undefined,
-        OVIS_STATE_DIR: undefined,
       };
       const runCli = (args: string[]) =>
         spawnSync(process.execPath, ["run", CLI_ENTRY, ...args], {
@@ -681,23 +678,12 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       expect(helpUninstall.status).toBe(0);
       expect(existsSync(agyHooksFilePath(tmpHome))).toBe(true);
 
-      // F2: output-filter accepts `enabled` & `capBytes=512`, compaction accepts openai-compatible API keys
+      // F2: output-filter accepts `enabled` & `capBytes=512`; removed summarizer keys are rejected with a clear message
       expect(runCli(["feature", "config", "output-filter", "--set", "enabled=true", "--set", "capBytes=512"]).status).toBe(0);
-      expect(
-        runCli([
-          "feature",
-          "config",
-          "compaction",
-          "--set",
-          "summarizerMode=openai-compatible",
-          "--set",
-          "summarizerApiBaseUrl=http://127.0.0.1:8000/v1",
-          "--set",
-          "summarizerApiModel=fast-sum",
-          "--set",
-          "summarizerApiKeyEnv=SUM_KEY",
-        ]).status,
-      ).toBe(0);
+      const removedKey = runCli(["feature", "config", "compaction", "--set", "summarizerMode=openai-compatible"]);
+      expect(removedKey.status).toBe(1);
+      expect(removedKey.stdout + removedKey.stderr).toContain("'summarizerMode' is no longer supported");
+      expect(runCli(["feature", "config", "compaction", "--set", "summaryTimeoutMs=90000"]).status).toBe(0);
 
       // S3: judgeTimeoutMs=20000 scales hooks.json timeout to 24s
       expect(runCli(["feature", "config", "auto-approve", "--set", "llmJudge=true", "--set", "judgeTimeoutMs=20000"]).status).toBe(0);
@@ -706,10 +692,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
 
       const defaultStateDir = join(tmpHome, ".local", "state", "agy-fixpack");
       const cfg = JSON.parse(readFileSync(join(defaultStateDir, "config.json"), "utf8"));
-      expect(cfg.summarizer.backend).toBe("openai-compatible");
-      expect(cfg.summarizer.apiBaseUrl).toBe("http://127.0.0.1:8000/v1");
-      expect(cfg.summarizer.apiModel).toBe("fast-sum");
-      expect(cfg.summarizer.apiKeyEnv).toBe("SUM_KEY");
+      expect(cfg.summarizer).toBeUndefined();
+      expect(cfg.summaryTimeoutMs).toBe(90_000);
 
       // S3: Cache key hashes FULL un-truncated args (differing past 2000 chars MUST NOT collide)
       let calls = 0;
@@ -1077,9 +1061,9 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       resolveAgyStoreFromHook(elsewhere, { stateDir });
       expect(getAgyFixpackState(stateDir).getPane("pane-r4")!.cwd).toBe(ws);
 
-      // 2. Default in-session-cached compaction asks agy to write summary INSIDE workspace `ws`, NOT outside!
+      // 2. In-session summary compaction asks agy to write summary INSIDE workspace `ws`, NOT outside!
       const store = new AgyFixpackState(stateDir, { persist: true });
-      store.updateConfig({ contextCap: 100_000, autoCompact: true, summarizer: { ...store.getConfig().summarizer, backend: "in-session-cached", timeoutMs: 2_000 } });
+      store.updateConfig({ contextCap: 100_000, autoCompact: true, summaryTimeoutMs: 5_000 });
       store.observePaneSession("pane-r4", "sess-old", oldTx, ws);
       store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
 
@@ -1124,7 +1108,6 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       expect(store.getPane("pane-r4")?.sessionId).toBe("sess-new");
 
       // 3. If /clear fails to rotate, stale old transcript is detached so future ticks NEVER loop /clear
-      store.updateConfig({ summarizer: { ...store.getConfig().summarizer, backend: "agy-cli" } });
       // (sess-old itself was compacted above and can never be re-attached, so use another capped session.)
       store.observePaneSession("pane-r4", "sess-third", oldTx, ws);
       store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
@@ -1132,9 +1115,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         manual: true,
         deps: {
           store,
-          customSummarizeFn: async () => "Summary",
           sendCommand: async () => {},
-          sendLine: async () => {},
+          sendLine: answeringSummaryRequests(),
           resolveSession: async () => "sess-third",
           sleep: async () => {},
         },
@@ -1278,8 +1260,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           store,
           readScreen: async () => "│ ❯ fresh wip │\nGemini 4 Neon · 150k/400k",
           sendCommand: async () => { clearSent = true; },
-          sendLine: async () => {},
-          customSummarizeFn: async () => "Summary",
+          sendLine: answeringSummaryRequests(),
           sleep: async () => {},
         },
       });
@@ -1307,8 +1288,10 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       // Step 1 at cap: in-session summary request; the lookback found the real 120k usage behind the 110KB tail
       const firstOut = JSON.parse(sentRun.stdout.trim());
       expect(firstOut.terminationBehavior).toBe("");
-      expect(JSON.parse(readFileSync(`${sentinelFile}.summary-request.json`, "utf8")).usedTokens).toBe(120_000);
-      // Step 2: terminate + sentinel
+      const firstRequest = JSON.parse(readFileSync(`${sentinelFile}.summary-request.json`, "utf8"));
+      expect(firstRequest.usedTokens).toBe(120_000);
+      // The session writes its summary; step 2: terminate + sentinel
+      writeFileSync(firstRequest.summaryFile, TEST_SUMMARY, "utf8");
       const sentRun2 = spawnSync("node", [sentinelHook, "--state-dir", stateDir], {
         input: JSON.stringify({ conversationId: "headless-big", transcriptPath: bigTx }),
         encoding: "utf8",

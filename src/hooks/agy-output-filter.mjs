@@ -28,7 +28,7 @@ const MAX_BYTES =
       process.env.AGY_FIXPACK_OUTPUT_CAP_BYTES || process.env.AGY_NEXT_OUTPUT_CAP_BYTES || String(MAX_FILTERED_OUTPUT_BYTES),
     ),
   ) || MAX_FILTERED_OUTPUT_BYTES;
-const STATE_DIR = parseArg("--state-dir", process.env.AGY_FIXPACK_STATE_DIR || process.env.OVIS_STATE_DIR || "");
+const STATE_DIR = parseArg("--state-dir", process.env.AGY_FIXPACK_STATE_DIR || "");
 const PHASE = parseArg("--phase", "auto"); // "pre" | "post" | "auto"
 const DEFAULT_DECISION = parseArg("--default-decision", "allow") === "ask" ? "ask" : "allow";
 const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024;
@@ -197,15 +197,8 @@ function isMainModule() {
     : import.meta.url === target;
 }
 
-function isInternalSummarizer() {
-  return process.env.AGY_FIXPACK_INTERNAL_SUMMARIZER === "1" || process.env.AGY_NEXT_INTERNAL_SUMMARIZER === "1";
-}
 
 async function main() {
-  if (isInternalSummarizer()) {
-    process.stdout.write(PHASE === "pre" ? JSON.stringify({ decision: "allow" }) + "\n" : "{}\n");
-    return;
-  }
 
   const raw = await readStdinJson();
   let payload = {};

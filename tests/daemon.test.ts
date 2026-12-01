@@ -301,7 +301,8 @@ describe("Tier-2 headless daemon: herdr-bridge, PID lockfile, bilingual help, ag
     });
     const [outEn, codeEn] = await Promise.all([new Response(procEn.stdout).text(), procEn.exited]);
     expect(codeEn).toBe(0);
-    expect(outEn).toContain("agy-fixpack standalone headless daemon");
+    expect(outEn).toContain("agy-fixpack background daemon");
+    expect(outEn).not.toMatch(/ovis/i);
     expect(outEn).toContain("--once");
 
     const procZh = Bun.spawn([process.execPath, "run", "src/cli/daemon.ts", "--help", "--lang", "zh"], {

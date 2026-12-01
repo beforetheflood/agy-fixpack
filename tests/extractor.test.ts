@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import {
-  buildDegradedTranscript,
   buildL3Pointer,
   computeTokenTelemetry,
   estimateTokens,
@@ -15,7 +14,7 @@ function jsonl(entries: unknown[]): string {
   return entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
 }
 
-describe("extractor: agy telemetry, CJK token math, L0/L2/L3 & 5-level degradation", () => {
+describe("extractor: agy telemetry, CJK token math, L0/L2/L3", () => {
   it("reads agy top-level usage, model, and lastPlannerCreatedAtMs on TokenTelemetry", () => {
     const t1 = "2026-11-28T10:00:00.000Z";
     const t2 = "2026-11-28T10:04:15.500Z";
@@ -136,26 +135,6 @@ describe("extractor: agy telemetry, CJK token math, L0/L2/L3 & 5-level degradati
     });
     expect(l0.subagents[1]?.status).toBe("running");
     expect(l0.markdown).toContain("### Subagent Handles");
-  });
-
-  it("applies 5-level progressive degradation when input exceeds budget", () => {
-    const bigPayload = "x".repeat(6000);
-    const entries = [];
-    for (let i = 0; i < 24; i += 3) {
-      entries.push({ step_index: i, type: "USER_INPUT", status: "DONE", content: `User task ${i}` });
-      entries.push({
-        step_index: i + 1,
-        type: "PLANNER_RESPONSE",
-        status: "DONE",
-        content: `Plan ${i}`,
-        tool_calls: [{ name: "read_file", args: { Path: `file-${i}.ts` } }],
-      });
-      entries.push({ step_index: i + 2, type: "GENERIC", status: "DONE", content: bigPayload });
-    }
-    const steps = parseAgyTranscriptSteps(jsonl(entries));
-    const degraded = buildDegradedTranscript(steps, 1_500);
-    expect(degraded.maxLevelUsed).toBeGreaterThanOrEqual(2);
-    expect(degraded.text.length).toBeLessThan(bigPayload.length * 4);
   });
 
   it("retains verbatim L2 user tail while skipping both new and legacy keepalive pings and builds L3 archive pointer", () => {

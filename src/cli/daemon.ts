@@ -376,7 +376,7 @@ function printHelp(lang: CliLang): void {
   console.log(
     tr(
       lang,
-      `agy-fixpack standalone headless daemon (Tier 2 — zero Ovis UI required)
+      `agy-fixpack background daemon (Tier 2: compaction, keepalive and safety monitor for agy panes in herdr)
 
 Usage:
   agy-fixpack daemon [options]
@@ -391,7 +391,7 @@ Options:
   --json                Emit machine-readable JSON tick summary
   -h, --help            Show this help message
 `,
-      `agy-fixpack 独立后台守护进程（Tier 2 —— 无需 Ovis 界面）
+      `agy-fixpack 后台守护进程（Tier 2：为 herdr 中的 agy 终端提供压缩、保活与安全监控）
 
 用法：
   agy-fixpack daemon [选项]
