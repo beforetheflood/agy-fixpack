@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { FsGitChange, FsSearchFileGroup, FsSearchMatch, FsTreeEntry } from "../shared/types.ts";
@@ -17,6 +17,44 @@ function isPathInsideRoot(realRoot: string, target: string): boolean {
   if (rel === "") return true;
   if (rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel)) return false;
   return true;
+}
+
+const MAX_SYMLINK_HOPS = 32;
+
+/**
+ * Resolves `target` to its real location: walks up to the nearest entry that exists on disk (lstat, so a dangling
+ * symlink counts as existing), resolves it, and re-appends the non-existent tail. A dangling symlink is followed to
+ * where it points, so creating a file through it is judged by the link target, not by the link's own location.
+ */
+function resolveThroughSymlinks(target: string, hops: number): string {
+  let probe = target;
+  const tailSegments: string[] = [];
+  for (;;) {
+    let isLink = false;
+    let exists = true;
+    try {
+      isLink = lstatSync(probe).isSymbolicLink();
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      let real: string | null = null;
+      try {
+        real = realpathSync(probe);
+      } catch {
+        if (!isLink) throw new Error("Path traversal outside workspace root is forbidden.");
+      }
+      if (real === null) {
+        if (hops >= MAX_SYMLINK_HOPS) throw new Error("Path traversal outside workspace root is forbidden.");
+        real = resolveThroughSymlinks(resolve(dirname(probe), readlinkSync(probe)), hops + 1);
+      }
+      return tailSegments.length > 0 ? join(real, ...tailSegments) : real;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) return tailSegments.length > 0 ? join(probe, ...tailSegments) : probe;
+    tailSegments.unshift(probe.slice(parent.length).replace(/^[\\/]+/, ""));
+    probe = parent;
+  }
 }
 
 /**
@@ -41,18 +79,7 @@ export function resolveSafePath(workspaceRoot: string, subPath = ""): string {
     throw new Error("Path traversal outside workspace root is forbidden.");
   }
 
-  // Walk up to nearest existing ancestor and resolve symlinks
-  let probe = candidate;
-  const tailSegments: string[] = [];
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    tailSegments.unshift(probe.slice(parent.length).replace(/^[\\/]+/, ""));
-    probe = parent;
-  }
-
-  const realAncestor = existsSync(probe) ? realpathSync(probe) : probe;
-  const finalResolved = tailSegments.length > 0 ? join(realAncestor, ...tailSegments) : realAncestor;
+  const finalResolved = resolveThroughSymlinks(candidate, 0);
   if (!isPathInsideRoot(realRoot, finalResolved)) {
     throw new Error("Path traversal outside workspace root is forbidden.");
   }
@@ -273,15 +300,19 @@ export function listWorkspaceTree(workspaceRoot: string, subPath = ""): FsTreeEn
   return buildTreeEntries(realRoot, dir, entries, gitMap);
 }
 
+/** Git status map, cached for CACHE_TTL_MS from when it was read (a cache hit does not extend its lifetime). */
+async function cachedGitStatusMap(realRoot: string, now: number): Promise<Map<string, string>> {
+  const cached = gitStatusCache.get(realRoot);
+  if (cached && now - cached.at < CACHE_TTL_MS) return cached.map;
+  const map = (await readGitPorcelainAsync(realRoot)).statusMap;
+  gitStatusCache.set(realRoot, { at: now, map });
+  return map;
+}
+
 export async function listWorkspaceTreeAsync(workspaceRoot: string, subPath = ""): Promise<FsTreeEntry[]> {
   const realRoot = realpathSync(resolve(workspaceRoot));
   const dir = resolveSafePath(realRoot, subPath);
-  const cachedGit = gitStatusCache.get(realRoot);
-  const gitMap =
-    cachedGit && Date.now() - cachedGit.at < CACHE_TTL_MS
-      ? cachedGit.map
-      : (await readGitPorcelainAsync(realRoot)).statusMap;
-  gitStatusCache.set(realRoot, { at: Date.now(), map: gitMap });
+  const gitMap = await cachedGitStatusMap(realRoot, Date.now());
   const entries = await readdir(dir, { withFileTypes: true });
   return buildTreeEntries(realRoot, dir, entries, gitMap);
 }
@@ -410,12 +441,7 @@ export async function fuzzySearchWorkspaceFilesAsync(
     filesIndexCache.set(realRoot, { at: now, files });
   }
 
-  const cachedGit = gitStatusCache.get(realRoot);
-  const gitMap =
-    cachedGit && now - cachedGit.at < CACHE_TTL_MS
-      ? cachedGit.map
-      : (await readGitPorcelainAsync(realRoot)).statusMap;
-  gitStatusCache.set(realRoot, { at: now, map: gitMap });
+  const gitMap = await cachedGitStatusMap(realRoot, now);
 
   return rankFiles(realRoot, files, gitMap, query, limit);
 }

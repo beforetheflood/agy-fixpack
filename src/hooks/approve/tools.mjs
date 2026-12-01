@@ -11,8 +11,9 @@ export const READ_TOOLS = new Set([
   "read_file", "view_file", "view_file_outline", "view_code_item", "view_content_chunk", "read_notebook",
   "list_directory", "list_dir", "find", "find_by_name", "grep_search", "code_search", "find_all_references", "glob", "search",
 ]);
-// Directory-listing / search tools only reveal names (search returns matching lines, same as grep).
-const META_READ_TOOLS = new Set(["list_directory", "list_dir", "find", "find_by_name", "glob", "grep_search", "code_search", "find_all_references", "search"]);
+// Directory-listing tools only reveal names. Search tools (grep_search, code_search, search, find_all_references)
+// return matching file content, so they are classified as reads like `grep`.
+const META_READ_TOOLS = new Set(["list_directory", "list_dir", "find", "find_by_name", "glob"]);
 
 export const WRITE_TOOLS = new Set([
   "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "edit_notebook", "file_change",
@@ -31,7 +32,39 @@ export const META_SAFE_TOOLS = new Set([
 ]);
 
 const URL_TOOLS = new Set(["read_url_content", "open_browser_url"]);
-const SSRF_RE = /^(?:[a-z]+:\/\/)?(?:[^/@\s]*@)?(?:\[?fd00:ec2::254\]?|169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal|metadata\.goog)(?:[:/]|$)/i;
+const URL_KEYS = ["Url", "url", "Uri", "uri", "URL"];
+// Tool names other agents use for a shell. agy's own shell tool is run_command; these only keep the L0 denials.
+const GENERIC_SHELL_TOOLS = new Set(["bash", "shell", "execute_command", "exec_command", "run_shell_command", "terminal"]);
+const SSRF_RE = /^(?:[a-z]+:\/\/)?(?:[^/@\s]*@)?(?:\[?fd00:ec2::254\]?|169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal|metadata\.goog)\.*(?:[:/]|$)/i;
+const SSRF_HOSTS = new Set(["fd00:ec2::254", "169.254.169.254", "169.254.170.2", "100.100.100.200", "metadata.google.internal", "metadata.goog"]);
+
+/** Hostname of a URL-ish string after WHATWG normalisation (decimal/hex/octal IPv4, case, trailing dots, IPv4-mapped IPv6). */
+function canonicalUrlHost(raw) {
+  const s = String(raw).trim();
+  let u;
+  try {
+    u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`);
+  } catch {
+    return null;
+  }
+  let h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const mapped = /^::ffff:(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d+\.\d+\.\d+\.\d+))$/.exec(h);
+  if (mapped) {
+    if (mapped[3]) h = mapped[3];
+    else {
+      const hi = parseInt(mapped[1], 16);
+      const lo = parseInt(mapped[2], 16);
+      h = [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+    }
+  }
+  return h;
+}
+
+function isSsrfUrl(raw) {
+  if (SSRF_RE.test(String(raw).trim())) return true;
+  const h = canonicalUrlHost(raw);
+  return h !== null && SSRF_HOSTS.has(h);
+}
 
 const PATH_KEYS = [
   "Path", "path", "AbsolutePath", "TargetFile", "file_path", "FilePath", "SearchPath", "DirectoryPath", "SearchDirectory",
@@ -55,7 +88,14 @@ export function collectPaths(args) {
   const push = (v) => {
     let s = String(v);
     if (/^file:\/\//i.test(s)) {
-      try { s = decodeURIComponent(new URL(s).pathname); if (/^\/[a-z]:\//i.test(s)) s = s.slice(1); } catch {}
+      try {
+        const u = new URL(s);
+        const host = u.hostname.toLowerCase();
+        s = decodeURIComponent(u.pathname);
+        if (/^\/[a-z]:\//i.test(s)) s = s.slice(1);
+        // file://server/share/x is a UNC path; keep the host so it is never mistaken for a local path.
+        else if (host && host !== "localhost") s = `//${host}${s}`;
+      } catch {}
     }
     if (!seen.has(s)) { seen.add(s); out.push(s); }
   };
@@ -92,8 +132,11 @@ export function classifyToolCall(payload, env) {
   const args = tc.args && typeof tc.args === "object" ? tc.args : (payload?.toolInput || payload?.args || {});
 
   // URL-bearing args on any tool: SSRF is L0 everywhere.
-  for (const k of ["Url", "url", "Uri", "uri", "URL"]) {
-    if (typeof args?.[k] === "string" && SSRF_RE.test(args[k].trim())) return deny("Blocked cloud metadata endpoint (SSRF)");
+  const urls = [];
+  for (const k of URL_KEYS) {
+    if (typeof args?.[k] !== "string") continue;
+    if (isSsrfUrl(args[k])) return deny("Blocked cloud metadata endpoint (SSRF)");
+    urls.push(args[k].trim());
   }
 
   if (name === "run_command" || name === "shell_exec") {
@@ -107,6 +150,14 @@ export function classifyToolCall(payload, env) {
       cwdBase = c.abs;
     }
     return classifyCommand(cmd, { ctx, dialect: env.dialect, rules: env.rules, base: cwdBase });
+  }
+  if (GENERIC_SHELL_TOOLS.has(name)) {
+    const cmd = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : typeof args.cmd === "string" ? args.cmd : null;
+    if (cmd !== null) {
+      const r = classifyCommand(cmd, { ctx, dialect: env.dialect, rules: env.rules, base: ctx.cwd });
+      if (r.verdict === "deny") return r;
+    }
+    return grey(`shell tool '${name}' is not on the L1 whitelist`);
   }
   if (name === "send_command_input") return grey("input to a running process");
 
@@ -128,7 +179,12 @@ export function classifyToolCall(payload, env) {
     if (paths.length === 0) return grey("move without paths");
     return classifyPaths(paths, "write", ctx);
   }
-  if (URL_TOOLS.has(name)) return approve(`${name} (read-only fetch)`);
+  if (URL_TOOLS.has(name)) {
+    // file:// URLs are local reads (their paths were collected above); anything but http(s)/file is never L1.
+    if (urls.some((u) => !/^(?:https?|file):/i.test(u))) return grey(`${name} with a non-http(s) URL`);
+    if (urls.some((u) => /^file:/i.test(u))) return classifyPaths(paths, "read", ctx);
+    return approve(`${name} (read-only fetch)`);
+  }
   if (META_SAFE_TOOLS.has(name)) {
     if (paths.length > 0) return classifyPaths(paths, "meta", ctx);
     return approve(`built-in ${name}`);

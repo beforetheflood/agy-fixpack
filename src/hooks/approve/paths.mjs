@@ -81,6 +81,8 @@ export function realpathMaybe(ctx, p) {
 export function expandHomeAndEnv(raw, ctx) {
   let s = String(raw);
   const { P } = ctx;
+  // PowerShell's braced variable form `${env:NAME}` is the same variable as `$env:NAME`.
+  s = s.replace(/^\$\{(env:[A-Za-z_][A-Za-z0-9_]*)\}(?=$|[\\/])/i, (_m, v) => "$" + v);
   if (s === "~") return ctx.home;
   if (s.startsWith("~/") || s.startsWith("~\\")) return P.join(ctx.home, s.slice(2));
   const homeVars = [
@@ -113,10 +115,33 @@ export function isUncOrDevicePath(raw) {
   return /^(?:\\\\|\/\/)[^\\/]/.test(s) || /^\\\\[?.]\\/.test(s) || /^\\\?\?\\/.test(s);
 }
 
+// A segment made only of dots/spaces other than `.` / `..` (e.g. `...`, `.. `, `. .`) has no safe normalisation.
+const AMBIGUOUS_WIN_SEGMENT_RE = /^(?!\.{1,2}$)[. ]+$/;
+
+function winSegments(p) {
+  const prefix = /^(?:[A-Za-z]:)?/.exec(p)[0];
+  return { prefix, segs: p.slice(prefix.length).split("\\") };
+}
+
+/** True when a Windows path has a segment that Win32 normalisation could reinterpret (callers fail closed). */
+export function isAmbiguousWinPath(ctx, raw) {
+  if (ctx.platform !== "win32") return false;
+  const s = expandHomeAndEnv(String(raw), ctx).replace(/\//g, "\\");
+  return winSegments(s).segs.some((seg) => AMBIGUOUS_WIN_SEGMENT_RE.test(seg.replace(/:.*$/, "")));
+}
+
 function stripWinTrailing(ctx, p) {
   if (ctx.platform !== "win32") return p;
-  // Windows ignores trailing dots/spaces in the final segment (`.env.` == `.env`).
-  return p.replace(/[. ]+$/g, (m, off) => (off === 0 ? m : ""));
+  // NTFS alternate data streams (`x::$DATA`, `x:stream`, `dir::$INDEX_ALLOCATION`) address the base file/directory,
+  // and Win32 ignores trailing dots/spaces in every segment (`.env.` == `.env`, `workflows.\` == `workflows\`),
+  // except for the relative segments `.` and `..`.
+  const { prefix, segs } = winSegments(p);
+  const out = segs.map((seg) => {
+    const base = seg.replace(/:.*$/, "");
+    if (/^[. ]+$/.test(base)) return base;
+    return base.replace(/[. ]+$/, "");
+  });
+  return prefix + out.join("\\");
 }
 
 /**
@@ -293,6 +318,10 @@ export function classifyPathAccess(raw, access, ctx, baseDir = ctx.cwd) {
     return { verdict: "grey", reason: `UNC/device path (${raw})`, abs: String(raw) };
   }
   const abs = resolvePath(raw, ctx, baseDir);
+  if (isAmbiguousWinPath(ctx, raw)) {
+    if (isHostCredential(ctx, abs) && access !== "meta") return { verdict: "deny", reason: `host credential store (${raw})`, abs };
+    return { verdict: "grey", reason: `ambiguous Windows path segment (${raw})`, abs };
+  }
   if (isHostCredential(ctx, abs)) {
     if (access === "meta") return { verdict: "grey", reason: `metadata on host credential store (${raw})`, abs };
     return { verdict: "deny", reason: `host credential store (${raw})`, abs };
@@ -305,7 +334,7 @@ export function classifyPathAccess(raw, access, ctx, baseDir = ctx.cwd) {
   }
   if (isWorkspaceSecret(ctx, abs)) return { verdict: "grey", reason: `secret file modification (${raw})`, abs };
   // agy's own per-conversation artifact/scratch directory (never its transcript logs) is the agent's intended workspace.
-  if ((ctx.artifactRoots || []).some((r) => isInside(ctx, abs, r)) && !/[\\/]\.system_generated(?:[\\/]|$)/.test(abs)) {
+  if ((ctx.artifactRoots || []).some((r) => isInside(ctx, abs, r)) && !/[\\/]\.system_generated(?:[\\/]|$)/i.test(abs)) {
     return { verdict: "approve", reason: "own conversation artifact directory", abs };
   }
   if (isProtectedWrite(ctx, abs)) return { verdict: "grey", reason: `protected agent/VCS/CI path (${raw})`, abs };
