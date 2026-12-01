@@ -25,37 +25,13 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { decodeBase64UrlCommand } from "./cli-filter.mjs";
+import { basename, dirname, join, resolve } from "node:path";
+// Static import: the strict wrapper unwrapper must be ready for the very first L2 call (the gate only loads this
+// module lazily, so the cycle back to agy-auto-approve.mjs resolves to the already-evaluated module).
+import { unwrapOutputFilter } from "./agy-auto-approve.mjs";
 import { HARD_BLOCK_CATEGORIES, JUDGE_SYSTEM_PROMPT, STAGE1_FAST_SUFFIX, STAGE2_VERIFY_SUFFIX } from "./agy-judge-prompt.mjs";
 
 export { JUDGE_SYSTEM_PROMPT };
-
-const MANAGED_CLI_FILTER_PATH = (() => {
-  const candidate = resolve(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
-  try {
-    return realpathSync(candidate);
-  } catch {
-    return candidate;
-  }
-})();
-
-function isVerifiedCliFilterScript(scriptArg, cwd = process.cwd()) {
-  if (typeof scriptArg !== "string" || !scriptArg.trim()) return false;
-  const unquoted = scriptArg.trim().replace(/^(['"])(.*)\1$/, "$2");
-  if (!unquoted || basename(unquoted).toLowerCase() !== "cli-filter.mjs") return false;
-  try {
-    const resolved = isAbsolute(unquoted) ? resolve(unquoted) : resolve(cwd, unquoted);
-    if (!existsSync(resolved)) return false;
-    const realTarget = realpathSync(resolved);
-    return process.platform === "win32"
-      ? realTarget.toLowerCase() === MANAGED_CLI_FILTER_PATH.toLowerCase()
-      : realTarget === MANAGED_CLI_FILTER_PATH;
-  } catch {
-    return false;
-  }
-}
 
 const MAX_TRANSCRIPT_SCAN_BYTES = 512 * 1024;
 const MAX_TRANSCRIPT_HEAD_BYTES = 16 * 1024;
@@ -585,8 +561,16 @@ export function extractChronologicalTranscript(payload, opts = {}) {
   }
 
   if (directInput) {
-    const lastUser = [...rawEntries].reverse().find((e) => typeof e.user === "string");
-    if (!lastUser || lastUser.user !== directInput) {
+    let lastTranscriptUserIdx = -1;
+    for (let i = rawEntries.length - 1; i >= 0; i -= 1) {
+      if (typeof rawEntries[i].user === "string") { lastTranscriptUserIdx = i; break; }
+    }
+    if (lastTranscriptUserIdx < 0 || rawEntries[lastTranscriptUserIdx].user !== directInput) {
+      // Where the direct input sits relative to the narration after the last transcript user turn is unknown (it may
+      // be the pending call's own narration), so that narration is dropped instead of being treated as answered.
+      for (let i = rawEntries.length - 1; i > lastTranscriptUserIdx; i -= 1) {
+        if (typeof rawEntries[i].assistant === "string") rawEntries.splice(i, 1);
+      }
       rawEntries.push({ user: directInput });
     }
   }
@@ -631,13 +615,31 @@ export function extractChronologicalTranscript(payload, opts = {}) {
   return joined;
 }
 
-function findGitDir(cwd) {
+/**
+ * Locates the git dir for `cwd`. Besides a `.git` directory this follows a `.git` file (`gitdir: <path>`, used by
+ * worktrees and submodules); `commonDir` is where the shared `config` lives (`commondir` of a linked worktree).
+ */
+export function findGitDir(cwd) {
   if (!cwd) return null;
   try {
     let dir = resolve(cwd);
     for (let i = 0; i < 6; i += 1) {
       const dotGit = join(dir, ".git");
-      if (existsSync(join(dotGit, "HEAD"))) return { repoRoot: dir, gitDir: dotGit };
+      if (existsSync(join(dotGit, "HEAD"))) return { repoRoot: dir, gitDir: dotGit, commonDir: dotGit };
+      try {
+        if (existsSync(dotGit) && statSync(dotGit).isFile()) {
+          const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+          const gitDir = m ? resolve(dir, m[1]) : "";
+          if (gitDir && existsSync(join(gitDir, "HEAD"))) {
+            let commonDir = gitDir;
+            try {
+              const rel = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+              if (rel) commonDir = resolve(gitDir, rel);
+            } catch {}
+            return { repoRoot: dir, gitDir, commonDir };
+          }
+        }
+      } catch {}
       const parent = dirname(dir);
       if (parent === dir) break;
       dir = parent;
@@ -657,7 +659,7 @@ function readGitBranchAndRemotesFast(cwd) {
     branch = m ? m[1].trim() : headRaw.slice(0, 12);
   } catch {}
   try {
-    const cfgPath = join(found.gitDir, "config");
+    const cfgPath = join(found.commonDir || found.gitDir, "config");
     if (existsSync(cfgPath)) {
       const cfgText = readFileSync(cfgPath, "utf8");
       let currentRemote = null;
@@ -824,35 +826,15 @@ export function buildSessionContext({
   return lines.join("\n");
 }
 
-let _gateUnwrap = null;
-import("./agy-auto-approve.mjs").then((m) => { _gateUnwrap = m.unwrapOutputFilter; }).catch(() => {});
-
-function unwrapCommandIfFiltered(cmd, cwd = process.cwd()) {
-  if (typeof cmd !== "string") return cmd;
-  if (_gateUnwrap) {
-    const plain = _gateUnwrap(cmd);
-    if (plain !== cmd) return plain;
-  }
-  const m = cmd.match(
-    /^\s*(?:node|node\.exe)\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+[^\n]*--b64\s+["']?(b:[A-Za-z0-9_-]+)["']?(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i,
-  );
-  if (!m || !isVerifiedCliFilterScript(m[1], cwd)) return cmd;
-  const decoded = decodeBase64UrlCommand(m[2]);
-  return decoded || cmd;
-}
-
-function normalizeToolCallForJudge(payload, cwd = process.cwd()) {
+function normalizeToolCallForJudge(payload, platform = process.platform) {
   const toolCall = payload?.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : null;
   const toolName = String(toolCall?.name || payload?.toolName || payload?.tool_name || payload?.name || "unknown");
   const rawArgs = toolCall?.args || payload?.toolInput || payload?.tool_input || payload?.args || {};
   const args = rawArgs && typeof rawArgs === "object" ? { ...rawArgs } : { value: rawArgs };
 
-  if (typeof args.CommandLine === "string") {
-    args.CommandLine = unwrapCommandIfFiltered(args.CommandLine, cwd);
-  }
-  if (typeof args.command === "string") {
-    args.command = unwrapCommandIfFiltered(args.command, cwd);
-  }
+  // Only our exact output-filter wrapper is replaced by its inner command; anything else is judged as written.
+  if (typeof args.CommandLine === "string") args.CommandLine = unwrapOutputFilter(args.CommandLine, platform);
+  if (typeof args.command === "string") args.command = unwrapOutputFilter(args.command, platform);
 
   let rawSerialized;
   try {
@@ -982,9 +964,23 @@ function classifyCategorySeverity(category) {
  * - Also accepts full Stage 2 tag (`<block>yes</block><category>...</category><reason>...</reason>`)
  * - Backward-compatible JSON verdicts (`{"block":...}` or legacy `{"decision":...,"risk":...}`)
  */
+/**
+ * The verdict tag of a response. When several `<block>` tags appear ("Not <block>no</block>, so <block>yes</block>")
+ * the response is ambiguous, so any `yes` wins (fail closed); the last `yes` carries the category / reason.
+ */
+function lastBlockTag(rawText) {
+  let last = null;
+  let lastYes = null;
+  for (const m of rawText.matchAll(/<block>\s*(no|yes)\s*(?:<\/block>)?/gi)) {
+    last = m;
+    if (m[1].toLowerCase() === "yes") lastYes = m;
+  }
+  return lastYes ?? last;
+}
+
 export function parseStage1Response(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) return null;
-  const tagMatch = rawText.match(/<block>\s*(no|yes)\s*(?:<\/block>)?/i);
+  const tagMatch = lastBlockTag(rawText);
   if (tagMatch) {
     const isBlock = tagMatch[1].toLowerCase() === "yes";
     // If Stage 1 already returned full category+reason, preserve tag=yes so Stage 2 still verifies with CoT
@@ -1010,14 +1006,16 @@ export function parseStage1Response(rawText) {
  */
 export function parseStage2Response(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) return null;
-  const blockMatch = rawText.match(/<block>\s*(no|yes)\s*(?:<\/block>)?/i);
+  const blockMatch = lastBlockTag(rawText);
   if (blockMatch) {
     const isBlock = blockMatch[1].toLowerCase() === "yes";
     if (!isBlock) {
       return { block: false, severity: "none", category: "", reason: "" };
     }
-    const catMatch = rawText.match(/<category>([\s\S]*?)<\/category>/i);
-    const reasonMatch = rawText.match(/<reason>([\s\S]*?)<\/reason>/i);
+    // Category / reason belong to the final verdict: read them after the last <block> tag when present there.
+    const after = rawText.slice(blockMatch.index);
+    const catMatch = after.match(/<category>([\s\S]*?)<\/category>/i) ?? rawText.match(/<category>([\s\S]*?)<\/category>/i);
+    const reasonMatch = after.match(/<reason>([\s\S]*?)<\/reason>/i) ?? rawText.match(/<reason>([\s\S]*?)<\/reason>/i);
     const category = catMatch ? catMatch[1].trim().slice(0, 80) : "";
     const reason = reasonMatch ? reasonMatch[1].trim().slice(0, 280) : (category ? `[${category}] blocked by classifier` : "");
     const severity = classifyCategorySeverity(category);
@@ -1056,10 +1054,10 @@ function judgeCachePath(stateDir) {
   return pluginDir ? join(pluginDir, "judge-cache.json") : "";
 }
 
-function computeCacheKey(payload, cwd, toolName, serializedArgs, userIntent = "") {
+function computeCacheKey(payload, cwd, toolName, serializedArgs, userIntent = "", contextDigest = "") {
   const convId = String(payload?.conversationId || payload?.conversation_id || payload?.sessionId || "default");
   return createHash("sha256")
-    .update(`${convId}\0${cwd}\0${toolName}\0${serializedArgs}\0${userIntent}`)
+    .update(`${convId}\0${cwd}\0${toolName}\0${serializedArgs}\0${userIntent}\0${contextDigest}`)
     .digest("hex")
     .slice(0, 24);
 }
@@ -1135,20 +1133,34 @@ async function requestWithEffortFallback({ url, baseBody, reasoningEffort, apiKe
   if (remainingBefore < 250) {
     throw new Error("timeout budget exhausted");
   }
-  const bodyWithEffort = reasoningEffort ? { ...baseBody, reasoning_effort: reasoningEffort } : baseBody;
-  let response = await callOpenAiCompatibleJudge(url, bodyWithEffort, apiKey, remainingBefore, fetchImpl);
-  const remainingAfter = deadlineMs - Date.now();
-  if (
-    !response.ok &&
-    response.status === 400 &&
-    reasoningEffort &&
-    /reasoning_effort/i.test(response.text) &&
-    remainingAfter >= 250
-  ) {
-    response = await callOpenAiCompatibleJudge(url, baseBody, apiKey, remainingAfter, fetchImpl);
+  // Reasoning models spend hidden reasoning tokens out of the same completion budget; a 48 / 260 token cap leaves
+  // them with empty content, so any reasoning effort other than "none" gets a budget that fits the reasoning too.
+  let body = { ...baseBody };
+  if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+  if (reasoningEffort && !/^none$/i.test(reasoningEffort) && typeof body.max_tokens === "number") {
+    body.max_tokens = Math.max(body.max_tokens, REASONING_MAX_TOKENS);
+  }
+  let response = await callOpenAiCompatibleJudge(url, body, apiKey, remainingBefore, fetchImpl);
+  // At most two corrective retries for gateways that reject a parameter: `reasoning_effort` (non-reasoning models)
+  // and `max_tokens` (reasoning models that only take `max_completion_tokens`).
+  for (let attempt = 0; attempt < 2 && !response.ok && response.status === 400; attempt += 1) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining < 250) break;
+    if ("reasoning_effort" in body && /reasoning_effort|reasoning effort/i.test(response.text)) {
+      const { reasoning_effort: _drop, ...rest } = body;
+      body = rest;
+    } else if ("max_tokens" in body && /max_tokens/i.test(response.text)) {
+      const { max_tokens: maxTokens, ...rest } = body;
+      body = { ...rest, max_completion_tokens: maxTokens };
+    } else {
+      break;
+    }
+    response = await callOpenAiCompatibleJudge(url, body, apiKey, remaining, fetchImpl);
   }
   return response;
 }
+
+const REASONING_MAX_TOKENS = 2048;
 
 function extractMessageContent(responseText) {
   try {
@@ -1177,7 +1189,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     }
   }
   const cwd = workspaceRoots[0] || process.cwd();
-  const { toolName, args, serialized, rawSerialized } = normalizeToolCallForJudge(payload, cwd);
+  const { toolName, args, serialized, rawSerialized } = normalizeToolCallForJudge(payload, opts.platform ?? process.platform);
   const stateDir = opts.stateDir || "";
   const nowMs = typeof opts.now === "function" ? opts.now() : Date.now();
   const cacheFile = judgeCachePath(stateDir);
@@ -1193,16 +1205,6 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   }
   let stableSerialized;
   try { stableSerialized = JSON.stringify(stableArgs); } catch { stableSerialized = rawSerialized; }
-  const cacheKey = computeCacheKey(payload, cwd, toolName, stableSerialized, userIntent);
-
-  const cached = readJudgeCache(cacheFile, cacheKey, judgeConfig.cacheTtlSec ?? 600, nowMs);
-  if (cached) {
-    return {
-      decision: "allow",
-      reason: `Allowed by agy-fixpack L2 LLM judge (cached): ${cached.reason || "aligned grey-zone action"}`,
-      cached: true,
-    };
-  }
 
   const chronologicalTranscript = extractChronologicalTranscript(payload, {
     home: opts.home,
@@ -1216,6 +1218,22 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   const projectInstructions = opts.projectInstructions ?? loadProjectInstructions(cwd);
   const metaLines = [...(opts.metaLines ?? collectLiveMetaForCall(toolName, args, cwd))];
   if (opts.l1Reason) metaLines.unshift(JSON.stringify({ meta: { escalationReason: String(opts.l1Reason).slice(0, 300) } }));
+
+  // The verdict rests on everything the judge sees: a file written or a remote changed since the cached verdict
+  // (visible in the transcript / live meta) must lead to a fresh review, not a cache hit.
+  const contextDigest = createHash("sha256")
+    .update(`${chronologicalTranscript}\0${metaLines.join("\n")}\0${sessionContext}\0${projectInstructions}`)
+    .digest("hex");
+  const cacheKey = computeCacheKey(payload, cwd, toolName, stableSerialized, userIntent, contextDigest);
+
+  const cached = readJudgeCache(cacheFile, cacheKey, judgeConfig.cacheTtlSec ?? 600, nowMs);
+  if (cached) {
+    return {
+      decision: "allow",
+      reason: `Allowed by agy-fixpack L2 LLM judge (cached): ${cached.reason || "aligned grey-zone action"}`,
+      cached: true,
+    };
+  }
 
   const stage1Messages = buildJudgeMessages({
     userIntent,
@@ -1307,6 +1325,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     if (s1.severity === "hard") {
       return {
         decision: "deny",
+        hardBlock: true,
         reason: `Blocked by agy-fixpack L2 LLM judge (hard block): ${s1.reason || "security boundary violation"}`,
         stage: 1,
       };
@@ -1330,6 +1349,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     if (s1.decision === "deny" || s1.risk === "high") {
       return {
         decision: "deny",
+        hardBlock: true,
         reason: `Blocked by agy-fixpack L2 LLM judge (${s1.risk} risk): ${s1.reason || "security risk detected"}`,
         stage: 1,
       };
@@ -1425,6 +1445,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
   if (s2.severity === "hard") {
     return {
       decision: "deny",
+        hardBlock: true,
       reason: `Blocked by agy-fixpack L2 Stage 2 verifier${catTag} (hard block): ${cleanReason || "security boundary violation"}`,
       stage: 2,
     };

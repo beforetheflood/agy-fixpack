@@ -185,11 +185,6 @@ export function encodeBase64UrlCommand(command) {
   return `b:${b64}`;
 }
 
-function parseArg(flag, fallback = null) {
-  const idx = process.argv.indexOf(flag);
-  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : fallback;
-}
-
 function decodeTailRingUtf8(buf) {
   // Skip up to 3 leading UTF-8 continuation bytes (10xxxxxx) if ring slice split a multi-byte char
   let offset = 0;
@@ -218,23 +213,53 @@ function quotePosix(s) {
   return `'${String(s).replace(/'/g, "'\\''")}'`;
 }
 
-function quotePwshSingle(s) {
-  return `'${String(s).replace(/'/g, "''")}'`;
+// PowerShell treats the typographic single quotes U+2018..U+201B exactly like `'` (they open, close and escape
+// single-quoted strings), so every one of them is doubled, not only the ASCII quote.
+const PWSH_SINGLE_QUOTE_RE = /['‘’‚‛]/g;
+
+export function quotePwshSingle(s) {
+  return `'${String(s).replace(PWSH_SINGLE_QUOTE_RE, "$&$&")}'`;
 }
 
+/** Quoting of the cli-filter.mjs path, shared by the wrapper and the managed settings.json allow rule. */
+export function quoteFilterScriptPath(filterScriptPath, platform = process.platform) {
+  return platform === "win32" ? quotePwshSingle(filterScriptPath) : quotePosix(filterScriptPath);
+}
+
+// Windows PowerShell 5.1 (and 7.x in Legacy argument mode) does not escape an embedded `"` when it builds node's
+// command line, and a trailing `\` would escape the closing quote it adds. Typographic quotes are refused too, so the
+// gate's parser and PowerShell can never disagree on where the single-quoted literal ends.
+const WIN_ARG_UNSAFE_RE = /["“”„‘’‚‛]|\\$/;
+
+/** True when `command` survives being passed by PowerShell to node as one native-command argument. */
+export function isWindowsArgSafe(command) {
+  return typeof command === "string" && command.length > 0 && !WIN_ARG_UNSAFE_RE.test(command);
+}
+
+/**
+ * Plain-text wrapper: one simple command starting with `node <script>` on every platform. agy matches a
+ * `command(<prefix>)` allow rule per shell statement after word splitting and quote removal, and every statement of a
+ * compound command has to match, so a leading `$env:X=...;` or a trailing `; exit ...` statement would make the
+ * managed rule miss. The script path is quoted the same way here and in the allow rule.
+ */
 export function buildFilteredCommandLine(command, filterScriptPath, capBytes, platform = process.platform) {
-  if (platform === "win32") {
-    // PowerShell 5.1 mangles embedded double quotes in native-command arguments, so the command travels in an env var.
-    return `$env:${FILTER_CMD_ENV}=${quotePwshSingle(command)}; node "${String(filterScriptPath).replace(/"/g, "")}" --cap-bytes ${capBytes} --cmd-env ${FILTER_CMD_ENV}; exit $LASTEXITCODE`;
-  }
-  return `node ${quotePosix(filterScriptPath)} --cap-bytes ${capBytes} --cmd ${quotePosix(command)}`;
+  const quote = platform === "win32" ? quotePwshSingle : quotePosix;
+  return `node ${quoteFilterScriptPath(filterScriptPath, platform)} --cap-bytes ${capBytes} --cmd ${quote(command)}`;
+}
+
+/** Windows PATH entries, with the surrounding double quotes Windows allows around an entry removed. */
+export function splitWindowsPath(pathValue) {
+  return String(pathValue || "")
+    .split(";")
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1").trim())
+    .filter(Boolean);
 }
 
 function resolveInnerShell() {
   if (process.platform === "win32") {
     // Prefer PowerShell 7 when present (supports `&&`/`||`), else Windows PowerShell 5.1.
-    for (const dir of String(process.env.PATH || "").split(";")) {
-      if (dir && existsSync(join(dir, "pwsh.exe"))) return "pwsh.exe";
+    for (const dir of splitWindowsPath(process.env.PATH)) {
+      if (existsSync(join(dir, "pwsh.exe"))) return "pwsh.exe";
     }
     return "powershell.exe";
   }
@@ -309,17 +334,48 @@ function isMainModule() {
     : import.meta.url === target;
 }
 
+const CLI_FLAGS = new Set(["--cap-bytes", "--cmd", "--cmd-env", "--b64"]);
+
+/**
+ * Strict argv parser: only known `--flag value` pairs, each at most once, and exactly one command source. Anything
+ * else is refused, so an appended second `--cmd` can never replace the command the permission gate reviewed.
+ */
+export function parseCliFilterArgs(argv) {
+  const seen = new Map();
+  for (let i = 0; i < argv.length; i += 2) {
+    const flag = argv[i];
+    if (!CLI_FLAGS.has(flag) || i + 1 >= argv.length || seen.has(flag)) {
+      return { ok: false, reason: `unexpected argument ${JSON.stringify(flag)}` };
+    }
+    seen.set(flag, argv[i + 1]);
+  }
+  const sources = ["--cmd", "--cmd-env", "--b64"].filter((f) => seen.has(f));
+  if (sources.length !== 1) return { ok: false, reason: "exactly one of --cmd / --cmd-env / --b64 is required" };
+  const capRaw = seen.get("--cap-bytes");
+  if (capRaw !== undefined && !/^\d+$/.test(capRaw)) return { ok: false, reason: "--cap-bytes must be a number" };
+  return {
+    ok: true,
+    cap: Number(capRaw) || MAX_FILTERED_OUTPUT_BYTES,
+    cmd: seen.get("--cmd") ?? null,
+    envName: seen.get("--cmd-env") ?? null,
+    b64: seen.get("--b64") ?? null,
+  };
+}
+
 if (isMainModule()) {
-  const b64 = parseArg("--b64");
-  const plain = parseArg("--cmd");
-  const envName = parseArg("--cmd-env");
-  const cap = Number(parseArg("--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES))) || MAX_FILTERED_OUTPUT_BYTES;
-  const command = plain !== null ? plain : envName ? process.env[envName] : b64 ? decodeBase64UrlCommand(b64) : null;
+  const args = parseCliFilterArgs(process.argv.slice(2));
+  if (!args.ok) {
+    process.stderr.write(`[agy-fixpack cli-filter] ${args.reason}\n`);
+    process.exit(2);
+  }
+  const command = args.cmd !== null ? args.cmd : args.envName ? process.env[args.envName] : decodeBase64UrlCommand(args.b64);
   if (!command) {
     process.stderr.write("[agy-fixpack cli-filter] missing --cmd / --cmd-env command\n");
     process.exit(2);
   }
-  if (envName) delete process.env[envName];
-  const exitCode = await runWrappedCommand(command, cap);
+  if (args.envName) delete process.env[args.envName];
+  const exitCode = await runWrappedCommand(command, args.cap);
+  // Windows PowerShell -Command flattens a native exit code to 0/1, so the exact code is also reported in the output.
+  if (process.platform === "win32" && exitCode !== 0) process.stdout.write(`[agy-fixpack: exit code ${exitCode}]\n`);
   process.exit(exitCode);
 }

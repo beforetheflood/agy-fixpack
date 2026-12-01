@@ -13,12 +13,13 @@
 //   L2  optional LLM judge for the grey zone                                                    -> "auto_approve" | "deny" | L3
 //   L3  user-selected fallback when L2 escalates / times out / errors                          -> "ask" | "deny"
 //   native: grey zone with L2 disabled, or any internal error                                  -> "allow"
+//           (except commands the managed output-filter allow rule could match                  -> "ask")
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { decodeBase64UrlCommand } from "./cli-filter.mjs";
+import { buildFilteredCommandLine, isWindowsArgSafe } from "./cli-filter.mjs";
 import { makePathCtx } from "./approve/paths.mjs";
 import { parseShell } from "./approve/shell-parse.mjs";
 import { classifyToolCall, READ_TOOLS, META_SAFE_TOOLS } from "./approve/tools.mjs";
@@ -48,43 +49,103 @@ export function resolvePluginDir(stateDir) {
   return /^(?:agy-fixpack|agy-fi~\d+)$/i.test(basename(clean)) ? clean : join(clean, "agy-fixpack");
 }
 
-/** Unwrap the output-filter rewrite `node '<our cli-filter.mjs>' --cap-bytes N --b64 b:...` back to the real command. */
 function isOwnFilterScript(script, platform) {
   let real = script;
   try { real = realpathSync(script); } catch { return false; }
   return platform === "win32" ? real.toLowerCase() === OWN_CLI_FILTER.toLowerCase() : real === OWN_CLI_FILTER;
 }
 
+// ---- output-filter wrapper
+//
+// The managed settings.json rule `command(node <cli-filter.mjs>)` lets ANY command whose words start with
+// `node <cli-filter.mjs>` run without a prompt, including one the model writes itself. So a command that could match
+// that rule is either our exact canonical wrapper (then the inner command is what gets classified) or it is never
+// handed back to agy with the neutral "allow".
+
+const FILTER_NAME_RE = /cli-filter/i;
+const NODE_WORD_RE = /^node(?:\.exe)?$/i;
+
+function wordsOf(statements, out = []) {
+  for (const st of statements) {
+    out.push(st.words);
+    for (const w of st.words) for (const sub of w.subs || []) {
+      const p = parseShell(sub.src, sub.dialect);
+      if (p.ok) wordsOf(p.statements, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * How close `command` is to something agy's managed allow rule could match:
+ *   "strong" - some statement runs `node <...cli-filter...>` (or the text cannot be parsed and names both);
+ *   "weak"   - it names both node and cli-filter in some spelling, or uses ANSI-C `$'..\..'` escapes that can spell
+ *              any word, so agy's own word splitting might still see the rule prefix;
+ *   "none"   - neither.
+ */
+export function filterRuleExposure(command, platform = process.platform) {
+  if (typeof command !== "string" || !command) return "none";
+  const squashed = command.replace(/['"`\\^‘’‚‛“”„]/g, "");
+  const named = FILTER_NAME_RE.test(squashed) && /node/i.test(squashed);
+  const ansiC = platform !== "win32" && /\$'[^']*\\/.test(command);
+  if (!named && !ansiC) return "none";
+  const parsed = parseShell(command, platform === "win32" ? "pwsh" : "posix");
+  if (!parsed.ok) return named ? "strong" : "weak";
+  for (const words of wordsOf(parsed.statements)) {
+    for (let i = 0; i + 1 < words.length; i += 1) {
+      if (NODE_WORD_RE.test(words[i].text) && FILTER_NAME_RE.test(words[i + 1].text)) return "strong";
+    }
+  }
+  return "weak";
+}
+
+/**
+ * Strictly unwraps our own wrapper `node '<cli-filter.mjs>' --cap-bytes N --cmd '<command>'`: one statement, exactly
+ * six literal words, no redirects / background / substitutions / expansions, our own script, and byte-identical to
+ * what buildFilteredCommandLine() produces for the extracted command. Returns { kind: "wrapped", inner } on success,
+ * { kind: "invalid", reason } for anything else that could match the managed allow rule, and { kind: "none" } otherwise.
+ */
+export function inspectOutputFilterWrapper(command, platform = process.platform) {
+  const exposure = filterRuleExposure(command, platform);
+  if (exposure !== "strong") return { kind: "none", exposure };
+  const invalid = (reason) => ({ kind: "invalid", exposure, reason });
+  const parsed = parseShell(command, platform === "win32" ? "pwsh" : "posix");
+  if (!parsed.ok) return invalid(parsed.reason);
+  if (parsed.statements.length !== 1) return invalid("more than one statement");
+  const st = parsed.statements[0];
+  if (st.redirects.length > 0 || st.background) return invalid("redirect or background operator");
+  if (st.words.length !== 6) return invalid("unexpected argument count");
+  if (st.words.some((w) => w.hasSub || (w.subs && w.subs.length > 0) || (w.expansions && w.expansions.length > 0) || w.scriptblock)) {
+    return invalid("substitution or expansion in the wrapper");
+  }
+  const [node, script, capFlag, cap, cmdFlag, inner] = st.words.map((w) => w.text);
+  if (node !== "node" || capFlag !== "--cap-bytes" || !/^\d+$/.test(cap) || cmdFlag !== "--cmd") return invalid("not the wrapper argument layout");
+  if (!isOwnFilterScript(script, platform)) return invalid("not the managed cli-filter.mjs");
+  if (platform === "win32" && !isWindowsArgSafe(inner)) return invalid("inner command is not a safe PowerShell argument");
+  if (buildFilteredCommandLine(inner, script, cap, platform) !== command) return invalid("not the canonical wrapper text");
+  return { kind: "wrapped", exposure, inner };
+}
+
+/** Returns the inner command of our own output-filter wrapper, or `command` unchanged. */
 export function unwrapOutputFilter(command, platform = process.platform) {
   if (typeof command !== "string") return command;
-  // Plain POSIX form: node '<cli-filter.mjs>' --cap-bytes N --cmd '<command>'
-  if (/cli-filter\.mjs/.test(command) && /--cmd(?:-env)?\s/.test(command)) {
-    const parsed = parseShell(command, platform === "win32" ? "pwsh" : "posix");
-    if (parsed.ok) {
-      const sts = parsed.statements;
-      const find = (s) => s.words.length >= 6 && /^node(?:\.exe)?$/i.test(s.words[0].text) && /cli-filter\.mjs$/i.test(s.words[1].text) && s.words[2].text === "--cap-bytes" && /^\d+$/.test(s.words[3].text);
-      if (platform !== "win32" && sts.length === 1 && find(sts[0]) && sts[0].words[4].text === "--cmd" && sts[0].words.length === 6 && sts[0].redirects.length === 0) {
-        if (isOwnFilterScript(sts[0].words[1].text, platform)) return sts[0].words[5].text;
-        return command;
-      }
-      // Windows form: $env:AGY_FIXPACK_FILTER_CMD='<command>'; node "<cli-filter.mjs>" --cap-bytes N --cmd-env AGY_FIXPACK_FILTER_CMD; exit $LASTEXITCODE
-      if (platform === "win32" && sts.length === 3 && find(sts[1]) && sts[1].words[4].text === "--cmd-env" && sts[1].words[5].text === "AGY_FIXPACK_FILTER_CMD") {
-        const m = /^\$env:AGY_FIXPACK_FILTER_CMD=([\s\S]*)$/i.exec(sts[0].words.map((w) => w.text).join(" "));
-        const exitOk = sts[2].words.map((w) => w.text).join(" ").toLowerCase() === "exit $lastexitcode";
-        if (m && exitOk && sts[0].words.length === 1 && isOwnFilterScript(sts[1].words[1].text, platform)) return m[1];
-        return command;
-      }
-    }
-    return command;
+  const r = inspectOutputFilterWrapper(command, platform);
+  return r.kind === "wrapped" ? r.inner : command;
+}
+
+function commandArgKeys(args) {
+  return ["CommandLine", "command"].filter((k) => args && typeof args[k] === "string");
+}
+
+/** Highest managed-allow-rule exposure over the command arguments of a payload (used on error paths too). */
+function payloadExposure(payload, platform) {
+  let best = "none";
+  for (const k of commandArgKeys(payload?.toolCall?.args)) {
+    const e = filterRuleExposure(payload.toolCall.args[k], platform);
+    if (e === "strong") return e;
+    if (e === "weak") best = e;
   }
-  const m = command.match(/^\s*(?:node|node\.exe|&\s*node(?:\.exe)?|&\s*"[^"]*node(?:\.exe)?")\s+("[^"\r\n]*cli-filter\.mjs"|'[^'\r\n]*cli-filter\.mjs'|\S*cli-filter\.mjs)\s+--cap-bytes\s+\d+\s+--b64\s+(b:[A-Za-z0-9_-]+)(?:\s*;\s*exit\s+\$LASTEXITCODE)?\s*$/i);
-  if (!m) return command;
-  const script = m[1].replace(/^(['"])(.*)\1$/, "$2");
-  let real = script;
-  try { real = realpathSync(script); } catch { return command; }
-  const same = platform === "win32" ? real.toLowerCase() === OWN_CLI_FILTER.toLowerCase() : real === OWN_CLI_FILTER;
-  if (!same) return command;
-  try { return decodeBase64UrlCommand(m[2]); } catch { return command; }
+  return best;
 }
 
 function tokenizePrefix(p) {
@@ -99,7 +160,8 @@ export function loadUserRules(stateDir, caseInsensitive) {
   try {
     const cfg = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
     const r = cfg?.autoApproveRules;
-    const norm = (toks) => toks.map((t, i) => (i === 0 || caseInsensitive ? t.toLowerCase() : t));
+    // The command head is compared without directory and .exe/.cmd/.bat/.com suffix, so the rule's first word is too.
+    const norm = (toks) => toks.map((t, i) => (i === 0 ? t.toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/i, "") : caseInsensitive ? t.toLowerCase() : t));
     if (Array.isArray(r?.allowCommandPrefixes)) out.allow = r.allowCommandPrefixes.filter((x) => typeof x === "string" && x.trim()).map((x) => norm(tokenizePrefix(x)));
     if (Array.isArray(r?.excludeCommandPrefixes)) out.exclude = r.excludeCommandPrefixes.filter((x) => typeof x === "string" && x.trim()).map((x) => norm(tokenizePrefix(x)));
   } catch {}
@@ -122,18 +184,45 @@ function buildEnv(payload, opts = {}) {
  * Deterministic L0/L1 classification. Returns { verdict: "deny"|"approve"|"grey", reason, layer }.
  */
 export function classifyPreToolUse(payload, opts = {}) {
+  return classifyWithUnwrap(payload, opts).result;
+}
+
+/**
+ * Classification plus the payload it was made on (our wrapper replaced by its inner command), so L2 reviews exactly
+ * what L0/L1 reviewed. Result flags: `wrapped` (strictly unwrapped wrapper), `wrapperInvalid` (wrapper-shaped but not
+ * our exact wrapper) and `filterRule` ("strong" / "weak": the command could match the managed cli-filter allow rule,
+ * so it must never get the neutral "allow").
+ */
+function classifyWithUnwrap(payload, opts = {}) {
   const env = buildEnv(payload, opts);
   const tc = payload?.toolCall;
+  const args = tc && tc.args && typeof tc.args === "object" ? tc.args : null;
   let wrapped = false;
-  if (tc && tc.args && typeof tc.args.CommandLine === "string") {
-    const unwrapped = unwrapOutputFilter(tc.args.CommandLine, env.ctx.platform);
-    if (unwrapped !== tc.args.CommandLine) {
+  let invalid = null;
+  let exposure = "none";
+  let nextArgs = null;
+  for (const k of commandArgKeys(args)) {
+    const r = inspectOutputFilterWrapper(args[k], env.ctx.platform);
+    if (r.exposure === "strong" || (r.exposure === "weak" && exposure === "none")) exposure = r.exposure;
+    if (r.kind === "wrapped") {
       wrapped = true;
-      payload = { ...payload, toolCall: { ...tc, args: { ...tc.args, CommandLine: unwrapped } } };
+      nextArgs = { ...(nextArgs ?? args), [k]: r.inner };
+    } else if (r.kind === "invalid") {
+      invalid = invalid ?? r.reason;
     }
   }
-  const r = classifyToolCall(payload, env);
-  return wrapped ? { ...r, wrapped: true } : r;
+  if (nextArgs) payload = { ...payload, toolCall: { ...tc, args: nextArgs } };
+  let result = classifyToolCall(payload, env);
+  if (invalid) {
+    // Looks like the wrapper but is not our exact wrapper: whatever it hides runs without a prompt under the managed
+    // rule, so it is never approved here (an L0 deny on its visible text still stands).
+    if (result.verdict !== "deny") result = { verdict: "grey", reason: `output-filter wrapper shape that fails strict unwrapping (${invalid})`, layer: "L1" };
+    result = { ...result, filterRule: "strong", wrapperInvalid: true };
+  } else if (exposure !== "none") {
+    result = { ...result, filterRule: exposure };
+  }
+  if (wrapped) result = { ...result, wrapped: true };
+  return { result, payload };
 }
 
 function isInternalSummarizer(env) {
@@ -148,9 +237,13 @@ export async function decidePreToolUse(payload, opts = {}) {
   const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
   const env = opts.env || process.env;
   let c;
+  let judgedPayload = payload;
   try {
-    c = classifyPreToolUse(payload, opts);
+    ({ result: c, payload: judgedPayload } = classifyWithUnwrap(payload, opts));
   } catch (err) {
+    let exposure = "strong";
+    try { exposure = payloadExposure(payload, opts.platform || process.platform); } catch {}
+    if (exposure !== "none") return { decision: "ask", reason: `agy-fixpack gate error on a command the managed output-filter allow rule could match: ${err?.message || err}`, layer: "L3" };
     return { decision: "allow", reason: `agy-fixpack gate error, deferring to native policy: ${err?.message || err}`, layer: "native" };
   }
   if (c.verdict === "deny") return { decision: "deny", reason: c.reason, layer: "L0" };
@@ -161,27 +254,30 @@ export async function decidePreToolUse(payload, opts = {}) {
     return { decision: "deny", reason: "internal summarizer may only use read-only tools", layer: "L0" };
   }
 
+  // Wrapper-shaped but not our exact wrapper: never approved and never neutral (the managed rule would run it).
+  if (c.wrapperInvalid) return { decision: "ask", reason: c.reason, layer: "L3" };
   if (mode === "blacklist-only") return { decision: "auto_approve", reason: `passed L0 (blacklist-only mode): ${c.reason}`, layer: "L1" };
   if (c.verdict === "approve") return { decision: "auto_approve", reason: `agy-fixpack L1: ${c.reason}`, layer: "L1" };
 
-  // Grey zone
+  // Grey zone. The neutral "allow" hands the call to agy's own policy, which includes the managed cli-filter allow
+  // rule, so a command that could match that rule gets "ask" wherever it would otherwise get "allow".
+  const neutral = (reason) => (c.filterRule
+    ? { decision: "ask", reason: `${reason}; could match the managed output-filter allow rule`, layer: "L3" }
+    : { decision: "allow", reason, layer: "native" });
   const judgeMod = await loadJudgeModule();
-  if (!judgeMod) return { decision: "allow", reason: `grey zone (${c.reason}); L2 unavailable, deferring to native policy`, layer: "native" };
+  if (!judgeMod) return neutral(`grey zone (${c.reason}); L2 unavailable, deferring to native policy`);
   let judgeConfig;
   try {
     judgeConfig = opts.judgeConfig ?? judgeMod.loadJudgeConfig(stateDir, env);
   } catch {
-    return { decision: "allow", reason: `grey zone (${c.reason}); deferring to native policy`, layer: "native" };
+    return neutral(`grey zone (${c.reason}); deferring to native policy`);
   }
-  if (!judgeConfig?.enabled) {
-    // A wrapped command matches the managed settings.json allow rule, so "allow" would skip native review: ask instead.
-    if (c.wrapped) return { decision: "ask", reason: `grey zone inside output-filter wrapper (${c.reason})`, layer: "L3" };
-    return { decision: "allow", reason: `grey zone (${c.reason}); L2 off, deferring to native policy`, layer: "native" };
-  }
+  if (!judgeConfig?.enabled) return neutral(`grey zone (${c.reason}); L2 off, deferring to native policy`);
   const fallback = judgeConfig.fallback === "deny" ? "deny" : "ask";
   let judged;
   try {
-    judged = await judgeMod.evaluateGreyZoneWithLlm(payload, judgeConfig, {
+    // L2 reviews the same command L0/L1 reviewed (our wrapper replaced by its inner command).
+    judged = await judgeMod.evaluateGreyZoneWithLlm(judgedPayload, judgeConfig, {
       stateDir,
       home: opts.home,
       env,
@@ -199,7 +295,7 @@ export async function decidePreToolUse(payload, opts = {}) {
     const said = typeof payload?.lastUserInput === "string" ? payload.lastUserInput.replace(/\s+/g, " ").trim().slice(0, 160) : "";
     return { decision: "auto_approve", reason: said ? `${judged.reason} (user said: "${said}")` : judged.reason, layer: "L2" };
   }
-  if (judged?.decision === "deny" && !/L3 fallback/i.test(judged.reason || "")) return { decision: "deny", reason: judged.reason, layer: "L2" };
+  if (judged?.decision === "deny" && judged.hardBlock === true) return { decision: "deny", reason: judged.reason, layer: "L2" };
   return { decision: fallback, reason: judged?.reason || `L2 escalated; L3 fallback -> ${fallback}`, layer: "L3" };
 }
 
@@ -207,7 +303,9 @@ export async function decidePreToolUse(payload, opts = {}) {
 export function evaluateToolUse(payload, mode = DEFAULT_MODE, opts = {}) {
   const c = classifyPreToolUse(payload, opts);
   if (c.verdict === "deny") return { decision: "deny", reason: c.reason, layer: "L0" };
+  if (c.wrapperInvalid) return { decision: "ask", reason: c.reason, layer: "L3" };
   if (mode === "blacklist-only" || c.verdict === "approve") return { decision: "auto_approve", reason: c.reason, layer: "L1" };
+  if (c.filterRule) return { decision: "ask", reason: c.reason, layer: "L3" };
   return { decision: "allow", reason: c.reason, layer: "native" };
 }
 
@@ -283,9 +381,12 @@ function isMainModule() {
   return process.platform === "win32" ? import.meta.url.toLowerCase() === target.toLowerCase() : import.meta.url === target;
 }
 
+let rawInput = "";
+
 async function main() {
   const started = Date.now();
   const raw = await readStdin();
+  rawInput = raw;
   let payload = null;
   try { payload = raw.trim() ? JSON.parse(raw) : null; } catch {}
   if (!payload || typeof payload !== "object") {
@@ -299,6 +400,9 @@ async function main() {
 
 if (isMainModule()) {
   main().catch(() => {
-    process.stdout.write(JSON.stringify({ decision: "allow", reason: "agy-fixpack gate crashed, deferring to native policy" }) + "\n");
+    // Never neutral for anything that might run under the managed cli-filter allow rule.
+    const risky = FILTER_NAME_RE.test(rawInput.replace(/['"`\\^]/g, ""));
+    const decision = risky ? "ask" : "allow";
+    process.stdout.write(JSON.stringify({ decision, reason: `agy-fixpack gate crashed, ${risky ? "asking" : "deferring to native policy"}` }) + "\n");
   });
 }

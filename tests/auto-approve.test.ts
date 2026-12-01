@@ -261,7 +261,9 @@ describe("auto-approve filesystem-level checks (real host paths)", () => {
   it("unwraps only our own output-filter wrapper", () => {
     const real = join(import.meta.dir, "..", "src", "hooks", "cli-filter.mjs");
     const b64 = encodeBase64UrlCommand("bun test");
-    expect(unwrapOutputFilter(`node '${real}' --cap-bytes 7900 --b64 ${b64}`)).toBe("bun test");
+    expect(unwrapOutputFilter(`node '${real}' --cap-bytes 7900 --cmd 'bun test'`)).toBe("bun test");
+    // The encoded legacy form is no longer generated and no longer unwrapped.
+    expect(unwrapOutputFilter(`node '${real}' --cap-bytes 7900 --b64 ${b64}`)).not.toBe("bun test");
     expect(unwrapOutputFilter(`node "./cli-filter.mjs" --cap-bytes 7900 --b64 ${b64}`)).not.toBe("bun test");
   });
 

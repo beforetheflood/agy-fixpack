@@ -241,11 +241,9 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(wrapped.overwrite?.CommandLine).toContain("--cap-bytes 7900");
     // Plain-text wrapper (never base64: agy's safety monitor flags encoded commands as obfuscation)
     expect(wrapped.overwrite?.CommandLine).not.toContain("--b64");
-    expect(wrapped.overwrite?.CommandLine).toContain(process.platform === "win32" ? "AGY_FIXPACK_FILTER_CMD='bun test'" : "--cmd 'bun test'");
-    if (process.platform === "win32") {
-      expect(wrapped.overwrite?.CommandLine).toMatch(/;\s*exit \$LASTEXITCODE$/);
-    }
-    // Verify auto-approve unwraps cli-filter.mjs (including Windows `; exit $LASTEXITCODE`) cleanly
+    // One simple `node <script> ...` statement on every platform, so the managed allow rule can match it
+    expect(wrapped.overwrite?.CommandLine).toMatch(/^node '[^']*cli-filter\.mjs' --cap-bytes 7900 --cmd 'bun test'$/);
+    // Verify auto-approve unwraps cli-filter.mjs cleanly
     const unwrappedAllow = evaluateToolUse(
       { cwd: process.cwd(), toolCall: { name: "run_command", args: { CommandLine: wrapped.overwrite?.CommandLine } } },
       "smart",

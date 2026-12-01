@@ -584,9 +584,18 @@ export function getStatusLineInstallStatus(home: string = homedir()): StatusLine
 
 const MANAGED_FILTER_RULE_RE = /^command\(node\s+['"]?(.*?[\\/]src[\\/]hooks[\\/]cli-filter\.mjs)['"]?\)$/;
 
-export function outputFilterPermissionRule(): string {
-  const script = join(pluginHooksDir(), "cli-filter.mjs");
-  const quoted = /\s/.test(script) ? (process.platform === "win32" ? `"${script}"` : `'${script}'`) : script;
+// agy matches the rule per shell statement after word splitting and quote removal (verified against agy 1.5.20:
+// `command(node /p/cli-filter.mjs)` and `command(node '/p/cli-filter.mjs')` both match `node '/p/cli-filter.mjs' ...`,
+// while a compound command with any other statement does not). The script path is quoted exactly like
+// buildFilteredCommandLine() in src/hooks/cli-filter.mjs quotes it, so the rule is also a literal text prefix of the
+// wrapper. On Windows the path is always PowerShell single-quoted: an unquoted `C:\...` would lose its backslashes
+// under POSIX-style word splitting, and a double-quoted one would expand `$` / backticks in PowerShell.
+export function outputFilterPermissionRule(
+  platform: NodeJS.Platform = process.platform,
+  script: string = join(pluginHooksDir(), "cli-filter.mjs"),
+): string {
+  if (platform === "win32") return `command(node '${script.replace(/['‘’‚‛]/g, "$&$&")}')`;
+  const quoted = /^[A-Za-z0-9_\/.,:@%+=-]+$/.test(script) ? script : `'${script.replace(/'/g, "'\\''")}'`;
   return `command(node ${quoted})`;
 }
 

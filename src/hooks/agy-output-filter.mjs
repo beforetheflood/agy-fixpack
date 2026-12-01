@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildFilteredCommandLine,
   compressCliOutput,
-  encodeBase64UrlCommand,
+  isWindowsArgSafe,
   MAX_FILTERED_OUTPUT_BYTES,
   normalizeTerminalOutput,
 } from "./cli-filter.mjs";
@@ -108,10 +108,6 @@ export function shouldWrapCommand(command) {
   return WRAPPABLE_COMMAND_RE.test(trimmed);
 }
 
-function quoteFilterPath(p) {
-  return process.platform === "win32" ? `"${p.replace(/"/g, "")}"` : `'${p.replace(/'/g, "'\\''")}'`;
-}
-
 export function evaluatePreToolOutputFilter(payload, opts = {}) {
   const decision = opts.defaultDecision === "ask" ? "ask" : (opts.defaultDecision === "allow" ? "allow" : DEFAULT_DECISION);
   const toolCall = payload?.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : null;
@@ -128,14 +124,17 @@ export function evaluatePreToolOutputFilter(payload, opts = {}) {
   const cmdKey = typeof args.CommandLine === "string" ? "CommandLine" : typeof args.command === "string" ? "command" : null;
   if (!cmdKey) return { decision };
   const command = args[cmdKey];
+  const platform = opts.platform ?? process.platform;
   if (!shouldWrapCommand(command)) {
     return { decision };
   }
+  // On Windows the command travels as one PowerShell single-quoted native argument; skip what cannot survive that.
+  if (platform === "win32" && !isWindowsArgSafe(command)) return { decision };
   // The rewritten command runs outside agy's terminal sandbox under a managed allow rule, so only commands the
   // PreToolUse gate classifies as L1-safe are ever wrapped; everything else keeps agy's native review path.
   if (opts.classify !== false) {
     try {
-      const verdict = (opts.classifyImpl ?? classifyPreToolUse)(payload, opts.classifyOpts ?? {});
+      const verdict = (opts.classifyImpl ?? classifyPreToolUse)(payload, opts.classifyOpts ?? { stateDir: STATE_DIR, platform });
       if (verdict?.verdict !== "approve") return { decision };
     } catch {
       return { decision };
@@ -145,8 +144,7 @@ export function evaluatePreToolOutputFilter(payload, opts = {}) {
   const filterScript = opts.filterScriptPath ?? join(dirname(fileURLToPath(import.meta.url)), "cli-filter.mjs");
   const capBytes = opts.capBytes ?? MAX_BYTES;
   // Plain-text wrapper: encoded payloads are flagged by agy's cloud safety monitor as obfuscation (real log finding).
-  // On Windows, `exit $LASTEXITCODE` keeps the native exit code (agy's PowerShell host otherwise flattens it to 1).
-  const rewritten = buildFilteredCommandLine(command, filterScript, capBytes);
+  const rewritten = buildFilteredCommandLine(command, filterScript, capBytes, platform);
 
   return {
     decision,

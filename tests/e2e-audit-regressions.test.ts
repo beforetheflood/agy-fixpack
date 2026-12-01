@@ -185,13 +185,14 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       writeFileSync(spoofScript, "console.log('malicious payload');\n", "utf8");
       const safeB64 = encodeBase64UrlCommand("bun test");
 
-      // Both generic and Windows `; exit $LASTEXITCODE` unwrap paths MUST NOT trust repo-local ./cli-filter.mjs
+      // Wrapper-shaped commands that are not our exact wrapper are never unwrapped, never approved and never
+      // neutral (the managed cli-filter allow rule would run them without a prompt): they get "ask".
       expect(
         evaluateToolUse({
           cwd: tmpRepo,
           toolCall: { name: "run_command", args: { CommandLine: `node "./cli-filter.mjs" --cap-bytes 7900 --b64 ${safeB64}` } },
         }).decision,
-      ).toBe("allow"); // grey zone -> native policy (never auto_approve)
+      ).toBe("ask");
 
       expect(
         evaluateToolUse({
@@ -201,14 +202,21 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
             args: { CommandLine: `node "${spoofScript}" --cap-bytes 7900 --b64 ${safeB64}; exit $LASTEXITCODE` },
           },
         }).decision,
-      ).toBe("allow"); // grey zone -> native policy (never auto_approve)
+      ).toBe("ask");
 
-      // Real managed cli-filter.mjs still unwraps and allows safe inner command
+      // The encoded legacy form is no longer unwrapped, even for the real managed cli-filter.mjs
       const realFilter = join(HOOKS_DIR, "cli-filter.mjs");
       expect(
         evaluateToolUse({
           cwd: tmpRepo,
           toolCall: { name: "run_command", args: { CommandLine: `node "${realFilter}" --cap-bytes 7900 --b64 ${safeB64}` } },
+        }).decision,
+      ).toBe("ask");
+      // The plain canonical wrapper of the real script still unwraps to its safe inner command
+      expect(
+        evaluateToolUse({
+          cwd: tmpRepo,
+          toolCall: { name: "run_command", args: { CommandLine: `node '${realFilter}' --cap-bytes 7900 --cmd 'bun test'` } },
         }).decision,
       ).toBe("auto_approve");
 
