@@ -1378,7 +1378,8 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
   lines.push(`${C.gray}|${C.reset}${padAnsi(`${C.cyan}${truncatePlain(keysBar, innerW)}${C.reset}`, innerW)}${C.gray}|${C.reset}`);
   lines.push(hr());
 
-  return `\x1b[H\x1b[2J${lines.join("\n")}\n`;
+  // No trailing newline: on a terminal exactly `rows` tall it would scroll the title line off the screen.
+  return `\x1b[H\x1b[2J${lines.join("\n")}`;
 }
 
 // ── Live Interactive Runner ─────────────────────────────────────────────────
