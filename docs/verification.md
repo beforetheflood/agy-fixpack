@@ -1,32 +1,47 @@
 # Verification Status
 
-> The pre-2026-12 report that used to live here was based largely on mocked hooks and synthetic payloads and did not hold up in real use. It has been replaced by the real-environment results below.
+This page separates what has been tested against the real `agy` CLI from what is covered only by unit tests. An earlier report based mostly on mocked hooks and synthetic payloads was dropped because it did not hold up in real use.
 
-## 2026-12 rework — real-environment acceptance (Linux)
+## Linux: real-`agy` end-to-end rounds
 
-Method: independent verifiers (no access to the implementation) drove the real `agy` 1.5.20 CLI exactly like a user — TUI through tmux or an isolated herdr core, headless `agy -p`, real `setup` / `feature` / `doctor` / `uninstall` — in isolated `HOME` directories, collecting screen captures, transcripts, decision logs and file hashes as evidence. Three rounds were run; every failure was fixed and re-tested.
+Method: independent verifiers without access to the implementation used the real `agy` 1.5.20 CLI the way a user would — the TUI through tmux or an isolated herdr core, headless `agy -p`, and real `setup` / `feature` / `doctor` / `uninstall` — in isolated `HOME` directories, collecting screen captures, transcripts, decision logs and file hashes as evidence. Three rounds were run; every failure was fixed and re-tested.
 
 | Area | Result |
 |---|---|
 | Install / configure / uninstall (byte-level idempotency, created files removed again) | Pass |
-| Permission gate L0 / L1 / grey zone (native or L2) incl. symlink and glob escapes | Pass |
+| Permission gate L0 / L1 / grey zone (native or L2), including symlink and glob escapes | Pass |
 | L2 judge (fallbacks, timeouts, cache, user-intent citation) | Pass; latency p50 ≈ 2.3 s, p95 ≈ 5.3 s on a local gateway (cache hits ≈ 20 ms) |
 | Stop guard (3-retry cap, stall release, logged reasons) | Pass |
-| doctor (health findings with fixes, `toolPermission=strict` warning) | Pass |
-| Status line (layouts, NO_COLOR, real Tier-2 state) | Pass |
+| `doctor` (findings with fixes, `toolPermission=strict` warning) | Pass |
+| Status line (layouts, `NO_COLOR`, real Tier-2 state) | Pass |
 | agy-shim routing, exit codes, `AGY_FIXPACK_BYPASS` | Pass |
-| TUI compaction (precompute, `/clear` hand-off, 4-layer handoff, three generations, input during compaction) | Pass |
-| Headless `-p` relay (in-session summary + fallback, verbatim task, resume IDs, JSON output) | Pass |
-| Output filter (plain-text wrapper, failure lines + exit codes, no approval bypass) | Pass |
-| Keepalive incl. Idle-to-Compact | Pass for cadence, cache hit, suppression, max pings, Idle-to-Compact; the 120 s downgrade / cold abort paths were not reached naturally |
+| TUI compaction (in-session summary, `/clear` rotation, 4-layer handoff, three generations, input during compaction) | Pass |
+| Headless `-p` relay (in-session summary, verbatim task, resume IDs, JSON output) | Pass |
+| Output filter (plain-text wrapper, failure lines and exit codes, no approval bypass) | Pass |
+| Keepalive and Idle-to-Compact | Pass for cadence, cache hit, suppression, max pings and Idle-to-Compact; the `120s` downgrade and cold-abort paths did not occur naturally during the runs |
 | Cloud safety monitor (evaluation counting, no false CRITICAL) | Pass |
 
-Not yet verified on real machines: Windows (PowerShell 5.1 / 7, cmd, user PATH handling, output-filter allow rule with the Windows wrapper) and macOS. Their command parsing is covered by tests only.
+These rounds ran while the external summarizer backends (`agy-cli`, `openai-compatible`), the placeholder fallback and background precompute still existed; they have since been removed. The in-session summary path the rounds exercised is the one that remains. The new behaviour when the session does not write a summary (nothing is cleared, agy's native compaction stays the fallback; in `-p` the run continues) has not yet been run in a real-`agy` round.
+
+## Windows: real-machine re-test
+
+The project owner re-tested on a real Windows machine after the Windows-specific changes below, and the test passed:
+
+- the `agy-shim` (`agy.ps1` / `agy.cmd`) and editing the user `PATH` in `HKCU\Environment` without expanding `%VAR%` entries;
+- quote-free hook and status-line commands (8.3 short path, or a launcher script in the state directory);
+- the output-filter statement and its `permissions.allow` rule under PowerShell, with `[agy-fixpack: exit code N]` for non-zero exits;
+- background processes started without a console window, and the daemon started outside the job object herdr puts each pane in, so closing a pane does not stop it;
+- `AGY_FIXPACK_BYPASS` not being inherited by herdr or the daemon.
+
+## macOS: unit tests only
+
+macOS has not been tested on a real machine. Command parsing (bash/zsh) and path handling are shared with Linux and covered by unit tests, but nothing macOS-specific has been checked against a real `agy`.
 
 ## Real `agy` behaviour this project relies on (verified)
 
 - PreToolUse `allow` is neutral (agy's own Agent Mode / tool permission decides); `auto_approve` approves; several hooks merge most-restrictive-wins (`deny` > `ask` > `auto_approve` > `allow`).
-- Commands rewritten by a hook `overwrite` run outside agy's terminal sandbox; a managed `permissions.allow` rule in `settings.json` is required for the output filter.
+- Commands rewritten by a hook `overwrite` run outside agy's terminal sandbox; a managed `permissions.allow` rule in `settings.json` is needed for the output filter.
 - agy's own cloud monitor flags encoded (e.g. base64) command payloads as obfuscation, so wrappers stay plain text.
 - `/clear` creates the new conversation immediately, but `SessionStart` fires only with the next prompt.
 - Out-of-workspace reads/edits can still prompt in the default mode even after `auto_approve`; `toolPermission: "strict"` overrides every hook approval.
+- On Windows, agy runs hook and `statusLine` commands through `cmd.exe /c`, where double-quoted paths break.

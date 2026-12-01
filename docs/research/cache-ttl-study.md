@@ -23,11 +23,11 @@ Using `agy-fixpack doctor` (read-only analysis of local `transcript_full.jsonl` 
 
 ---
 
-## 2. Critical Design Rules Discovered During Testing
+## 2. Design Rules Found During Testing
 
-1. **Never downgrade model or reasoning effort on a keepalive ping**: Switching models or thinking depth changes the request prefix/routing and invalidates the prefix cache 100% of the time. Keepalive heartbeats always run on the active session's current model.
+1. **Do not change model or reasoning effort on a keepalive ping**: Switching models or thinking depth changes the request prefix/routing and always invalidates the prefix cache. Keepalive heartbeats always run on the active session's current model.
 2. **Anchor to server request timestamps, not UI timers**: The first ping in an idle stretch anchors directly to the latest `PLANNER_RESPONSE.created_at` timestamp (when fresh within 30 minutes), avoiding missed TTL deadlines after long tool runs or daemon restarts.
-3. **Never skip keepalive just because a real turn had low cache hit rate**: Reading large new files naturally drops a turn's `cacheHitRate` while warming a brand-new prefix that keepalive should preserve.
+3. **Do not skip keepalive just because a real turn had a low cache hit rate**: Reading large new files naturally drops a turn's `cacheHitRate` while warming a brand-new prefix that keepalive should preserve.
 4. **Ignore self-ping `working` flickers**: Brief `working` states within 45 seconds of a keepalive ping are attributed to the heartbeat's `OK` reply so idle counters and backoff state are not reset accidentally.
 
 ---

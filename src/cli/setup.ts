@@ -49,7 +49,7 @@ Options:
   --state-dir <目录> 指定状态目录（默认 ~/.local/state/agy-fixpack）
   --shim-dir <目录>  指定可选 agy PATH 包装器安装目录
   --lang <en|zh>     界面语言
-  --help, -h         仅显示帮助信息，绝不修改任何文件`,
+  --help, -h         仅显示帮助信息，不修改任何文件`,
     ),
   );
 }

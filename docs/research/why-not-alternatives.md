@@ -1,6 +1,6 @@
 # Why Not Alternatives?
 
-Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 native `agy` hooks/statusline/rules + Tier 2 `herdr` PTY runtime & headless `-p` compaction relay), we evaluated seven alternative integration paths and ruled each one out for concrete engineering or licensing reasons.
+Before settling on the current design (Tier 1: agy hooks, status line and rules; Tier 2: a `herdr`-based runtime plus the headless `-p` compaction relay), we evaluated seven other integration paths and ruled each out for engineering or licensing reasons.
 
 ---
 
@@ -8,7 +8,7 @@ Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 nativ
 - **Issue**: Testing `agy acp` (1.5.18+) revealed protocol-level concurrency and background-task limitations:
   - Sending a prompt while another turn is active immediately rejects with `-32003 (session_busy)`.
   - Once the main turn reaches `IDLE`, `agy acp` closes `streamFence`, severing reactive wakeups from dispatched background tasks and subagents; subsequent client prompts interrupt active background work.
-- **Why `herdr` + native `agy` wins**: Running native `agy` inside a `herdr-core` (`hc`) PTY preserves `agy`'s native prompt queue, reactive subagent wakeups, and `hooks.json` lifecycle without protocol interruption — and reuses an existing `herdr` session without double-wrapping when already inside `herdr`.
+- **Why `herdr` + native `agy` instead**: Running native `agy` inside a `herdr` (`hc`) pane keeps `agy`'s own prompt queue, subagent wakeups and `hooks.json` lifecycle intact. When you are already inside a `herdr` pane, agy simply runs in that pane.
 
 ---
 
@@ -16,7 +16,7 @@ Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 nativ
 - **Issue**:
   - Locks each UI window 1:1 to a single `conversationId`, preventing seamless multi-generation `/clear` compaction within one continuous thread.
   - Enforces a cloud small-model review pass (`sir_flash_lite`) on Auto actions that cannot be disabled, burning extra quota and still falling back to manual approvals on edge cases.
-- **Why `agy-fixpack` wins**: Keeps native CLI execution under a deterministic local L0–L3 whitelist-escalation `PreToolUse` gate (with optional reasoning-blind L2 LLM judge) while monitoring `cli-*.log` for `sir_flash_lite` volume cliffs (`4,400 / 5h`) and `severe_internal_risks_agy` bursts.
+- **What `agy-fixpack` does instead**: Keeps the native CLI and decides locally with the L0–L3 `PreToolUse` gate (optionally with the L2 LLM judge), while monitoring `cli-*.log` for `sir_flash_lite` volume limits (`4,400 / 5h`) and `severe_internal_risks_agy` bursts.
 
 ---
 
@@ -27,7 +27,7 @@ Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 nativ
 
 ## 4. Direct `.db` / Transcript Forking or Rewriting
 - **Issue**: Directly mutating Antigravity's internal database or rewriting active `transcript_full.jsonl` files in place couples the harness to undocumented internal storage schemas and risks corruption across CLI updates.
-- **Why `agy-fixpack` wins**: Treats `agy` as the sole owner of its transcripts (`read-only` tail telemetry + `SessionStart` hook binding). Interactive sessions compact via `/clear` + a fresh 4-layer handoff prompt, while headless `agy -p` runs use `PreInvocation` cap-stop + 4-layer compaction relay across `--conversation` ID mappings.
+- **What `agy-fixpack` does instead**: Treats `agy` as the only writer of its transcripts (read-only telemetry + `SessionStart` hook binding). Interactive sessions compact via `/clear` plus a 4-layer handoff prompt; headless `agy -p` runs stop at the cap via `PreInvocation` and continue in a new generation, with `--conversation` IDs mapped across generations.
 
 ---
 
@@ -37,11 +37,11 @@ Before settling on `agy-fixpack`'s 2-tier frontend-agnostic design (Tier 1 nativ
 ---
 
 ## 6. Binary Patching or Third-Party Reverse Proxies
-- **Issue**: Modifying `agy` binaries or routing traffic through unofficial reverse proxies violates Google Antigravity Terms of Service and carries high account-suspension risk.
-- **Why `agy-fixpack` wins**: Uses only official `hooks.json` / `settings.json` (`statusLine`) extension points, documented CLI flags (`--mode plan --sandbox`), local PTY input, and read-only log parsing.
+- **Issue**: Modifying `agy` binaries or routing traffic through unofficial reverse proxies violates the Google Antigravity Terms of Service and risks account suspension.
+- **What `agy-fixpack` does instead**: Uses only the official `hooks.json` / `settings.json` (`statusLine`) extension points, documented CLI flags, local PTY input and read-only log parsing.
 
 ---
 
 ## 7. Bundling External MCP Output Wrappers or Non-MIT Plugins
-- **MCP Turn-0 schema bloat**: External MCP servers inject extra tool definitions into every turn's system prefix, consuming context before work even starts. `agy-fixpack`'s built-in `output-filter` rewrites noisy commands transparently via `PreToolUse` with **zero** MCP tool schemas (`0` Turn-0 tokens) and caps stdout at `<= 7,900 B` (`<= 8,800 B` inline).
-- **License hygiene**: `mksglu/context-mode` uses Elastic License 2.0 (ELv2, source-available) and `Antigravity-agy-cmd` is unlicensed, making both incompatible with a permissive MIT distribution. `agy-fixpack` ships 100% clean-room MIT code with its own zero-MCP built-in `output-filter`.
+- **MCP schema cost at turn 0**: External MCP servers add tool definitions to every conversation's system prefix, using context before any work starts. `agy-fixpack`'s built-in `output-filter` rewrites noisy commands in `PreToolUse` instead, adds no tool schemas, and caps output at `<= 7,900 B` (`<= 8,800 B` inline).
+- **License hygiene**: `mksglu/context-mode` uses Elastic License 2.0 (ELv2, source-available) and `Antigravity-agy-cmd` is unlicensed, so neither can be part of an MIT distribution. `agy-fixpack` contains only its own MIT code, including its built-in `output-filter`.

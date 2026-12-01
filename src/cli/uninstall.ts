@@ -46,7 +46,7 @@ Options:
   --shim-dir <目录>  指定 agy PATH 包装器目录
   --lang <en|zh>     界面语言
   --json             输出 JSON
-  --help, -h         仅显示帮助信息，绝不修改任何文件`,
+  --help, -h         仅显示帮助信息，不修改任何文件`,
     ),
   );
 }

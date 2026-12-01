@@ -376,7 +376,7 @@ function printHelp(lang: CliLang): void {
   console.log(
     tr(
       lang,
-      `agy-fixpack background daemon (Tier 2: compaction, keepalive and safety monitor for agy panes in herdr)
+      `agy-fixpack background daemon (Tier 2: compaction, keepalive and safety monitoring for agy panes in herdr)
 
 Usage:
   agy-fixpack daemon [options]
@@ -391,7 +391,7 @@ Options:
   --json                Emit machine-readable JSON tick summary
   -h, --help            Show this help message
 `,
-      `agy-fixpack 后台守护进程（Tier 2：为 herdr 中的 agy 终端提供压缩、保活与安全监控）
+      `agy-fixpack 后台守护进程（Tier 2：为 herdr 中的 agy 窗格提供压缩、缓存保活和安全监控）
 
 用法：
   agy-fixpack daemon [选项]
