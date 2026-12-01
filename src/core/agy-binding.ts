@@ -679,15 +679,27 @@ export function installAgyFixpackStatusLine(opts: {
   }
   const stackWithDefault = Boolean(opts.stackWithDefault ?? false);
 
-  settings["statusLine"] = {
+  const statusLineValue = {
     type: "command",
     command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
     padding: 0,
     enabled: true,
     stack_with_default: stackWithDefault,
   };
+  let out: HooksFileMap = settings;
+  if (!("statusLine" in settings) && "permissions" in settings) {
+    // Keep a stable key order (statusLine before our managed permissions) so a statusline uninstall/install
+    // cycle is byte-identical (IN-03).
+    out = {};
+    for (const [k, v] of Object.entries(settings)) {
+      if (k === "permissions") out["statusLine"] = statusLineValue;
+      out[k] = v;
+    }
+  } else {
+    settings["statusLine"] = statusLineValue;
+  }
 
-  writeHooksJson(settingsFilePath, settings);
+  writeHooksJson(settingsFilePath, out);
   return {
     status: getStatusLineInstallStatus(home),
     hadPrevious,

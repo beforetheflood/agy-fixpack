@@ -632,6 +632,7 @@ export async function executeCompactionForPane(
     }
 
     // Step 1: Send `/clear` to rotate agy's underlying conversationId cleanly
+    const nextGeneration = rt.generation + 1;
     const dirsBeforeClear = oldTranscriptPath ? listConversationDirs(oldTranscriptPath) : new Set<string>();
     await sendCommand(pane.pane_id, "/clear");
     clearDispatched = true;
@@ -696,7 +697,7 @@ export async function executeCompactionForPane(
     }
 
     // Step 2: Inject compact single-line bootstrap instruction ONLY after confirming new session takeover
-    const bootstrapLine = `[AGY-FIXPACK HANDOFF Gen #${rt.generation + 1}] Context was compacted at ${tokensBefore?.toLocaleString() ?? "cap"} tokens. Read "${handoffFile}" immediately with read_file to restore full L0-L3 working memory and continue seamlessly.`;
+    const bootstrapLine = `[AGY-FIXPACK HANDOFF Gen #${nextGeneration}] Context was compacted at ${tokensBefore?.toLocaleString() ?? "cap"} tokens. Read "${handoffFile}" immediately with read_file to restore full L0-L3 working memory and continue seamlessly.`;
     await sendLine(pane.pane_id, bootstrapLine);
 
     return {
