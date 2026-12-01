@@ -146,11 +146,12 @@ describe("POSIX quoting and flag bypasses", () => {
 });
 
 describe("glob and braced-variable credential guards", () => {
-  it("braced PowerShell env variables never resolve to a harmless relative path", () =>
+  it("braced PowerShell env variables resolve like ~ (credentials L0, ordinary files as any other home read)", () =>
     check([
       ["deny", "W", "Get-Content ${env:USERPROFILE}\\.aws\\credentials"],
       ["deny", "W", "Get-Content ${env:USERPROFILE}\\.kube\\config"],
-      [NOT, "W", "Get-Content ${env:USERPROFILE}\\notes.txt"],
+      ["approve", "W", "Get-Content ${env:USERPROFILE}\\notes.txt"],
+      [NOT, "W", "Get-Content ${env:UNKNOWN_VAR}\\notes.txt"],
     ]));
 
   it("brace expansion, parent-level wildcards and agent credential dirs", () =>

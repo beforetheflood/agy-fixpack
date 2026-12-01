@@ -15,6 +15,7 @@ import {
   type StatusLineInstallStatus,
 } from "../core/agy-binding.ts";
 import { getAgyShimStatus, type AgyShimStatus } from "../core/shim-manager.ts";
+import { probeDaemonPid } from "../core/daemon-pid.ts";
 import { getAgyFixpackState } from "../core/state.ts";
 import type { HookInstallStatus, InstalledManifest, SafetyAlert, StatusLinePreset } from "../shared/types.ts";
 import { detectCliLang, tr, type CliLang } from "./i18n.ts";
@@ -830,9 +831,10 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
     let alive = false;
     try {
       const pid = Number.parseInt(readFileSync(join(store.pluginDir, "daemon.pid"), "utf8").trim(), 10);
-      if (Number.isSafeInteger(pid) && pid > 1) {
-        try { process.kill(pid, 0); alive = true; } catch (e) { alive = (e as { code?: string }).code === "EPERM"; }
-      }
+      // A recycled pid (another program now owns it) is not our daemon; "unknown" (identity unreadable) is not
+      // reported as down to avoid false alarms.
+      const verdict = probeDaemonPid(pid, { pluginDir: store.pluginDir });
+      alive = verdict === "daemon" || verdict === "unknown";
     } catch {}
     if (!alive) {
       health.push({
@@ -841,6 +843,16 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
         fix: "Start agy through the wrapper (agy-fixpack agy, or the agy-shim) which starts it automatically, or run: agy-fixpack daemon",
       });
     }
+  }
+  // 3. Compaction refused or failing on a pane (e.g. summarizer unreachable -> /clear refused)
+  for (const rt of store.listPanes()) {
+    const err = rt.lastError || rt.precompute?.error;
+    if (!err) continue;
+    health.push({
+      id: "compaction-error",
+      message: `Pane ${rt.paneId}: ${err}`,
+      fix: "Check the summarizer settings (agy-fixpack feature config compaction) and that its endpoint or agy-cli is reachable.",
+    });
   }
   const prefixBudget = auditTurn0PrefixBudget(home, projectDir);
   const volatileHookTaint = checkVolatileHookTaint(home, projectDir);
