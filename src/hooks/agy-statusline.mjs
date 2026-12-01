@@ -144,15 +144,34 @@ function readJsonSafe(filePath) {
   }
 }
 
-function writeJsonAtomicSafe(filePath, value) {
-  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    mkdirSync(dirname(filePath), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
-    renameSync(tmp, filePath);
-  } catch {
-    try { rmSync(tmp, { force: true }); } catch {}
+const TRANSIENT_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
+}
+
+/**
+ * Atomic tmp+rename write. On Windows the rename fails with EPERM/EBUSY while another process has the target
+ * open; `beforeRetry` lets the caller rebuild the value from a fresh read before the next attempt.
+ */
+function writeJsonAtomicSafe(filePath, value, opts = {}) {
+  const attempts = opts.attempts ?? 5;
+  let current = value;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", "utf8");
+      (opts.rename ?? renameSync)(tmp, filePath);
+      return current;
+    } catch (err) {
+      try { rmSync(tmp, { force: true }); } catch {}
+      if (!TRANSIENT_FS_CODES.has(err?.code) || attempt === attempts - 1) return null;
+      sleepSync(5 + Math.floor(Math.random() * 20));
+      if (typeof opts.beforeRetry === "function") current = opts.beforeRetry() ?? current;
+    }
   }
+  return null;
 }
 
 function normalizeModelLabel(model) {
@@ -388,9 +407,75 @@ function isActiveAgentState(agentState) {
   return s === "working" || s === "tool_use" || s === "streaming" || s === "thinking" || s === "running";
 }
 
+const DAILY_FIELDS = [
+  ["totalInput", "contribInput"],
+  ["totalOutput", "contribOutput"],
+  ["totalCacheRead", "contribCacheRead"],
+  ["totalCacheCreate", "contribCacheCreate"],
+];
+const DAILY_MAX_CONVERSATIONS = 200;
+const DAILY_PRUNE_TO = 150;
+
+function nonNegNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Normalises a daily file into the per-conversation layout: each conversation entry owns its watermarks
+ * (`last*`) and the tokens it added today (`contrib*`) together, and day totals are `base + sum(contrib)`.
+ * A lost concurrent write therefore reverts one conversation's watermark and contribution as a pair, and
+ * that pane's next refresh re-adds exactly the missing delta: no lost and no double-counted tokens.
+ */
+function normalizeDailyState(raw, today) {
+  const base = { totalInput: 0, totalOutput: 0, totalCacheRead: 0, totalCacheCreate: 0 };
+  if (!raw || raw.date !== today || !raw.conversations || typeof raw.conversations !== "object") {
+    return { version: 2, date: today, base, conversations: {} };
+  }
+  // Older files kept only running totals; carry them over as an unattributed base.
+  const src = raw.version === 2 && raw.base && typeof raw.base === "object" ? raw.base : raw;
+  for (const [totalKey] of DAILY_FIELDS) base[totalKey] = nonNegNum(src[totalKey]);
+  const conversations = {};
+  for (const [id, entry] of Object.entries(raw.conversations)) {
+    if (entry && typeof entry === "object") conversations[id] = raw.version === 2 ? { ...entry } : { ...entry, contribInput: 0, contribOutput: 0, contribCacheRead: 0, contribCacheCreate: 0 };
+  }
+  return { version: 2, date: today, base, conversations };
+}
+
+function contribSum(entry) {
+  return DAILY_FIELDS.reduce((acc, [, k]) => acc + nonNegNum(entry?.[k]), 0);
+}
+
+/** Folds the oldest conversations into `base` when too many accumulate in one day, then derives totals. */
+function finalizeDailyState(state, keepId) {
+  const ids = Object.keys(state.conversations);
+  if (ids.length > DAILY_MAX_CONVERSATIONS) {
+    for (const id of ids.slice(0, ids.length - DAILY_PRUNE_TO)) {
+      if (id === keepId) continue;
+      for (const [totalKey, contribKey] of DAILY_FIELDS) state.base[totalKey] += nonNegNum(state.conversations[id]?.[contribKey]);
+      delete state.conversations[id];
+    }
+  }
+  const out = { ...state };
+  for (const [totalKey, contribKey] of DAILY_FIELDS) {
+    out[totalKey] = Object.values(state.conversations).reduce((acc, e) => acc + nonNegNum(e?.[contribKey]), state.base[totalKey]);
+  }
+  return out;
+}
+
+/** Re-reads the daily file and replaces only this conversation's entry (the most advanced one wins). */
+function mergeDailyEntry(dailyFile, today, convId, entry) {
+  const fresh = normalizeDailyState(readJsonSafe(dailyFile), today);
+  const existing = fresh.conversations[convId];
+  if (!existing || contribSum(entry) >= contribSum(existing)) fresh.conversations[convId] = entry;
+  return finalizeDailyState(fresh, convId);
+}
+
 /**
  * Updates `<stateDir>/agy-fixpack/statusline-daily.json` monotonically per conversation_id
  * so 300ms TUI refreshes never double-count daily tokens or cache hits, while tracking live/last-turn TPS.
+ * Several panes may refresh concurrently: each writes only its own conversation entry merged into a fresh
+ * read, and transient Windows rename errors are retried.
  */
 export function updateDailyStats(payload, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
@@ -404,23 +489,7 @@ export function updateDailyStats(payload, opts = {}) {
   const dailyFile = pluginDir ? join(pluginDir, "statusline-daily.json") : "";
   const raw = opts.dailyState ?? (dailyFile ? readJsonSafe(dailyFile) : null);
 
-  const state = (raw && raw.date === today && raw.conversations && typeof raw.conversations === "object")
-    ? {
-        date: today,
-        totalInput: Number(raw.totalInput) || 0,
-        totalOutput: Number(raw.totalOutput) || 0,
-        totalCacheRead: Number(raw.totalCacheRead) || 0,
-        totalCacheCreate: Number(raw.totalCacheCreate) || 0,
-        conversations: { ...raw.conversations },
-      }
-    : {
-        date: today,
-        totalInput: 0,
-        totalOutput: 0,
-        totalCacheRead: 0,
-        totalCacheCreate: 0,
-        conversations: {},
-      };
+  const state = normalizeDailyState(raw, today);
 
   const prev = state.conversations[convId] && typeof state.conversations[convId] === "object"
     ? { ...state.conversations[convId] }
@@ -434,6 +503,7 @@ export function updateDailyStats(payload, opts = {}) {
         lastTps: null,
         lastAgentState: "idle",
       };
+  for (const [key] of [["lastInput"], ["lastOutput"], ["lastCacheRead"], ["lastCacheCreate"]]) prev[key] = nonNegNum(prev[key]);
 
   // Monotonic deltas: if current < last (e.g., /clear or new counter), treat current as fresh delta only when > 0
   const dInput = metrics.totalInput >= prev.lastInput ? metrics.totalInput - prev.lastInput : metrics.totalInput;
@@ -441,11 +511,10 @@ export function updateDailyStats(payload, opts = {}) {
   const dCacheRead = metrics.totalCacheRead >= prev.lastCacheRead ? metrics.totalCacheRead - prev.lastCacheRead : metrics.totalCacheRead;
   const dCacheCreate = metrics.totalCacheCreate >= prev.lastCacheCreate ? metrics.totalCacheCreate - prev.lastCacheCreate : metrics.totalCacheCreate;
 
-  state.totalInput += Math.max(0, dInput);
-  state.totalOutput += Math.max(0, dOutput);
-  state.totalCacheRead += Math.max(0, dCacheRead);
-  state.totalCacheCreate += Math.max(0, dCacheCreate);
-
+  prev.contribInput = nonNegNum(prev.contribInput) + Math.max(0, dInput);
+  prev.contribOutput = nonNegNum(prev.contribOutput) + Math.max(0, dOutput);
+  prev.contribCacheRead = nonNegNum(prev.contribCacheRead) + Math.max(0, dCacheRead);
+  prev.contribCacheCreate = nonNegNum(prev.contribCacheCreate) + Math.max(0, dCacheCreate);
   // TPS computation across agent_state transitions and output_tokens deltas
   const wasActive = isActiveAgentState(prev.lastAgentState);
   const nowActive = isActiveAgentState(agentState);
@@ -486,14 +555,6 @@ export function updateDailyStats(payload, opts = {}) {
   prev.lastAgentState = agentState;
   state.conversations[convId] = prev;
 
-  // Prune if an unusually large number of conversations accumulate in one day
-  const convKeys = Object.keys(state.conversations);
-  if (convKeys.length > 200) {
-    for (const k of convKeys.slice(0, convKeys.length - 150)) {
-      if (k !== convId) delete state.conversations[k];
-    }
-  }
-
   const changed =
     !raw ||
     raw.date !== today ||
@@ -504,20 +565,28 @@ export function updateDailyStats(payload, opts = {}) {
     wasActive !== nowActive ||
     prev.lastTps !== (raw?.conversations?.[convId]?.lastTps ?? null);
 
+  let finalState = finalizeDailyState(state, convId);
   if (dailyFile && changed && opts.persist !== false) {
-    writeJsonAtomicSafe(dailyFile, state);
+    // Merge into a fresh read right before writing (and again before each retry) so a concurrent pane's
+    // entry is never overwritten with the stale copy read at the start of this refresh.
+    const merge = () => mergeDailyEntry(dailyFile, today, convId, prev);
+    const written = writeJsonAtomicSafe(dailyFile, opts.dailyState ? finalState : merge(), {
+      beforeRetry: merge,
+      rename: opts.renameImpl,
+    });
+    if (written) finalState = written;
   }
 
-  const todayTotalTokens = state.totalInput + state.totalOutput + state.totalCacheRead + state.totalCacheCreate;
-  const cacheDenom = state.totalInput + state.totalCacheRead + state.totalCacheCreate;
-  const todayCacheHitRate = cacheDenom > 0 && state.totalCacheRead > 0 ? state.totalCacheRead / cacheDenom : null;
+  const todayTotalTokens = finalState.totalInput + finalState.totalOutput + finalState.totalCacheRead + finalState.totalCacheCreate;
+  const cacheDenom = finalState.totalInput + finalState.totalCacheRead + finalState.totalCacheCreate;
+  const todayCacheHitRate = cacheDenom > 0 && finalState.totalCacheRead > 0 ? finalState.totalCacheRead / cacheDenom : null;
 
   return {
     date: today,
     todayTotalTokens,
     todayCacheHitRate,
     tps,
-    state,
+    state: finalState,
   };
 }
 
@@ -654,27 +723,82 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
   return compact ? pieces.join(colorize ? `${ANSI.gray}·${ANSI.reset}` : "·") : `${style("Tier2:", ANSI.brightBlue)} ${pieces.join(joiner)}`;
 }
 
-function truncateVisible(line, maxWidth) {
+// Code point ranges rendered in two terminal cells (East Asian Wide/Fullwidth and emoji presentation).
+const WIDE_RANGES = [
+  [0x1100, 0x115f], [0x231a, 0x231b], [0x2329, 0x232a], [0x23e9, 0x23ec], [0x23f0, 0x23f0], [0x23f3, 0x23f3],
+  [0x25fd, 0x25fe], [0x2614, 0x2615], [0x2648, 0x2653], [0x267f, 0x267f], [0x2693, 0x2693], [0x26a1, 0x26a1],
+  [0x26aa, 0x26ab], [0x26bd, 0x26be], [0x26c4, 0x26c5], [0x26ce, 0x26ce], [0x26d4, 0x26d4], [0x26ea, 0x26ea],
+  [0x26f2, 0x26f3], [0x26f5, 0x26f5], [0x26fa, 0x26fa], [0x26fd, 0x26fd], [0x2705, 0x2705], [0x270a, 0x270b],
+  [0x2728, 0x2728], [0x274c, 0x274c], [0x274e, 0x274e], [0x2753, 0x2755], [0x2757, 0x2757], [0x2795, 0x2797],
+  [0x27b0, 0x27b0], [0x27bf, 0x27bf], [0x2b1b, 0x2b1c], [0x2b50, 0x2b50], [0x2b55, 0x2b55], [0x2e80, 0x303e],
+  [0x3041, 0x33ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff], [0xa000, 0xa4cf], [0xa960, 0xa97f], [0xac00, 0xd7a3],
+  [0xf900, 0xfaff], [0xfe10, 0xfe19], [0xfe30, 0xfe6f], [0xff00, 0xff60], [0xffe0, 0xffe6], [0x16fe0, 0x16fe4],
+  [0x17000, 0x18aff], [0x1b000, 0x1b2ff], [0x1f004, 0x1f004], [0x1f0cf, 0x1f0cf], [0x1f18e, 0x1f18e],
+  [0x1f191, 0x1f19a], [0x1f200, 0x1f251], [0x1f300, 0x1f64f], [0x1f680, 0x1f6ff], [0x1f7e0, 0x1f7eb],
+  [0x1f90c, 0x1f9ff], [0x1fa70, 0x1faff], [0x20000, 0x2fffd], [0x30000, 0x3fffd],
+];
+// Combining marks, zero-width / format characters, variation selectors and emoji skin-tone modifiers.
+const ZERO_WIDTH_RANGES = [
+  [0x0300, 0x036f], [0x0483, 0x0489], [0x0591, 0x05bd], [0x0610, 0x061a], [0x064b, 0x065f], [0x1ab0, 0x1aff],
+  [0x1dc0, 0x1dff], [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x2064], [0x20d0, 0x20ff], [0x3099, 0x309a],
+  [0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfeff, 0xfeff], [0x1f3fb, 0x1f3ff], [0xe0000, 0xe007f], [0xe0100, 0xe01ef],
+];
+
+function inRanges(cp, ranges) {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cp < ranges[mid][0]) hi = mid - 1;
+    else if (cp > ranges[mid][1]) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/** Terminal cell width of one code point (0, 1 or 2). */
+export function codePointWidth(cp) {
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (cp < 0x300) return 1;
+  if (inRanges(cp, ZERO_WIDTH_RANGES)) return 0;
+  return inRanges(cp, WIDE_RANGES) ? 2 : 1;
+}
+
+/** Visible terminal width of `text`, ignoring ANSI escape sequences. */
+export function visibleWidth(text) {
+  let w = 0;
+  for (const ch of stripAnsi(text)) w += codePointWidth(ch.codePointAt(0));
+  return w;
+}
+
+const ANSI_SEQ_RE = /^\x1B\[[0-9;?]*[ -/]*[@-~]/;
+
+export function truncateVisible(line, maxWidth) {
   if (!maxWidth || maxWidth <= 0) return line;
-  if (stripAnsi(line).length <= maxWidth) return line;
+  if (visibleWidth(line) <= maxWidth) return line;
   const target = maxWidth > 1 ? maxWidth - 1 : maxWidth;
   let visible = 0;
   let out = "";
   let hasAnsi = false;
   let i = 0;
-  while (i < line.length && visible < target) {
-    if (line[i] === "\x1B" && line[i + 1] === "[") {
-      const mIdx = line.indexOf("m", i + 2);
-      if (mIdx !== -1) {
-        out += line.slice(i, mIdx + 1);
+  while (i < line.length) {
+    if (line[i] === "\x1B") {
+      const m = ANSI_SEQ_RE.exec(line.slice(i, i + 32));
+      if (m) {
+        out += m[0];
         hasAnsi = true;
-        i = mIdx + 1;
+        i += m[0].length;
         continue;
       }
     }
-    out += line[i];
-    visible += 1;
-    i += 1;
+    // Iterate by code point so surrogate pairs (emoji, CJK extension planes) are never split.
+    const cp = line.codePointAt(i);
+    const ch = String.fromCodePoint(cp);
+    const w = codePointWidth(cp);
+    if (visible + w > target) break;
+    out += ch;
+    visible += w;
+    i += ch.length;
   }
   const suffix = maxWidth > 1 ? "…" : "";
   return hasAnsi ? `${out}${ANSI.reset}${suffix}` : `${out}${suffix}`;
@@ -697,7 +821,17 @@ export function formatStatusLine(payload, opts = {}) {
   );
   const colorize = !noColor;
 
-  const rawWidth = numField(safePayload, ["terminal_width", "terminalWidth"]) ?? opts.terminalWidth ?? process.stdout.columns ?? 120;
+  if (sl.enabled === false) return "";
+
+  // agy sends `terminal_width` (omitted when unknown); only then fall back to COLUMNS / the tty size.
+  const payloadWidth = numField(safePayload, ["terminal_width", "terminalWidth"]);
+  const envColumns = Number.parseInt(String((opts.env ?? process.env).COLUMNS ?? ""), 10);
+  const rawWidth =
+    (payloadWidth && payloadWidth > 0 ? payloadWidth : null) ??
+    opts.terminalWidth ??
+    (Number.isFinite(envColumns) && envColumns > 0 ? envColumns : null) ??
+    process.stdout.columns ??
+    120;
   const width = Math.max(40, Math.floor(rawWidth));
 
   const metrics = extractContextMetrics(safePayload);

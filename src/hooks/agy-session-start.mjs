@@ -5,10 +5,14 @@
 // - Stdout: {}
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+// How long since the last write to transcript.jsonl (with no transcript_full.jsonl beside it) before the
+// binding uses the compact transcript instead of the full one.
+const COMPACT_ONLY_GRACE_MS = 2_000;
 
 function parseArg(flag) {
   const idx = process.argv.indexOf(flag);
@@ -80,7 +84,16 @@ function extractString(obj, keys) {
 export function resolveFullTranscriptPath(rawTranscriptPath, appDataDir, sessionId) {
   if (rawTranscriptPath) {
     if (basename(rawTranscriptPath) === "transcript.jsonl") {
-      return join(dirname(rawTranscriptPath), "transcript_full.jsonl");
+      // agy writes transcript_full.jsonl and transcript.jsonl together, often only after SessionStart fired,
+      // so keep pointing at the full file unless the compact one was last written a while ago with no full file (a layout
+      // without the full transcript), in which case the binding must not name a file that never appears.
+      const full = join(dirname(rawTranscriptPath), "transcript_full.jsonl");
+      if (!existsSync(full)) {
+        try {
+          if (Date.now() - statSync(rawTranscriptPath).mtimeMs > COMPACT_ONLY_GRACE_MS) return rawTranscriptPath;
+        } catch {}
+      }
+      return full;
     }
     return rawTranscriptPath;
   }

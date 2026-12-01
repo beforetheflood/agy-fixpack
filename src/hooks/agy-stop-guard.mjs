@@ -8,8 +8,10 @@
 // 1. Immediate JSON-EOF stdin reader (zero 1.5s hang on open pipes).
 // 2. Skips subagents (payload fields, env, or transcript head), `/goal` & `/swarm` prompts,
 //    non-`NO_TOOL_CALL` termination reasons, error exits, `continuationActive`, and synthetic `[AGY_FIXPACK_*` / `[AGY_NEXT_*` turns.
-// 3. Bounded retry cap (default max 3 per conversation in `<stateDir>/agy-fixpack/stop-state/`).
-// 4. No-progress stall guard (git status + diff SHA-256 fingerprint: if continuation produced zero change, allow stop).
+// 3. Bounded retry cap (default max 3 per user turn, state in `<stateDir>/agy-fixpack/stop-state/`); a new
+//    user prompt starts a fresh budget.
+// 4. No-progress stall guard (git status + diff + bounded untracked-file content SHA-256 fingerprint: if the
+//    continuation produced zero change, allow stop).
 // 5. Optional lightweight 3-strike failure-ledger guard reading `<stateDir>/agy-fixpack/tool-audit.jsonl`.
 
 import { execSync } from "node:child_process";
@@ -22,7 +24,14 @@ const SYNTHETIC_TURN_RE = /^\[AGY_(?:FIXPACK|NEXT)_[A-Z0-9_]+:/;
 const ORCHESTRATED_SLASH_RE = /^\/(?:goal|swarm)(?:\s|$)/i;
 const SUBAGENT_HEAD_RE = /parent_conversation_id|parentConversationId|subagent_reminder|You are a subagent|invoked as a subagent/i;
 const HEAD_BYTES = 8 * 1024;
-const TAIL_BYTES = 32 * 1024;
+// Progressive tail windows: a turn with large tool outputs can push its USER_INPUT far from the end.
+const TAIL_WINDOWS = [32 * 1024, 512 * 1024, 4 * 1024 * 1024];
+// Prefix of the continuation reason this guard returns; never count it as a new user turn.
+const CONTINUATION_PREFIX = "[agy-fixpack stop-test-gate";
+// Bounds for hashing untracked file contents into the progress fingerprint.
+const UNTRACKED_MAX_FILES = 200;
+const UNTRACKED_MAX_BYTES_PER_FILE = 64 * 1024;
+const UNTRACKED_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 const AUDIT_TAIL_BYTES = 16 * 1024;
 
 function parseArg(flag, fallback = "") {
@@ -102,28 +111,64 @@ function unwrapUserRequestText(raw) {
   return text;
 }
 
-function readLatestUserInputFromTranscript(transcriptPath) {
+function userTextFromEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const type = String(entry.type ?? entry.step_type ?? "").toUpperCase();
+  const nested = entry.userInput ?? entry.user_input;
+  const isUser = type === "USER_INPUT" || type === "CORTEX_STEP_TYPE_USER_INPUT" || (nested && typeof nested === "object");
+  if (!isUser) return null;
+  // Steps injected by agy itself (system / implicit sources) are not a new prompt typed by the user.
+  const source = typeof entry.source === "string" ? entry.source.toUpperCase() : "";
+  if (source && !/USER_EXPLICIT$/.test(source)) return null;
+  let raw = null;
+  if (nested && typeof nested === "object") {
+    raw = nested.userResponse ?? nested.user_response ?? nested.text ?? nested.query ?? null;
+  }
+  if (typeof raw !== "string") raw = typeof entry.content === "string" ? entry.content : typeof entry.text === "string" ? entry.text : null;
+  if (typeof raw !== "string") return null;
+  const text = unwrapUserRequestText(raw);
+  if (!text || text.startsWith(CONTINUATION_PREFIX)) return null;
+  return text;
+}
+
+/**
+ * Returns the latest genuine user prompt in the transcript with a stable identity:
+ * `{ text, key }` where `key` changes for every new user turn (even when the same text is repeated).
+ */
+export function readLatestUserTurnFromTranscript(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
   let fd;
   try {
     fd = openSync(transcriptPath, "r");
     const size = statSync(transcriptPath).size;
-    const windowBytes = Math.min(size, TAIL_BYTES);
-    if (windowBytes <= 0) return null;
-    const buf = Buffer.alloc(windowBytes);
-    const bytesRead = readSync(fd, buf, 0, windowBytes, size - windowBytes);
-    const lines = buf.subarray(0, bytesRead).toString("utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry?.type === "USER_INPUT" && typeof entry.content === "string") {
-          return unwrapUserRequestText(entry.content);
+    if (size <= 0) return null;
+    for (const win of TAIL_WINDOWS) {
+      const windowBytes = Math.min(size, win);
+      const buf = Buffer.alloc(windowBytes);
+      const bytesRead = readSync(fd, buf, 0, windowBytes, size - windowBytes);
+      const lines = buf.subarray(0, bytesRead).toString("utf8").split("\n");
+      // Line 0 may be cut by the window start unless the window covers the whole file.
+      const firstComplete = windowBytes < size ? 1 : 0;
+      for (let i = lines.length - 1; i >= firstComplete; i -= 1) {
+        const line = lines[i]?.trim();
+        if (!line) continue;
+        let entry;
+        try { entry = JSON.parse(line); } catch { continue; }
+        const text = userTextFromEntry(entry);
+        if (text === null) continue;
+        const stepIndex = entry.step_index ?? entry.stepIndex ?? null;
+        const createdAt = entry.created_at ?? entry.createdAt ?? null;
+        // Without a step index or timestamp fall back to the byte offset of the line from the file start,
+        // which also differs between two prompts with the same text.
+        let anchor = `${stepIndex ?? ""}|${createdAt ?? ""}`;
+        if (stepIndex === null && createdAt === null) {
+          let tailLen = 0;
+          for (let j = lines.length - 1; j >= i; j -= 1) tailLen += Buffer.byteLength(lines[j], "utf8") + (j === lines.length - 1 ? 0 : 1);
+          anchor = `off:${size - tailLen}`;
         }
-      } catch {
-        // ignore partial/malformed line
+        return { text, key: createHash("sha256").update(`${anchor}\0${text}`).digest("hex").slice(0, 32) };
       }
+      if (windowBytes >= size) break;
     }
   } catch {
     return null;
@@ -161,10 +206,15 @@ export function isSubagentPayload(payload, transcriptPath = resolveTranscriptPat
   return transcriptIndicatesSubagent(transcriptPath);
 }
 
-function getLatestPromptText(payload, transcriptPath) {
+function getLatestUserTurn(payload, transcriptPath) {
+  const fromTranscript = readLatestUserTurnFromTranscript(transcriptPath);
   const fromPayload = unwrapUserRequestText(payload?.lastUserInput || payload?.last_user_input || "");
-  if (fromPayload) return fromPayload;
-  return readLatestUserInputFromTranscript(transcriptPath) ?? "";
+  const text = fromPayload || fromTranscript?.text || "";
+  let key = fromTranscript?.key ?? null;
+  if (!key && fromPayload && !fromPayload.startsWith(CONTINUATION_PREFIX)) {
+    key = createHash("sha256").update(`text\0${fromPayload}`).digest("hex").slice(0, 32);
+  }
+  return { text, key };
 }
 
 function computeGitDirtyAndFingerprint(cwd) {
@@ -205,11 +255,96 @@ function computeGitDirtyAndFingerprint(cwd) {
       .update(diff)
       .update("\0")
       .update(cachedDiff)
-      .digest("hex");
-    return { dirty: true, fingerprint: hash };
+      .update("\0");
+    hashUntrackedContents(cwd, hash);
+    return { dirty: true, fingerprint: hash.digest("hex") };
   } catch {
     return { dirty: false, fingerprint: null };
   }
+}
+
+/**
+ * Mixes the contents of untracked files into `hash` (status only lists their names, so editing a new
+ * file would otherwise look like no progress). Bounded by file count, bytes per file and total bytes;
+ * the size is always included, and the mtime only for files whose bytes are not fully hashed, so changes past
+ * the byte caps still alter the fingerprint while rewriting identical small content does not.
+ */
+export function hashUntrackedContents(cwd, hash) {
+  let listing = "";
+  try {
+    listing = execSync("git ls-files --others --exclude-standard -z", {
+      cwd,
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 4000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return hash;
+  }
+  const files = listing.split("\0").filter(Boolean).sort().slice(0, UNTRACKED_MAX_FILES);
+  let budget = UNTRACKED_MAX_TOTAL_BYTES;
+  const buf = Buffer.alloc(UNTRACKED_MAX_BYTES_PER_FILE);
+  for (const rel of files) {
+    hash.update(rel).update("\0");
+    let fd;
+    try {
+      const abs = join(cwd, rel);
+      const st = statSync(abs);
+      if (!st.isFile()) continue;
+      const want = Math.min(UNTRACKED_MAX_BYTES_PER_FILE, budget, st.size);
+      hash.update(want < st.size ? `${st.size}:${Math.floor(st.mtimeMs)}\0` : `${st.size}\0`);
+      if (want <= 0) continue;
+      fd = openSync(abs, "r");
+      const n = readSync(fd, buf, 0, want, 0);
+      hash.update(buf.subarray(0, n));
+      budget -= n;
+    } catch {
+      // unreadable / vanished file: its name is already hashed
+    } finally {
+      if (fd !== undefined) try { closeSync(fd); } catch {}
+    }
+  }
+  return hash;
+}
+
+/**
+ * Decodes verification command output for the message shown to the model. UTF-8 when valid; on Windows,
+ * console tools often emit the ANSI/OEM code page (e.g. CP936), so try the locale's legacy CJK encoding
+ * before falling back to lossy UTF-8.
+ */
+export function decodeCommandOutput(value, opts = {}) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {}
+  const platform = opts.platform ?? process.platform;
+  if (platform === "win32") {
+    for (const enc of legacyEncodingsForLocale(opts.locale)) {
+      try {
+        return new TextDecoder(enc, { fatal: true }).decode(buf);
+      } catch {}
+    }
+  }
+  return new TextDecoder("utf-8").decode(buf);
+}
+
+function legacyEncodingsForLocale(locale) {
+  let loc = locale;
+  if (!loc) {
+    try { loc = Intl.DateTimeFormat().resolvedOptions().locale; } catch { loc = ""; }
+  }
+  const l = String(loc || "").toLowerCase();
+  const order = [];
+  if (/^zh-(?:tw|hk|mo)|^zh-hant/.test(l)) order.push("big5");
+  else if (l.startsWith("zh")) order.push("gbk");
+  else if (l.startsWith("ja")) order.push("shift_jis");
+  else if (l.startsWith("ko")) order.push("euc-kr");
+  for (const enc of ["gbk", "shift_jis", "big5", "euc-kr"]) if (!order.includes(enc)) order.push(enc);
+  return order;
 }
 
 function resolvePluginDir(stateDir) {
@@ -234,18 +369,20 @@ function stopStateFilePath(stateDir, conversationId) {
 }
 
 function readStopState(stateDir, conversationId) {
-  if (!stateDir || !conversationId) return { retries: 0, lastFingerprint: null, updatedAt: 0 };
+  const empty = { retries: 0, lastFingerprint: null, turnKey: null, updatedAt: 0 };
+  if (!stateDir || !conversationId) return empty;
   const file = stopStateFilePath(stateDir, conversationId);
-  if (!existsSync(file)) return { retries: 0, lastFingerprint: null, updatedAt: 0 };
+  if (!existsSync(file)) return empty;
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8"));
     return {
       retries: typeof parsed.retries === "number" && Number.isFinite(parsed.retries) && parsed.retries >= 0 ? parsed.retries : 0,
       lastFingerprint: typeof parsed.lastFingerprint === "string" ? parsed.lastFingerprint : null,
+      turnKey: typeof parsed.turnKey === "string" ? parsed.turnKey : null,
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
     };
   } catch {
-    return { retries: 0, lastFingerprint: null, updatedAt: 0 };
+    return empty;
   }
 }
 
@@ -334,7 +471,8 @@ export function evaluateStopGate(payload, opts = {}) {
     return { decision: "allow" };
   }
 
-  const latestPrompt = getLatestPromptText(payload, transcriptPath);
+  const userTurn = getLatestUserTurn(payload, transcriptPath);
+  const latestPrompt = userTurn.text;
   if (latestPrompt) {
     if (SYNTHETIC_TURN_RE.test(latestPrompt)) {
       return { decision: "allow" };
@@ -374,7 +512,7 @@ export function evaluateStopGate(payload, opts = {}) {
 
   if (!dirty) {
     if (stateDir && conversationId) {
-      writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null });
+      writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null, turnKey: userTurn.key });
     }
     return { decision: "allow", reason: "workspace has no uncommitted changes" };
   }
@@ -387,9 +525,13 @@ export function evaluateStopGate(payload, opts = {}) {
     }
   }
 
-  const state = readStopState(stateDir, conversationId);
+  let state = readStopState(stateDir, conversationId);
+  // A new user prompt gets a fresh retry budget; without a turn identity the stored state is kept.
+  if (userTurn.key && state.turnKey !== userTurn.key) {
+    state = { retries: 0, lastFingerprint: null, turnKey: userTurn.key, updatedAt: 0 };
+  }
 
-  // Bounded retry cap per conversation
+  // Bounded retry cap per user turn
   if (stateDir && conversationId && state.retries >= maxRetries) {
     return { decision: "allow", reason: `released after ${state.retries}/${maxRetries} verification retries` };
   }
@@ -410,10 +552,11 @@ export function evaluateStopGate(payload, opts = {}) {
     if (opts.runVerify) {
       opts.runVerify(verifyCmd, cwd);
     } else {
-      execSync(verifyCmd, { cwd, windowsHide: true, encoding: "utf8", timeout: 50_000, stdio: ["ignore", "pipe", "pipe"] });
+      // Raw bytes: the output may not be UTF-8 (Windows console code pages); decoded below on failure.
+      execSync(verifyCmd, { cwd, windowsHide: true, timeout: 50_000, stdio: ["ignore", "pipe", "pipe"] });
     }
     if (stateDir && conversationId) {
-      writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null });
+      writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null, turnKey: state.turnKey });
     }
     return { decision: "allow", reason: `verification passed: ${verifyCmd}` };
   } catch (err) {
@@ -422,9 +565,12 @@ export function evaluateStopGate(payload, opts = {}) {
       writeStopState(stateDir, conversationId, {
         retries: nextRetries,
         lastFingerprint: fingerprint,
+        turnKey: state.turnKey,
       });
     }
-    const stderr = String(err?.stderr || err?.stdout || err?.message || "").slice(-1500);
+    const nonEmpty = (v) => (v !== undefined && v !== null && v.length > 0 ? v : null);
+    const output = nonEmpty(err?.stderr) ?? nonEmpty(err?.stdout);
+    const stderr = (output !== null ? decodeCommandOutput(output) : String(err?.message || "")).slice(-1500);
     return {
       decision: "continue",
       reason: `[agy-fixpack stop-test-gate (${nextRetries}/${maxRetries})] Verification command \`${verifyCmd}\` failed while workspace has uncommitted changes. Fix the failure before concluding:\n${stderr}`,
