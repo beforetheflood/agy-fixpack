@@ -12,6 +12,13 @@ import {
 import { tickAgyKeepaliveMonitor } from "../core/keepalive.ts";
 import { tickAgySafetyMonitor } from "../core/safety-monitor.ts";
 import {
+  DAEMON_PID_TAG,
+  daemonStopFilePath,
+  parseDaemonPidFile,
+  probeDaemonPid,
+  type DaemonPidVerdict,
+} from "../core/daemon-pid.ts";
+import {
   defaultAgyFixpackStateDir,
   initAgyFixpackState,
   unregisterAgyFixpackState,
@@ -52,6 +59,8 @@ export interface DaemonTickContext {
   logDirs?: readonly string[];
   scanCloudLogs?: boolean;
   resolveSession?: (pane: HerdrPane) => Promise<{ session: string; path: string } | null>;
+  /** Poll interval of the running daemon; keepalive uses it to tell a normally late tick from a sleep/wake gap. */
+  tickIntervalMs?: number;
 }
 
 function isSafetyMonitorEnabled(stateDir: string, pluginDir: string, store: AgyFixpackState): boolean {
@@ -140,25 +149,27 @@ export function parseDaemonArgs(argv: readonly string[]): DaemonCliOptions {
   };
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as { code?: string } | null)?.code;
-    return code === "EPERM";
-  }
+export interface DaemonLockOptions {
+  /** Identity probe for the pid found in an existing lock file (injectable for tests). */
+  probe?: (pid: number) => DaemonPidVerdict;
+  now?: () => number;
 }
 
-export function acquireDaemonLock(lockFile: string): { release: () => void } {
-  mkdirSync(dirname(lockFile), { recursive: true });
+/** A live pid whose identity cannot be read is treated as a starting daemon only while its lock file is this young. */
+const UNVERIFIED_LOCK_GRACE_MS = 60_000;
+/** A reclaim marker older than this was left behind by a crashed process. */
+const STALE_RECLAIM_MS = 10_000;
 
-  const tryCreate = (): boolean => {
+export function acquireDaemonLock(lockFile: string, options: DaemonLockOptions = {}): { release: () => void } {
+  mkdirSync(dirname(lockFile), { recursive: true });
+  const nowFn = options.now ?? Date.now;
+  const probe = options.probe ?? ((pid: number) => probeDaemonPid(pid, { pluginDir: dirname(lockFile) }));
+
+  const tryCreate = (file: string, content: string): boolean => {
     try {
-      const fd = openSync(lockFile, "wx");
+      const fd = openSync(file, "wx");
       try {
-        writeSync(fd, `${process.pid} agy-fixpack-daemon\n`);
+        writeSync(fd, content);
       } finally {
         closeSync(fd);
       }
@@ -169,37 +180,65 @@ export function acquireDaemonLock(lockFile: string): { release: () => void } {
       return false;
     }
   };
+  const lockContent = `${process.pid} ${DAEMON_PID_TAG}\n`;
 
-  if (!tryCreate()) {
-    let existingPid = 0;
+  /** Throws when the current lock holder must be respected; returns normally when the lock is stale. */
+  const assertLockIsStale = (): void => {
+    let raw = "";
     try {
-      const raw = readFileSync(lockFile, "utf8").trim();
-      existingPid = Number.parseInt(raw, 10);
+      raw = readFileSync(lockFile, "utf8");
     } catch {
-      existingPid = 0;
+      return; // vanished: stale by definition
     }
+    const { pid: existingPid } = parseDaemonPidFile(raw);
+    let lockAgeMs = Number.POSITIVE_INFINITY;
+    try {
+      lockAgeMs = nowFn() - statSync(lockFile).mtimeMs;
+    } catch {}
 
-    if (existingPid > 1 && existingPid !== process.pid && isPidAlive(existingPid)) {
+    if (existingPid <= 0) {
+      if (lockAgeMs < 2_000) throw new Error(`Lockfile ${lockFile} is currently being initialized by another process.`);
+      return;
+    }
+    if (existingPid === process.pid) return;
+    const verdict = probe(existingPid);
+    if (verdict === "daemon") {
       throw new Error(`Another agy-fixpack daemon is already running (pid=${existingPid}, lock=${lockFile}).`);
     }
+    if (verdict === "unknown" && lockAgeMs < UNVERIFIED_LOCK_GRACE_MS) {
+      throw new Error(`Another agy-fixpack daemon may be starting (pid=${existingPid}, lock=${lockFile}).`);
+    }
+    // "dead", "other" (recycled pid) or an old unverifiable lock: stale.
+  };
 
-    let stale = true;
-    if (!Number.isFinite(existingPid) || existingPid <= 0) {
+  if (!tryCreate(lockFile, lockContent)) {
+    assertLockIsStale();
+    // Reclaim under a separate marker so two daemons that both saw the same stale lock cannot delete each other's
+    // fresh lock (check-then-delete race): only the marker holder may replace it, after re-checking staleness.
+    const reclaimFile = `${lockFile}.reclaim`;
+    if (!tryCreate(reclaimFile, lockContent)) {
+      let reclaimAgeMs = 0;
       try {
-        const ageMs = Date.now() - statSync(lockFile).mtimeMs;
-        if (ageMs < 2_000) stale = false;
-      } catch {
-        stale = true;
+        reclaimAgeMs = nowFn() - statSync(reclaimFile).mtimeMs;
+      } catch {}
+      if (reclaimAgeMs < STALE_RECLAIM_MS) {
+        throw new Error(`Another process is reclaiming the agy-fixpack daemon lock (${lockFile}).`);
+      }
+      try { rmSync(reclaimFile, { force: true }); } catch {}
+      if (!tryCreate(reclaimFile, lockContent)) {
+        throw new Error(`Another process is reclaiming the agy-fixpack daemon lock (${lockFile}).`);
       }
     }
-    if (!stale) {
-      throw new Error(`Lockfile ${lockFile} is currently being initialized by another process.`);
-    }
     try {
-      rmSync(lockFile, { force: true });
-    } catch {}
-    if (!tryCreate()) {
-      throw new Error(`Failed to acquire agy-fixpack daemon lockfile at ${lockFile}.`);
+      assertLockIsStale();
+      try {
+        rmSync(lockFile, { force: true });
+      } catch {}
+      if (!tryCreate(lockFile, lockContent)) {
+        throw new Error(`Failed to acquire agy-fixpack daemon lockfile at ${lockFile}.`);
+      }
+    } finally {
+      try { rmSync(reclaimFile, { force: true }); } catch {}
     }
   }
 
@@ -278,21 +317,24 @@ export async function runDaemonTick(ctx: DaemonTickContext): Promise<DaemonTickS
     }
   };
 
+  // Same wiring for threshold compaction and Idle-to-Compact (both need resolveSession to confirm the /clear rotation).
+  const compactionDeps = {
+    store,
+    bridge,
+    now: nowFn,
+    sendLine: (paneId: string, line: string) => bridge.sendPrompt(paneId, line),
+    sendCommand: (paneId: string, cmd: string) => bridge.sendCommand(paneId, cmd),
+    getPaneStatus,
+    resolveSession: async (pane: HerdrPane): Promise<string | null> => {
+      if (ctx.resolveSession) {
+        return (await ctx.resolveSession(pane).catch(() => null))?.session ?? null;
+      }
+      return resolveAgyStoreFromHook(pane, { stateDir })?.session ?? null;
+    },
+  };
+
   if (agyPanes.length > 0) {
-    await tickAgyCompactionMonitor(agyPanes, {
-      store,
-      bridge,
-      now: nowFn,
-      sendLine: (paneId, line) => bridge.sendPrompt(paneId, line),
-      sendCommand: (paneId, cmd) => bridge.sendCommand(paneId, cmd),
-      getPaneStatus,
-      resolveSession: async (pane) => {
-        if (ctx.resolveSession) {
-          return (await ctx.resolveSession(pane).catch(() => null))?.session ?? null;
-        }
-        return resolveAgyStoreFromHook(pane, { stateDir })?.session ?? null;
-      },
-    });
+    await tickAgyCompactionMonitor(agyPanes, compactionDeps);
   }
 
   const warmedPanes =
@@ -302,19 +344,9 @@ export async function runDaemonTick(ctx: DaemonTickContext): Promise<DaemonTickS
           bridge,
           now: nowFn,
           random: ctx.random,
+          tickIntervalMs: ctx.tickIntervalMs,
           sendPing: (paneId, text) => bridge.sendPrompt(paneId, text),
-          idleCompact: (pane) =>
-            executeCompactionForPane(pane, {
-              manual: false,
-              deps: {
-                store,
-                bridge,
-                now: nowFn,
-                sendLine: (paneId, line) => bridge.sendPrompt(paneId, line),
-                sendCommand: (paneId, cmd) => bridge.sendCommand(paneId, cmd),
-                getPaneStatus,
-              },
-            }),
+          idleCompact: (pane) => executeCompactionForPane(pane, { manual: false, deps: compactionDeps }),
         })
       : [];
 
@@ -448,8 +480,12 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
         bridge,
         stateDir: opts.stateDir,
         logDirs: opts.logDirs,
+        tickIntervalMs: opts.intervalMs,
       });
       logSummary(summary);
+      // A compaction started by this tick runs in the background; exiting now could leave the pane cleared
+      // without its handoff bootstrap.
+      await store.drainInFlightCompactions();
       return summary.ok ? 0 : 1;
     } finally {
       store.save(true);
@@ -471,6 +507,7 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
             bridge,
             stateDir: opts.stateDir,
             logDirs: opts.logDirs,
+            tickIntervalMs: opts.intervalMs,
           });
           logSummary(summary);
           store.recordDaemonHeartbeat(opts.intervalMs);
@@ -490,11 +527,38 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
     };
 
     const timer = setInterval(executeTick, opts.intervalMs);
+    const stopFile = daemonStopFilePath(store.pluginDir);
+    const stopRequested = (): boolean => {
+      try {
+        if (!existsSync(stopFile)) return false;
+        const { pid } = parseDaemonPidFile(readFileSync(stopFile, "utf8"));
+        // Only honour a request addressed to this process (or an unaddressed one); a leftover for an older pid is
+        // removed so it can never stop a later daemon.
+        if (pid > 0 && pid !== process.pid) {
+          rmSync(stopFile, { force: true });
+          return false;
+        }
+        rmSync(stopFile, { force: true });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // Remove a stale request left over from a previous daemon before polling starts.
+    try {
+      if (existsSync(stopFile) && parseDaemonPidFile(readFileSync(stopFile, "utf8")).pid !== process.pid) {
+        rmSync(stopFile, { force: true });
+      }
+    } catch {}
+    const stopPoller = setInterval(() => {
+      if (stopRequested()) shutdown("stop request");
+    }, 1_000);
 
     const shutdown = (signal: string): void => {
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
+      clearInterval(stopPoller);
       try {
         store.clearDaemonHeartbeat();
         store.save(true);
@@ -509,6 +573,7 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
         );
       }
       const finalize = (): void => {
+        store.clearDaemonHeartbeat();
         store.save(true);
         unregisterAgyFixpackState(opts.stateDir, store);
         lock.release();
@@ -516,11 +581,14 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
         process.off("SIGTERM", onSigTerm);
         resolveExit(0);
       };
-      if (inFlight) {
-        void inFlight.finally(finalize);
-      } else {
+      // Let the current tick and any compaction it started (summary -> /clear -> bootstrap) finish first.
+      void (async () => {
+        try {
+          if (inFlight) await inFlight;
+          await store.drainInFlightCompactions();
+        } catch {}
         finalize();
-      }
+      })();
     };
 
     const onSigInt = (): void => shutdown("SIGINT");

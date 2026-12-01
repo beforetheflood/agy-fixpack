@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { HerdrPane, SafetyAlert } from "../shared/types.ts";
 import { parseAgyTranscriptSteps, readBoundedTail } from "./compaction/extractor.ts";
-import { getAgyFixpackState, type AgyFixpackState } from "./state.ts";
+import { getAgyFixpackState, MAX_PERSISTED_SAFETY_LOG_OFFSETS, type AgyFixpackState } from "./state.ts";
 
 const RATE_LIMIT_RE = /(?:HTTP\s*429|RESOURCE_EXHAUSTED|rate[\s_-]?limit|quota exceeded)/i;
 const RATE_LIMIT_WINDOW_MS = 180_000;
@@ -24,6 +24,10 @@ const DEFAULT_SIR_CRITICAL_THRESHOLD = 4_200;
 const SEVERE_RISK_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_SEVERE_RISK_BURST_THRESHOLD = 3;
 const CLOUD_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+/** A `triggered=true` monitor verdict older than this is history, not something to alert on now. */
+const SIR_TRIGGER_RECENT_MS = 15 * 60 * 1000;
+/** At most one rate-limit alert per pane in this window (each new 429 would otherwise flush the alert list). */
+const RATE_LIMIT_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_INITIAL_LOG_READ_BYTES = 2 * 1024 * 1024;
 const MAX_INCREMENTAL_READ_BYTES = 2 * 1024 * 1024;
 
@@ -121,8 +125,13 @@ function defaultAntigravityLogDirs(): string[] {
   return dirs;
 }
 
-function collectDedupedSafetyLogFiles(logDirs: readonly string[]): string[] {
-  const candidates: Array<{ rawPath: string; canonical: string; name: string; dev: number; ino: number }> = [];
+interface SafetyLogFile {
+  path: string;
+  mtimeMs: number;
+}
+
+function collectDedupedSafetyLogFiles(logDirs: readonly string[]): SafetyLogFile[] {
+  const candidates: Array<{ rawPath: string; canonical: string; name: string; dev: number; ino: number; mtimeMs: number }> = [];
   const seenCanonical = new Set<string>();
   const seenInodes = new Set<string>();
 
@@ -146,7 +155,7 @@ function collectDedupedSafetyLogFiles(logDirs: readonly string[]): string[] {
         if (inodeKey && seenInodes.has(inodeKey)) continue;
         seenCanonical.add(canonical);
         if (inodeKey) seenInodes.add(inodeKey);
-        candidates.push({ rawPath: fullPath, canonical, name, dev: st.dev, ino: st.ino });
+        candidates.push({ rawPath: fullPath, canonical, name, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs });
       } catch {
         continue;
       }
@@ -154,10 +163,14 @@ function collectDedupedSafetyLogFiles(logDirs: readonly string[]): string[] {
   }
 
   const hasTimestampedCliLogs = candidates.some((c) => CLI_TIMESTAMPED_LOG_RE.test(c.name));
+  // Only the newest logs are tracked (the persisted offset table holds a bounded number of files); agy writes one
+  // cli-<timestamp>.log per run, so old runs pile up and must not crowd out today's log.
   return candidates
     .filter((c) => !(hasTimestampedCliLogs && c.name.toLowerCase() === "cli.log"))
-    .map((c) => c.canonical)
-    .sort();
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+    .slice(0, MAX_PERSISTED_SAFETY_LOG_OFFSETS)
+    .map((c) => ({ path: c.canonical, mtimeMs: c.mtimeMs }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 function readLogDeltaBytes(
@@ -194,15 +207,28 @@ function readLogDeltaBytes(
   try {
     const buf = Buffer.alloc(toRead);
     const bytesRead = readSync(fd, buf, 0, toRead, startOffset);
-    let text = buf.subarray(0, bytesRead).toString("utf8");
+    let chunk = buf.subarray(0, bytesRead);
+    let consumed = bytesRead;
+    // Only consume complete lines: a `Monitor … FINISHED` line cut by a concurrent write or by the read limit is
+    // picked up whole on the next scan instead of being split and lost. A single line longer than the read limit
+    // is consumed anyway so the offset can never stall.
+    const lastNl = chunk.lastIndexOf(0x0a);
+    if (lastNl >= 0) {
+      consumed = lastNl + 1;
+      chunk = chunk.subarray(0, consumed);
+    } else if (bytesRead < MAX_INCREMENTAL_READ_BYTES) {
+      consumed = 0;
+      chunk = chunk.subarray(0, 0);
+    }
     if (!sameFile && startOffset > 0) {
-      const nl = text.indexOf("\n");
-      if (nl >= 0) text = text.slice(nl + 1);
+      // Initial read starting mid-file: drop the partial first line.
+      const firstNl = chunk.indexOf(0x0a);
+      chunk = firstNl >= 0 ? chunk.subarray(firstNl + 1) : chunk.subarray(0, 0);
     }
     return {
-      text,
-      nextOffset: startOffset + bytesRead,
-      bytesRead,
+      text: chunk.toString("utf8"),
+      nextOffset: startOffset + consumed,
+      bytesRead: consumed,
       dev: st.dev,
       ino: st.ino,
     };
@@ -240,8 +266,18 @@ export function scanAntigravitySafetyLogs(
   let latestSevereSnippet = "";
   let latestSevereFile = "";
 
-  for (const filePath of files) {
+  for (const { path: filePath, mtimeMs } of files) {
     const prev = store.safetyLogOffsets.get(filePath);
+    if (!prev && nowMs - mtimeMs > SIR_WINDOW_MS) {
+      // Untouched for longer than the widest alert window: nothing in it can count, so start tracking at EOF
+      // instead of re-reading old history.
+      try {
+        const st = statSync(filePath);
+        store.safetyLogOffsets.set(filePath, { offset: st.size, dev: st.dev, ino: st.ino, updatedAtMs: nowMs, mtimeMs });
+        store.markDirty();
+      } catch {}
+      continue;
+    }
     const delta = readLogDeltaBytes(filePath, prev?.offset, prev?.ino);
     if (!delta) continue;
     filesScanned += 1;
@@ -253,6 +289,7 @@ export function scanAntigravitySafetyLogs(
         dev: delta.dev,
         ino: delta.ino,
         updatedAtMs: nowMs,
+        mtimeMs,
       });
       store.markDirty();
 
@@ -273,7 +310,7 @@ export function scanAntigravitySafetyLogs(
             cloud.sirFlashLiteTimestamps.push(ts);
             newSirMatches += 1;
           }
-          if (triggered) {
+          if (triggered && nowMs - ts <= SIR_TRIGGER_RECENT_MS) {
             newSirTriggered += 1;
             latestSirTriggerReason = redactLogSecrets(fin[3] ?? line).slice(0, 220);
           }
@@ -290,6 +327,7 @@ export function scanAntigravitySafetyLogs(
         dev: delta.dev,
         ino: delta.ino,
         updatedAtMs: nowMs,
+        mtimeMs,
       });
     }
   }
@@ -401,7 +439,12 @@ export function tickAgySafetyMonitor(
         if (step.stepIndex <= lastSeenStep) continue;
         const errorSignal = step.error ?? (step.type === "SYSTEM_MESSAGE" ? step.content : null);
         if (errorSignal && RATE_LIMIT_RE.test(errorSignal)) {
-          timestamps.push(nowMs);
+          // Use the step's own time. On the first look at a session the tail holds history: an untimestamped
+          // error there cannot be placed in the 3-minute window and is ignored rather than counted as "now".
+          const parsed = step.createdAt ? Date.parse(step.createdAt) : Number.NaN;
+          const ts = Number.isFinite(parsed) ? Math.min(parsed, nowMs) : sameSession ? nowMs : null;
+          if (ts === null || nowMs - ts > RATE_LIMIT_WINDOW_MS) continue;
+          timestamps.push(ts);
           newRateLimits += 1;
         }
       }
@@ -409,7 +452,14 @@ export function tickAgySafetyMonitor(
       continue;
     }
 
-    if (newRateLimits > 0 && timestamps.length >= 3) {
+    const lastRateLimitAlertAtMs = sameSession ? prev.lastRateLimitAlertAtMs ?? null : null;
+    let rateLimitAlertAtMs = lastRateLimitAlertAtMs;
+    if (
+      newRateLimits > 0 &&
+      timestamps.length >= 3 &&
+      (lastRateLimitAlertAtMs === null || nowMs - lastRateLimitAlertAtMs >= RATE_LIMIT_ALERT_COOLDOWN_MS)
+    ) {
+      rateLimitAlertAtMs = nowMs;
       const alert: SafetyAlert = {
         id: `429-${pane.pane_id}-${nowMs}`,
         paneId: pane.pane_id,
@@ -445,6 +495,7 @@ export function tickAgySafetyMonitor(
       tokens: currentTokens,
       rateLimitTimestamps: timestamps.slice(-20),
       lastSeenStepIndex: maxStepIndex,
+      lastRateLimitAlertAtMs: rateLimitAlertAtMs,
     });
   }
 

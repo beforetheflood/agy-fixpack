@@ -22,24 +22,35 @@ export interface KeepaliveDeps {
   random?: () => number;
   /** Idle-to-Compact hook; the daemon wires this to executeCompactionForPane. */
   idleCompact?: (pane: HerdrPane) => Promise<unknown>;
+  /** Daemon poll interval; a ping due longer ago than this allows means the daemon was asleep or stopped. */
+  tickIntervalMs?: number;
 }
 
 /** Grace window during which a `working` status is attributed to our own keepalive heartbeat reply. */
 const PING_ACK_GRACE_MS = 45_000;
-/** Maximum age of `lastPlannerCreatedAtMs` to use as the strict first-ping idle anchor (30 min). */
-const FRESH_ANCHOR_MAX_AGE_MS = 30 * 60 * 1000;
 /** Minimum cache survival ratio to count a keepalive ping as a cache hit. */
 const PING_HIT_THRESHOLD = 0.5;
+/** Default daemon poll interval (see `agy-fixpack daemon --interval-ms`). */
+const DEFAULT_TICK_INTERVAL_MS = 15_000;
+/** Minimum lateness tolerated before a due ping is assumed to hit an already expired cache. */
+const MIN_LATE_PING_TOLERANCE_MS = 30_000;
 
+// Claude is tested first: a gateway id like "neon/claude-sonnet-4" carries a Gemini codename as its provider prefix.
 const GEMINI4_MODEL_RE = /gemini[-_\s]?4(?:$|[^0-9])|(?:^|[\s_\-/])(?:hydrogen|helium|lithium|neon|argon)(?:$|[\s_()\-/])/i;
 const CLAUDE_MODEL_RE = /claude|sonnet|opus|haiku/i;
 
 export function classifyKeepaliveModelFamily(model: string | null | undefined): KeepaliveModelFamily {
   if (!model || !model.trim()) return "unknown";
   const normalized = model.trim();
-  if (GEMINI4_MODEL_RE.test(normalized)) return "gemini-4";
   if (CLAUDE_MODEL_RE.test(normalized)) return "claude";
+  if (GEMINI4_MODEL_RE.test(normalized)) return "gemini-4";
   return "unsupported";
+}
+
+/** How late a due ping may run before the prompt cache is presumed cold (sleep/wake, daemon restart). */
+export function latePingToleranceMs(tickIntervalMs: number | undefined): number {
+  const tick = typeof tickIntervalMs === "number" && Number.isFinite(tickIntervalMs) && tickIntervalMs > 0 ? tickIntervalMs : DEFAULT_TICK_INTERVAL_MS;
+  return Math.max(MIN_LATE_PING_TOLERANCE_MS, 2 * tick);
 }
 
 export function estimateKeepalivePingCostTokens(
@@ -185,6 +196,47 @@ export async function warmPaneOnce(
   return { ok: true, tag };
 }
 
+/** F3 Idle-to-Compact: the user stayed away through the whole keepalive stretch plus one more interval. */
+async function maybeIdleCompact(
+  pane: HerdrPane,
+  rt: AgyFixpackPaneRuntime,
+  config: AgyFixpackConfig,
+  modelFamily: KeepaliveModelFamily,
+  usedTokens: number,
+  now: number,
+  store: AgyFixpackState,
+  deps: KeepaliveDeps,
+): Promise<void> {
+  const lastInterval = (rt.keepalive.currentIntervalSec ?? resolveKeepaliveIntervalSec(config, modelFamily, rt.keepalive.downgradedTo120s, 0) ?? 0) * 1000;
+  const cooldownOk = rt.lastCompactedAtMs === null || now - rt.lastCompactedAtMs >= config.compactCooldownMs;
+  if (
+    !config.keepalive.compactOnMaxPings ||
+    !deps.idleCompact ||
+    rt.compacting ||
+    !cooldownOk ||
+    (rt.keepalive.idleCompactRequestedAtMs ?? null) !== null ||
+    usedTokens <= config.rawUserTailTokens ||
+    rt.keepalive.lastPingAtMs === null ||
+    lastInterval <= 0 ||
+    now - rt.keepalive.lastPingAtMs < lastInterval
+  ) {
+    return;
+  }
+  rt.keepalive.idleCompactRequestedAtMs = now;
+  store.markDirty();
+  let result: unknown = null;
+  try {
+    result = await deps.idleCompact(pane);
+  } catch {
+    // compaction failures are reported by the controller; never break the keepalive loop
+  }
+  // A deferred or refused attempt (unsent draft, pane busy, summarizer down) must not lock Idle-to-Compact for the
+  // rest of the stretch; the controller's own failure backoff keeps retries from spending tokens every tick.
+  if (result && typeof result === "object" && (result as { ok?: unknown }).ok === false) {
+    rt.keepalive.idleCompactRequestedAtMs = null;
+  }
+}
+
 export async function tickAgyKeepaliveMonitor(
   panes: readonly HerdrPane[],
   deps: KeepaliveDeps = {},
@@ -221,11 +273,20 @@ export async function tickAgyKeepaliveMonitor(
       continue;
     }
 
-    if (rt.keepalive.pendingPingAtMs !== null && now - rt.keepalive.pendingPingAtMs >= 1000) {
-      rt.keepalive.pendingPingAtMs = null;
-    }
-
     const telemetry = rt.telemetry;
+
+    // Keep attributing a later `working` to our own ping until its turn shows up in the transcript (or the grace
+    // window ends): agy may start the reply well after `hc send` returned, and a tick landing in between must not
+    // turn the ping's own turn into "user activity" that resets the idle stretch and its ping budget.
+    if (rt.keepalive.pendingPingAtMs !== null) {
+      const pingTurnObserved =
+        telemetry !== null &&
+        rt.keepalive.lastPingStepIndex !== null &&
+        telemetry.lastStepIndex > rt.keepalive.lastPingStepIndex;
+      if (pingTurnObserved || now - rt.keepalive.pendingPingAtMs >= PING_ACK_GRACE_MS) {
+        rt.keepalive.pendingPingAtMs = null;
+      }
+    }
     const modelFamily = classifyKeepaliveModelFamily(telemetry?.model);
 
     if (telemetry !== null) {
@@ -287,22 +348,29 @@ export async function tickAgyKeepaliveMonitor(
       continue;
     }
 
-    if (modelFamily === "unsupported") {
-      // Keepalive only targets models whose prompt-cache economics were measured (Gemini 4, Claude).
+    if (modelFamily === "unsupported" || modelFamily === "unknown") {
+      // Keepalive only targets models whose prompt-cache economics were measured (Gemini 4, Claude); with no
+      // model in the transcript yet there is nothing to prove a ping would pay off.
       rt.keepalive.inactiveReason = "model";
       rt.keepalive.nextPingAtMs = null;
       rt.keepalive.currentIntervalSec = null;
       continue;
     }
 
+    const usedTokens = telemetry?.usedTokens ?? 0;
+
     if (rt.keepalive.abortedByCold120s) {
       rt.keepalive.inactiveReason = "cold";
       rt.keepalive.nextPingAtMs = null;
+      // The idle stretch ended cold, so Idle-to-Compact may still shrink the context before the user returns, but
+      // only with an external summarizer: an in-session summary would itself pay the cold prefill.
+      if (config.summarizer.backend !== "in-session-cached") {
+        await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps);
+      }
       rt.keepalive.currentIntervalSec = null;
       continue;
     }
 
-    const usedTokens = telemetry?.usedTokens ?? 0;
     if (usedTokens < config.keepalive.minTokensRoi) {
       rt.keepalive.inactiveReason = "min-tokens";
       rt.keepalive.nextPingAtMs = null;
@@ -312,28 +380,7 @@ export async function tickAgyKeepaliveMonitor(
     if (rt.keepalive.pingsInCurrentIdle >= config.keepalive.maxPingsPerIdle) {
       rt.keepalive.inactiveReason = "max-pings";
       rt.keepalive.nextPingAtMs = null;
-      // F3 Idle-to-Compact: the user stayed away through every allowed ping plus one more interval.
-      const lastInterval = (rt.keepalive.currentIntervalSec ?? resolveKeepaliveIntervalSec(config, modelFamily, rt.keepalive.downgradedTo120s, 0) ?? 0) * 1000;
-      const cooldownOk = rt.lastCompactedAtMs === null || now - rt.lastCompactedAtMs >= config.compactCooldownMs;
-      if (
-        config.keepalive.compactOnMaxPings &&
-        deps.idleCompact &&
-        !rt.compacting &&
-        cooldownOk &&
-        (rt.keepalive.idleCompactRequestedAtMs ?? null) === null &&
-        usedTokens > config.rawUserTailTokens &&
-        rt.keepalive.lastPingAtMs !== null &&
-        lastInterval > 0 &&
-        now - rt.keepalive.lastPingAtMs >= lastInterval
-      ) {
-        rt.keepalive.idleCompactRequestedAtMs = now;
-        store.markDirty();
-        try {
-          await deps.idleCompact(pane);
-        } catch {
-          // compaction failures are reported by the controller; never break the keepalive loop
-        }
-      }
+      await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps);
       continue;
     }
 
@@ -351,12 +398,10 @@ export async function tickAgyKeepaliveMonitor(
     rt.keepalive.currentIntervalSec = intervalSec;
 
     if (rt.keepalive.idleSinceMs === null) {
+      // Anchor the idle stretch to the last model turn whenever it is known, however old: an old anchor makes the
+      // first ping overdue, and the lateness check below then refuses to ping an already expired cache.
       const plannerAt = telemetry?.lastPlannerCreatedAtMs ?? null;
-      if (plannerAt !== null && plannerAt <= now && now - plannerAt <= FRESH_ANCHOR_MAX_AGE_MS) {
-        rt.keepalive.idleSinceMs = plannerAt;
-      } else {
-        rt.keepalive.idleSinceMs = now;
-      }
+      rt.keepalive.idleSinceMs = plannerAt !== null && plannerAt <= now ? plannerAt : now;
     }
 
     if (rt.keepalive.nextPingAtMs === null) {
@@ -371,6 +416,18 @@ export async function tickAgyKeepaliveMonitor(
         config.keepalive.jitterSec,
         random,
       );
+    }
+
+    if (now >= rt.keepalive.nextPingAtMs && now - rt.keepalive.nextPingAtMs > latePingToleranceMs(deps.tickIntervalMs)) {
+      // The ping is overdue by far more than a normal tick delay (machine slept, daemon was stopped, or the last
+      // turn is simply too old): the prompt cache has most likely expired, and a ping now would pay a full prefill
+      // to warm a cache nobody may come back to. Give up for this idle stretch; the next user turn resets it.
+      rt.keepalive.abortedByCold120s = true;
+      rt.keepalive.inactiveReason = "cold";
+      rt.keepalive.nextPingAtMs = null;
+      rt.keepalive.currentIntervalSec = null;
+      store.markDirty();
+      continue;
     }
 
     if (now >= rt.keepalive.nextPingAtMs) {

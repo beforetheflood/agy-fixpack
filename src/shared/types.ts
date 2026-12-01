@@ -224,10 +224,19 @@ export interface AgyFixpackPaneRuntime {
     readyAt: number | null;
     computedAtTokens: number | null;
     error: string | null;
+    /** When the last precompute attempt failed (summarizer error or fallback placeholder); drives retry backoff. */
+    failedAtMs?: number | null;
   };
   keepalive: KeepalivePaneState;
   compacting: boolean;
   lastCompactedAtMs: number | null;
+  /** When the last automatic compaction attempt failed after doing real work; drives retry backoff. */
+  lastCompactFailureAtMs?: number | null;
+  /**
+   * Sessions this pane already rotated away from via `/clear`. A stale binding (SessionStart only fires with the
+   * next prompt) or a restart must never re-attach one of these capped transcripts.
+   */
+  compactedSessionIds: string[];
   lastError: string | null;
 }
 

@@ -21,6 +21,48 @@ export interface SafetyLogOffsetState {
   dev: number;
   ino: number;
   updatedAtMs: number;
+  /** Log file mtime when last scanned; newer logs win when the persisted offset table is trimmed. */
+  mtimeMs?: number;
+}
+
+/** Maximum number of log offsets persisted in state.json. */
+export const MAX_PERSISTED_SAFETY_LOG_OFFSETS = 64;
+/** Maximum number of compacted session ids remembered per pane. */
+const MAX_COMPACTED_SESSION_IDS = 32;
+
+interface PersistedCloudSafetyState {
+  /** Per-minute buckets `[minuteStartMs, count]` so a 5 h window of thousands of events stays small on disk. */
+  sirFlashLiteBuckets?: Array<[number, number]>;
+  severeInternalRisksTimestamps?: number[];
+  lastSirAlertAtMs?: number | null;
+  lastSevereRiskAlertAtMs?: number | null;
+  lastSirTriggerAlertAtMs?: number | null;
+}
+
+function toMinuteBuckets(timestamps: readonly number[]): Array<[number, number]> {
+  const buckets = new Map<number, number>();
+  for (const ts of timestamps) {
+    if (!Number.isFinite(ts)) continue;
+    const minute = Math.floor(ts / 60_000) * 60_000;
+    buckets.set(minute, (buckets.get(minute) ?? 0) + 1);
+  }
+  return [...buckets.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+function fromMinuteBuckets(raw: unknown, max: number): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  for (const entry of raw) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [minute, count] = entry as [unknown, unknown];
+    if (typeof minute !== "number" || !Number.isFinite(minute) || typeof count !== "number" || !Number.isFinite(count)) continue;
+    for (let i = 0; i < Math.min(Math.floor(count), max); i += 1) out.push(minute);
+  }
+  return out.slice(-max);
+}
+
+function finiteOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
 export interface CloudSafetyState {
@@ -37,6 +79,7 @@ interface PersistedState {
   config?: Partial<AgyFixpackConfig>;
   safetyLogOffsets?: Record<string, SafetyLogOffsetState>;
   alerts?: Record<string, SafetyAlert[]>;
+  cloudSafety?: PersistedCloudSafetyState;
   panes: Record<
     string,
     {
@@ -54,7 +97,9 @@ interface PersistedState {
       keepaliveLastPingStepIndex?: number | null;
       keepalivePrevPromptTokensBeforePing?: number | null;
       keepaliveLastNonKeepaliveStepIndex?: number | null;
+      keepaliveIdleCompactRequestedAtMs?: number | null;
       lastCompactedAtMs: number | null;
+      compactedSessionIds?: string[];
       /** Read-only status view consumed by the statusLine hook (never read back by the daemon). */
       sessionId?: string | null;
       cwd?: string | null;
@@ -88,6 +133,7 @@ export interface SafetyPaneSample {
   tokens: number;
   rateLimitTimestamps: number[];
   lastSeenStepIndex: number;
+  lastRateLimitAlertAtMs?: number | null;
 }
 
 export function defaultAgyFixpackStateDir(home: string = homedir()): string {
@@ -304,6 +350,8 @@ export class AgyFixpackState {
   private alerts = new Map<string, SafetyAlert[]>();
   /** Per-instance in-flight precompute promises (avoids module-global cross-server leakage). */
   readonly inFlightPrecomputes = new Map<string, Promise<PrecomputedHandoff | null>>();
+  /** Running compactions (summary -> /clear -> bootstrap); shutdown and `--once` wait for these. */
+  readonly inFlightCompactions = new Set<Promise<unknown>>();
   /** Per-instance safety monitor samples (evicted with closed panes). */
   readonly safetySamples = new Map<string, SafetyPaneSample>();
   /** Incremental byte offsets for Antigravity cli-*.log / language_server.log safety scans. */
@@ -387,9 +435,20 @@ export class AgyFixpackState {
                 dev: typeof entry.dev === "number" ? entry.dev : 0,
                 ino: typeof entry.ino === "number" ? entry.ino : 0,
                 updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
+                ...(typeof entry.mtimeMs === "number" ? { mtimeMs: entry.mtimeMs } : {}),
               });
             }
           }
+        }
+        if (parsed.cloudSafety && typeof parsed.cloudSafety === "object") {
+          const cs = parsed.cloudSafety;
+          this.cloudSafetyState.sirFlashLiteTimestamps = fromMinuteBuckets(cs.sirFlashLiteBuckets, 6_000);
+          this.cloudSafetyState.severeInternalRisksTimestamps = Array.isArray(cs.severeInternalRisksTimestamps)
+            ? cs.severeInternalRisksTimestamps.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).slice(-200)
+            : [];
+          this.cloudSafetyState.lastSirAlertAtMs = finiteOrNull(cs.lastSirAlertAtMs);
+          this.cloudSafetyState.lastSevereRiskAlertAtMs = finiteOrNull(cs.lastSevereRiskAlertAtMs);
+          this.cloudSafetyState.lastSirTriggerAlertAtMs = finiteOrNull(cs.lastSirTriggerAlertAtMs);
         }
         if (parsed.alerts && typeof parsed.alerts === "object") {
           for (const [paneId, list] of Object.entries(parsed.alerts)) {
@@ -425,11 +484,19 @@ export class AgyFixpackState {
               typeof saved.keepalivePrevPromptTokensBeforePing === "number" ? saved.keepalivePrevPromptTokensBeforePing : null;
             runtime.keepalive.lastNonKeepaliveStepIndex =
               typeof saved.keepaliveLastNonKeepaliveStepIndex === "number" ? saved.keepaliveLastNonKeepaliveStepIndex : null;
+            runtime.keepalive.idleCompactRequestedAtMs =
+              typeof saved.keepaliveIdleCompactRequestedAtMs === "number" ? saved.keepaliveIdleCompactRequestedAtMs : null;
             runtime.lastCompactedAtMs = typeof saved.lastCompactedAtMs === "number" ? saved.lastCompactedAtMs : null;
+            runtime.compactedSessionIds = Array.isArray(saved.compactedSessionIds)
+              ? saved.compactedSessionIds.filter((v): v is string => typeof v === "string" && v.length > 0).slice(-MAX_COMPACTED_SESSION_IDS)
+              : [];
             // Persisted agy working directory survives daemon restarts (otherwise compaction falls back to the pane's launch dir).
             runtime.cwd = typeof saved.cwd === "string" && saved.cwd ? saved.cwd : null;
             const lastSeg = runtime.segments.at(-1);
-            if (lastSeg) {
+            // An explicit `sessionId: null` means the pane was deliberately unbound (e.g. /clear rotation could not be
+            // confirmed); never re-attach that segment, nor a session that was already compacted away.
+            const explicitlyUnbound = "sessionId" in saved && saved.sessionId === null;
+            if (lastSeg && !explicitlyUnbound && !runtime.compactedSessionIds.includes(lastSeg.sessionId)) {
               runtime.sessionId = lastSeg.sessionId;
               runtime.transcriptPath = lastSeg.transcriptPath;
             }
@@ -474,7 +541,9 @@ export class AgyFixpackState {
           keepaliveLastPingStepIndex: rt.keepalive.lastPingStepIndex,
           keepalivePrevPromptTokensBeforePing: rt.keepalive.prevPromptTokensBeforePing,
           keepaliveLastNonKeepaliveStepIndex: rt.keepalive.lastNonKeepaliveStepIndex,
+          keepaliveIdleCompactRequestedAtMs: rt.keepalive.idleCompactRequestedAtMs ?? null,
           lastCompactedAtMs: rt.lastCompactedAtMs,
+          compactedSessionIds: rt.compactedSessionIds.slice(-MAX_COMPACTED_SESSION_IDS),
           sessionId: rt.sessionId,
           cwd: rt.cwd,
           keepalive: {
@@ -492,9 +561,16 @@ export class AgyFixpackState {
         };
       }
       const safetyOffsetsObj: Record<string, SafetyLogOffsetState> = {};
+      // All files touched in one scan share the same updatedAtMs, so break ties by file mtime and then by name
+      // (timestamped cli-YYYYMMDD_HHMMSS.log names sort chronologically): the newest logs must survive the trim.
       const sortedOffsets = [...this.safetyLogOffsets.entries()]
-        .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
-        .slice(0, 64);
+        .sort(
+          (a, b) =>
+            b[1].updatedAtMs - a[1].updatedAtMs ||
+            (b[1].mtimeMs ?? 0) - (a[1].mtimeMs ?? 0) ||
+            (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0),
+        )
+        .slice(0, MAX_PERSISTED_SAFETY_LOG_OFFSETS);
       for (const [filePath, entry] of sortedOffsets) {
         safetyOffsetsObj[filePath] = entry;
       }
@@ -506,6 +582,13 @@ export class AgyFixpackState {
         version: 1,
         safetyLogOffsets: safetyOffsetsObj,
         alerts: alertsObj,
+        cloudSafety: {
+          sirFlashLiteBuckets: toMinuteBuckets(this.cloudSafetyState.sirFlashLiteTimestamps),
+          severeInternalRisksTimestamps: this.cloudSafetyState.severeInternalRisksTimestamps.slice(-200),
+          lastSirAlertAtMs: this.cloudSafetyState.lastSirAlertAtMs,
+          lastSevereRiskAlertAtMs: this.cloudSafetyState.lastSevereRiskAlertAtMs,
+          lastSirTriggerAlertAtMs: this.cloudSafetyState.lastSirTriggerAlertAtMs ?? null,
+        },
         panes: panesObj,
         daemon: this.daemonHeartbeat,
       };
@@ -546,6 +629,8 @@ export class AgyFixpackState {
       keepalive: { ...this.config.keepalive, ...(patch.keepalive ?? {}) },
       statusline: { ...this.config.statusline, ...(patch.statusline ?? {}) },
       autoApproveJudge: { ...this.config.autoApproveJudge, ...(patch.autoApproveJudge ?? {}) },
+      stopGuard: { ...this.config.stopGuard, ...(patch.stopGuard ?? {}) },
+      autoApproveRules: { ...this.config.autoApproveRules, ...(patch.autoApproveRules ?? {}) },
     };
     this.config = mergeConfig(merged);
     this.saveConfig();
@@ -583,6 +668,8 @@ export class AgyFixpackState {
         },
         compacting: false,
         lastCompactedAtMs: null,
+        lastCompactFailureAtMs: null,
+        compactedSessionIds: [],
         lastError: null,
       };
       this.panes.set(paneId, rt);
@@ -629,6 +716,10 @@ export class AgyFixpackState {
    */
   observePaneSession(paneId: string, sessionId: string, transcriptPath: string, cwd?: string | null): AgyFixpackPaneRuntime {
     const rt = this.ensurePane(paneId);
+    // A session this pane already compacted away is closed for good: the binding file keeps pointing at it until
+    // the new session's first prompt fires SessionStart, and re-attaching it would revert the generation and
+    // /clear the user's fresh session again on the next cooldown.
+    if (rt.compactedSessionIds.includes(sessionId)) return rt;
     if (cwd) rt.cwd = cwd;
     const current = rt.segments.at(-1);
     if (!current) {
@@ -692,6 +783,60 @@ export class AgyFixpackState {
     return rt;
   }
 
+  /** Records that `/clear` rotated this pane away from `sessionId`; it can never be re-attached afterwards. */
+  markSessionCompacted(paneId: string, sessionId: string): void {
+    const rt = this.ensurePane(paneId);
+    if (!rt.compactedSessionIds.includes(sessionId)) {
+      rt.compactedSessionIds.push(sessionId);
+      if (rt.compactedSessionIds.length > MAX_COMPACTED_SESSION_IDS) {
+        rt.compactedSessionIds = rt.compactedSessionIds.slice(-MAX_COMPACTED_SESSION_IDS);
+      }
+    }
+    const seg = [...rt.segments].reverse().find((s) => s.sessionId === sessionId);
+    if (seg && !seg.endedAt) seg.endedAt = new Date().toISOString();
+    this.dirty = true;
+  }
+
+  /** Session ids bound to (or compacted by) any pane other than `exceptPaneId`. */
+  sessionIdsClaimedByOtherPanes(exceptPaneId: string): Set<string> {
+    const out = new Set<string>();
+    for (const [paneId, rt] of this.panes.entries()) {
+      if (paneId === exceptPaneId) continue;
+      if (rt.sessionId) out.add(rt.sessionId);
+      for (const seg of rt.segments) out.add(seg.sessionId);
+      for (const id of rt.compactedSessionIds) out.add(id);
+    }
+    return out;
+  }
+
+  /** Tracks a running compaction so shutdown and `--once` can wait for it to finish. */
+  trackCompaction<T>(work: Promise<T>): Promise<T> {
+    const tracked: Promise<T> = work.finally(() => {
+      this.inFlightCompactions.delete(tracked);
+    });
+    this.inFlightCompactions.add(tracked);
+    return tracked;
+  }
+
+  /** Resolves once every tracked compaction settled (or `timeoutMs` elapsed). Returns false on timeout. */
+  async drainInFlightCompactions(timeoutMs = 180_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.inFlightCompactions.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = await Promise.race([
+        Promise.allSettled([...this.inFlightCompactions]).then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), remaining);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (timedOut) return false;
+    }
+    return true;
+  }
+
   attachSegmentSummary(
     paneId: string,
     sessionId: string,
@@ -752,6 +897,19 @@ export class AgyFixpackState {
     if (!handoff) {
       this.precomputed.delete(paneId);
       rt.precompute = { phase: "idle", readyAt: null, computedAtTokens: null, error: null };
+      return;
+    }
+    if (handoff.usedFallback) {
+      // A deterministic placeholder is not a summary: never cache it as "ready" (that would block retries and
+      // let a later /clear wipe the user's context with it).
+      this.precomputed.delete(paneId);
+      rt.precompute = {
+        phase: "error",
+        readyAt: null,
+        computedAtTokens: null,
+        error: handoff.fallbackError ?? "summarizer unavailable (fallback placeholder discarded)",
+        failedAtMs: handoff.computedAt,
+      };
       return;
     }
     this.precomputed.set(paneId, handoff);

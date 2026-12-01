@@ -9,6 +9,7 @@ import {
 } from "../shared/types.ts";
 import { extractCompactionBundleAsync } from "./compaction/extractor.ts";
 import { assembleFourLayerHandoff, generatePrecomputedHandoff } from "./compaction/summarizer.ts";
+import { daemonPidFilePath, parseDaemonPidFile, probeDaemonPid, type DaemonPidVerdict } from "./daemon-pid.ts";
 import { resolveHcBinary } from "./herdr-bridge.ts";
 import { defaultShimDir, resolveRealAgyBinary } from "./shim-manager.ts";
 import { AgyFixpackState, defaultAgyFixpackStateDir } from "./state.ts";
@@ -443,16 +444,6 @@ export function buildNextHeadlessArgs(
   return out;
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as { code?: string } | null)?.code === "EPERM";
-  }
-}
-
 const PANE_IDENTITY_ENV = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_PANE_ID", "HERDR_PANE_ID", "HERDR_TERMINAL_ID", "HC_SESSION", "AGY_FIXPACK_HEADLESS_CAP", "AGY_FIXPACK_HEADLESS_SENTINEL", "AGY_FIXPACK_SESSION_FILE"];
 
 export function daemonEnv(env: Record<string, string | undefined>): Record<string, string> {
@@ -524,12 +515,16 @@ export function defaultEnsureBackgroundDaemon(
   pluginDir: string,
   repoRoot: string,
   env: Record<string, string | undefined>,
+  probe: (pid: number) => DaemonPidVerdict = (pid) => probeDaemonPid(pid, { pluginDir }),
 ): boolean {
-  const pidFile = join(pluginDir, "daemon.pid");
+  const pidFile = daemonPidFilePath(pluginDir);
   if (existsSync(pidFile)) {
     try {
-      const pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
-      if (isPidAlive(pid)) return false;
+      const { pid } = parseDaemonPidFile(readFileSync(pidFile, "utf8"));
+      // A live pid alone is not enough: after a reboot or crash the pid may belong to another process, which
+      // would otherwise block the daemon forever. Only a proven daemon suppresses the spawn; in every other case
+      // the new daemon's own lock check decides whether it may run.
+      if (probe(pid) === "daemon") return false;
     } catch {
       // stale pidfile; proceed to spawn
     }

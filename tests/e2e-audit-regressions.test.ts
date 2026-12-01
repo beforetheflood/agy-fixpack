@@ -413,7 +413,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
 
       // 4. Spawn a dummy background process and record its PID in daemon.pid
       const store = new AgyFixpackState(tmpState, { persist: true });
-      const dummy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      // Its command line must prove it is an agy-fixpack daemon: an unproven pid is never signalled.
+      const dummy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "agy-fixpack", "daemon"], { stdio: "ignore" });
       expect(dummy.pid).toBeGreaterThan(0);
       writeFileSync(join(store.pluginDir, "daemon.pid"), `${dummy.pid}\n`, "utf8");
 
@@ -1124,7 +1125,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
 
       // 3. If /clear fails to rotate, stale old transcript is detached so future ticks NEVER loop /clear
       store.updateConfig({ summarizer: { ...store.getConfig().summarizer, backend: "agy-cli" } });
-      store.observePaneSession("pane-r4", "sess-old", oldTx, ws);
+      // (sess-old itself was compacted above and can never be re-attached, so use another capped session.)
+      store.observePaneSession("pane-r4", "sess-third", oldTx, ws);
       store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
       const resFail = await executeCompactionForPane(pane, {
         manual: true,
@@ -1133,7 +1135,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           customSummarizeFn: async () => "Summary",
           sendCommand: async () => {},
           sendLine: async () => {},
-          resolveSession: async () => "sess-old",
+          resolveSession: async () => "sess-third",
           sleep: async () => {},
         },
       });

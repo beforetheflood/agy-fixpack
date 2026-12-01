@@ -142,9 +142,9 @@ describe("cloud safety monitor: incremental byte-offset cli-*.log scan, glog spl
       writeFileSync(
         txPath,
         [
-          JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", content: "HTTP 429 RESOURCE_EXHAUSTED" }),
-          JSON.stringify({ step_index: 2, type: "SYSTEM_MESSAGE", status: "DONE", content: "HTTP 429 quota exceeded" }),
-          JSON.stringify({ step_index: 3, type: "SYSTEM_MESSAGE", status: "DONE", content: "HTTP 429 rate limit" }),
+          JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", content: "HTTP 429 RESOURCE_EXHAUSTED", created_at: new Date(1_000_000 - 30_000).toISOString() }),
+          JSON.stringify({ step_index: 2, type: "SYSTEM_MESSAGE", status: "DONE", content: "HTTP 429 quota exceeded", created_at: new Date(1_000_000 - 20_000).toISOString() }),
+          JSON.stringify({ step_index: 3, type: "SYSTEM_MESSAGE", status: "DONE", content: "HTTP 429 rate limit", created_at: new Date(1_000_000 - 10_000).toISOString() }),
         ].join("\n") + "\n",
       );
       store.observePaneSession("pane-agy", "sess-1", txPath);
@@ -251,7 +251,8 @@ describe("Tier-2 headless daemon: herdr-bridge, PID lockfile, bilingual help, ag
 
   it("enforces exclusive PID lockfile, blocks live concurrent daemon, reclaims stale locks, and releases cleanly", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-pid-"));
-    const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 10000)"], {
+    // The lock holder's command line must identify it as an agy-fixpack daemon.
+    const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 10000)", "agy-fixpack", "daemon"], {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",

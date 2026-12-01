@@ -34,6 +34,14 @@ import {
 } from "../core/agy-binding.ts";
 import { getAgyShimStatus, installAgyShim, uninstallAgyShim } from "../core/shim-manager.ts";
 import { getAgyFixpackState, resolveAgyFixpackPluginDir, type AgyFixpackState } from "../core/state.ts";
+import {
+  commandLineLooksLikeDaemon,
+  DAEMON_PID_TAG,
+  daemonPidFilePath,
+  daemonStopFilePath,
+  parseDaemonPidFile,
+  readProcessCommandLine,
+} from "../core/daemon-pid.ts";
 import { checksumText, removeFencedBlock, renderManagedRulesContent, upsertFencedBlock } from "./rules-templates.ts";
 
 const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap"]);
@@ -654,90 +662,106 @@ function isPidAliveNow(pid: number): boolean {
   }
 }
 
-function readProcessCommandLine(pid: number): string | null {
-  try {
-    if (process.platform === "win32") {
-      const r = spawnSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
-        { encoding: "utf8", timeout: 12_000, windowsHide: true },
-      );
-      if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-      return null;
-    }
-    const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8", timeout: 2500 });
-    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-  } catch {
-    // non-fatal
-  }
-  return null;
+export interface StopDaemonDeps {
+  platform?: NodeJS.Platform;
+  isAlive?: (pid: number) => boolean;
+  readCommandLine?: (pid: number) => string | null;
+  kill?: (pid: number, signal?: NodeJS.Signals) => void;
+  sleepMs?: (ms: number) => void;
+  now?: () => number;
+  /** How long to wait for a graceful exit before giving up (POSIX) or hard-killing a verified daemon (Windows). */
+  gracefulTimeoutMs?: number;
 }
 
-function isVerifiedDaemonProcess(pid: number, hasDaemonTag: boolean): boolean {
-  const cmdLine = readProcessCommandLine(pid);
-  if (!cmdLine) {
-    // If OS inspection is unavailable, only trust tagged daemon pidfiles
-    return hasDaemonTag;
-  }
-  const lower = cmdLine.toLowerCase();
-  if (hasDaemonTag) {
-    return lower.includes("agy-fixpack") && lower.includes("daemon");
-  }
-  // Legacy numeric-only pidfile: allow stopping bun/node/agy-fixpack process only, never unrelated recycled OS binaries
-  return lower.includes("agy-fixpack") || lower.includes("bun") || lower.includes("node");
+/**
+ * Only a command line that proves the process is an agy-fixpack daemon counts. When it cannot be read (WMI timeout,
+ * a recycled pid now owned by an elevated process) nothing is proven and the process is never signalled.
+ */
+function isVerifiedDaemonProcess(pid: number, readCommandLine: (pid: number) => string | null): "daemon" | "other" | "unknown" {
+  const cmdLine = readCommandLine(pid);
+  if (cmdLine === null) return "unknown";
+  return commandLineLooksLikeDaemon(cmdLine) ? "daemon" : "other";
 }
 
-function stopRunningDaemonIfAny(stateDir: string): { stoppedPid: number | null; stillRunningPid: number | null } {
+export function stopRunningDaemonIfAny(
+  stateDir: string,
+  deps: StopDaemonDeps = {},
+): { stoppedPid: number | null; stillRunningPid: number | null } {
+  const platform = deps.platform ?? process.platform;
+  const isAlive = deps.isAlive ?? isPidAliveNow;
+  const readCommandLine = deps.readCommandLine ?? ((pid: number) => readProcessCommandLine(pid, platform));
+  const kill = deps.kill ?? ((pid: number, signal?: NodeJS.Signals) => { process.kill(pid, signal); });
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  const sleepMs = deps.sleepMs ?? ((ms: number) => { Atomics.wait(waitBuf, 0, 0, ms); });
+  const now = deps.now ?? Date.now;
+  const gracefulTimeoutMs = deps.gracefulTimeoutMs ?? (platform === "win32" ? 10_000 : 1_500);
+
   const pluginDir = resolveAgyFixpackPluginDir(stateDir);
-  const pidFile = join(pluginDir, "daemon.pid");
+  const pidFile = daemonPidFilePath(pluginDir);
+  const stopFile = daemonStopFilePath(pluginDir);
   if (!existsSync(pidFile)) return { stoppedPid: null, stillRunningPid: null };
-  let raw = "";
   let pid = 0;
   try {
-    raw = readFileSync(pidFile, "utf8").trim();
-    pid = Number.parseInt(raw, 10);
+    pid = parseDaemonPidFile(readFileSync(pidFile, "utf8")).pid;
   } catch {
     pid = 0;
   }
-  const hasDaemonTag = raw.includes("agy-fixpack-daemon");
-
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
+  const removePidFile = (): void => {
     try { rmSync(pidFile, { force: true }); } catch {}
-    return { stoppedPid: null, stillRunningPid: null };
-  }
-  if (!isPidAliveNow(pid)) {
-    try { rmSync(pidFile, { force: true }); } catch {}
+  };
+  const removeStopFile = (): void => {
+    try { rmSync(stopFile, { force: true }); } catch {}
+  };
+  const waitForExit = (timeoutMs: number): boolean => {
+    const deadline = now() + timeoutMs;
+    while (now() < deadline && isAlive(pid)) sleepMs(50);
+    return !isAlive(pid);
+  };
+
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || !isAlive(pid)) {
+    removePidFile();
     return { stoppedPid: null, stillRunningPid: null };
   }
 
-  // Verify PID identity before sending a signal so recycled OS PIDs are never killed
-  if (!isVerifiedDaemonProcess(pid, hasDaemonTag)) {
+  const identity = isVerifiedDaemonProcess(pid, readCommandLine);
+  if (identity === "other") {
+    // The pid was recycled by an unrelated process: the pid file is stale and must not block the next start.
+    removePidFile();
     return { stoppedPid: null, stillRunningPid: null };
   }
 
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
+  // A stop request only ever affects our own daemon, so it is safe even when identity is unproven. It is also the
+  // only graceful path on Windows, where process.kill() is TerminateProcess and skips the daemon's cleanup.
+  const useStopFile = platform === "win32" || identity === "unknown";
+  if (useStopFile) {
     try {
-      process.kill(pid);
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(stopFile, `${pid} ${DAEMON_PID_TAG}\n`, "utf8");
+    } catch {}
+  } else {
+    try {
+      kill(pid, "SIGTERM");
     } catch {
-      return { stoppedPid: null, stillRunningPid: isPidAliveNow(pid) ? pid : null };
+      return { stoppedPid: null, stillRunningPid: isAlive(pid) ? pid : null };
     }
   }
 
-  // Wait briefly (up to 1500ms) to confirm the process actually exited before deleting daemon.pid
-  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
-  const deadline = Date.now() + 1500;
-  while (Date.now() < deadline && isPidAliveNow(pid)) {
-    Atomics.wait(waitBuf, 0, 0, 50);
+  if (!waitForExit(gracefulTimeoutMs) && identity === "daemon" && platform === "win32") {
+    // Graceful stop timed out on a process proven to be our daemon: hard kill as a last resort.
+    try {
+      kill(pid);
+    } catch {}
+    waitForExit(1_500);
   }
 
-  if (isPidAliveNow(pid)) {
-    // Still alive — keep pidfile intact and report stillRunningPid honestly
+  if (isAlive(pid)) {
+    // Still alive (or identity unproven and it ignored the request): keep pidfile intact and report honestly.
+    if (useStopFile) removeStopFile();
     return { stoppedPid: null, stillRunningPid: pid };
   }
 
-  try { rmSync(pidFile, { force: true }); } catch {}
+  if (useStopFile) removeStopFile();
+  removePidFile();
   return { stoppedPid: pid, stillRunningPid: null };
 }
 

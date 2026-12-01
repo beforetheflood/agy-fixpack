@@ -122,7 +122,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
     }
   });
 
-  it("anchors first ping to fresh lastPlannerCreatedAtMs (<= 30m) and falls back to now when stale/missing", async () => {
+  it("anchors first ping to lastPlannerCreatedAtMs and never pings when that turn is already too old (cold cache)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-anchor-"));
     try {
       const store = new AgyFixpackState(dir);
@@ -156,7 +156,8 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
 
       await tickAgyKeepaliveMonitor([freshPane, stalePane], { store, sendPing, now: () => now, random: () => 0.5 });
       expect(store.getPane("pane-fresh")?.keepalive.idleSinceMs).toBe(now - 150_000);
-      expect(store.getPane("pane-stale")?.keepalive.idleSinceMs).toBe(now);
+      expect(store.getPane("pane-stale")?.keepalive.idleSinceMs).toBe(now - 45 * 60_000);
+      expect(store.getPane("pane-stale")?.keepalive.inactiveReason).toBe("cold");
       expect(sent).toEqual([]);
 
       now += 45_000;
@@ -165,7 +166,8 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
 
       now += 150_000;
       await tickAgyKeepaliveMonitor([freshPane, stalePane], { store, sendPing, now: () => now, random: () => 0.5 });
-      expect(sent).toEqual(["pane-fresh", "pane-stale"]);
+      // The last turn of pane-stale was 45 min ago: its prompt cache expired long since, so no ping is spent on it.
+      expect(sent).toEqual(["pane-fresh"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
