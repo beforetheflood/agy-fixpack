@@ -45,7 +45,7 @@ const OWN_CLI_FILTER = (() => {
 export function resolvePluginDir(stateDir) {
   if (!stateDir) return "";
   const clean = String(stateDir).replace(/[\\/]+$/, "");
-  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+  return /^(?:agy-fixpack|agy-fi~\d+)$/i.test(basename(clean)) ? clean : join(clean, "agy-fixpack");
 }
 
 /** Unwrap the output-filter rewrite `node '<our cli-filter.mjs>' --cap-bytes N --b64 b:...` back to the real command. */

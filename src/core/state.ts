@@ -114,7 +114,7 @@ function expandShortPathSafe(p: string): string {
 
 export function resolveAgyFixpackPluginDir(stateDir: string): string {
   const clean = expandShortPathSafe(stateDir.replace(/[\\/]+$/, ""));
-  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+  return /^(?:agy-fixpack|agy-fi~\d+)$/i.test(basename(clean)) ? clean : join(clean, "agy-fixpack");
 }
 
 function resolvePluginDir(stateDir: string): string {

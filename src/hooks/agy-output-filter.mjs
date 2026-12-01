@@ -170,7 +170,7 @@ export function appendAuditEntry(payload, stateDir = STATE_DIR) {
         }
       }
     } catch {}
-    const logDir = basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+    const logDir = /^(?:agy-fixpack|agy-fi~\d+)$/i.test(basename(clean)) ? clean : join(clean, "agy-fixpack");
     mkdirSync(logDir, { recursive: true });
     const auditFile = join(logDir, "tool-audit.jsonl");
     const rawError = typeof payload.error === "string" ? payload.error.trim().slice(0, 400) : null;

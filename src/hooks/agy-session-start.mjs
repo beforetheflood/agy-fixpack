@@ -56,7 +56,7 @@ function resolvePluginDir(stateDir) {
       }
     }
   } catch {}
-  return basename(clean).toLowerCase() === "agy-fixpack" ? clean : join(clean, "agy-fixpack");
+  return /^(?:agy-fixpack|agy-fi~\d+)$/i.test(basename(clean)) ? clean : join(clean, "agy-fixpack");
 }
 
 function defaultBindingDir() {
