@@ -286,6 +286,8 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
     stopGuard: {
       verifyCmd: typeof partial.stopGuard?.verifyCmd === "string" ? partial.stopGuard.verifyCmd.trim() : base.stopGuard.verifyCmd,
     },
+    // Only an explicit `true` turns the sandbox-escaping opt-in on; configs written before the field existed load it off.
+    outputFilter: { wrapBuildCommands: partial.outputFilter?.wrapBuildCommands === true },
     autoApproveRules: {
       allowCommandPrefixes: normalizePrefixList(partial.autoApproveRules?.allowCommandPrefixes),
       excludeCommandPrefixes: normalizePrefixList(partial.autoApproveRules?.excludeCommandPrefixes),
@@ -595,6 +597,7 @@ export class AgyFixpackState {
       statusline: { ...this.config.statusline, ...(patch.statusline ?? {}) },
       autoApproveJudge: { ...this.config.autoApproveJudge, ...(patch.autoApproveJudge ?? {}) },
       stopGuard: { ...this.config.stopGuard, ...(patch.stopGuard ?? {}) },
+      outputFilter: { ...this.config.outputFilter, ...(patch.outputFilter ?? {}) },
       autoApproveRules: { ...this.config.autoApproveRules, ...(patch.autoApproveRules ?? {}) },
     };
     this.config = mergeConfig(merged);

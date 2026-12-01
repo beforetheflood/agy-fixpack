@@ -426,6 +426,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       autoApproveJudge: { ...baseCfg.autoApproveJudge, ...(cfgPatch.autoApproveJudge ?? {}) },
       autoApproveRules: { ...baseCfg.autoApproveRules, ...(cfgPatch.autoApproveRules ?? {}) },
       stopGuard: { ...baseCfg.stopGuard, ...(cfgPatch.stopGuard ?? {}) },
+      outputFilter: { ...baseCfg.outputFilter, ...(cfgPatch.outputFilter ?? {}) },
     };
 
     const sessionBinding = opts.sessionBinding ?? prev?.sessionBindingEnabled ?? true;
@@ -440,6 +441,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       headlessCompaction: normalizedSelections.moduleA.contextCompaction400k,
       moduleB: normalizedSelections.moduleB,
       outputCapBytes,
+      wrapBuildCommands: currentCfg.outputFilter.wrapBuildCommands === true,
       moduleD: normalizedSelections.moduleD,
       llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
       llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
@@ -972,11 +974,23 @@ export interface FeatureStatusInfo {
   config: Record<string, unknown>;
 }
 
+/** Shown whenever the build-command opt-in of the output filter is switched on (feature config and setup TUI). */
+export const WRAP_BUILD_COMMANDS_WARNING_EN =
+  "Warning: with wrapBuildCommands on, build, test and install commands (npm test, cargo build, pytest, make, ...) " +
+  "run outside agy's terminal sandbox with your full user permissions, including code from the repository " +
+  "(npm scripts, postinstall, build.rs, conftest.py, Makefiles). Only enable it for repositories you trust.";
+export const WRAP_BUILD_COMMANDS_WARNING_ZH =
+  "警告：开启 wrapBuildCommands 后，构建、测试和安装命令（npm test、cargo build、pytest、make 等）会在 agy 的终端沙箱之外运行，" +
+  "拥有你的全部用户权限，其中也包括仓库里的代码（npm scripts、postinstall、build.rs、conftest.py、Makefile）。只在你信任的仓库中开启。";
+
 export interface FeatureOpResult {
   ok: boolean;
   featureId: FeatureId;
   action: "install" | "uninstall" | "config";
   errors: string[];
+  /** Notices the caller must show to the user (for example the sandbox warning of `wrapBuildCommands=true`). */
+  warningsEn?: string[];
+  warningsZh?: string[];
   feature: FeatureStatusInfo | null;
   manifest: ExtendedManifest | null;
   hooks: HookInstallStatus;
@@ -1064,9 +1078,9 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 1,
       enabled: selections.moduleB !== "none",
       installed: selections.moduleB === "builtin-output-cap" ? hooks.outputFilterInstalled : selections.moduleB !== "none",
-      summaryEn: `Active CLI output cap (mode=${selections.moduleB}, cap=${outputCapBytes}B)`,
-      summaryZh: `命令行输出精简过滤 (模式=${selections.moduleB}, 上限=${outputCapBytes}B)`,
-      config: { mode: selections.moduleB, capBytes: outputCapBytes },
+      summaryEn: `Active CLI output cap (mode=${selections.moduleB}, cap=${outputCapBytes}B, wrapBuildCommands=${cfg.outputFilter.wrapBuildCommands ? "on (runs outside agy's sandbox)" : "off"})`,
+      summaryZh: `命令行输出精简过滤 (模式=${selections.moduleB}, 上限=${outputCapBytes}B, wrapBuildCommands=${cfg.outputFilter.wrapBuildCommands ? "开 (在 agy 沙箱之外运行)" : "关"})`,
+      config: { mode: selections.moduleB, capBytes: outputCapBytes, wrapBuildCommands: cfg.outputFilter.wrapBuildCommands },
     },
     {
       id: "auto-approve",
@@ -1380,6 +1394,10 @@ export function configureFeature(
           const n = parsePositiveInt(rawVal);
           if (!n || n < 512 || n > 65_536) errors.push("capBytes must be between 512 and 65536");
           else nextOutputCapBytes = n;
+        } else if (k === "wrapBuildCommands") {
+          const b = parseBool(rawVal);
+          if (b === null) errors.push(`Invalid boolean for ${k}`);
+          else cfgPatch.outputFilter = { ...(cfgPatch.outputFilter ?? ctx.cfg.outputFilter), wrapBuildCommands: b };
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }
@@ -1572,5 +1590,15 @@ export function configureFeature(
   });
   const hooks = getHookInstallStatus(ctx.home);
   const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;
-  return { ok: res.ok, featureId, action: "config", errors: res.errors, feature, manifest: res.manifest, hooks };
+  const enabledBuildWrap = res.ok && cfgPatch.outputFilter?.wrapBuildCommands === true;
+  return {
+    ok: res.ok,
+    featureId,
+    action: "config",
+    errors: res.errors,
+    ...(enabledBuildWrap ? { warningsEn: [WRAP_BUILD_COMMANDS_WARNING_EN], warningsZh: [WRAP_BUILD_COMMANDS_WARNING_ZH] } : {}),
+    feature,
+    manifest: res.manifest,
+    hooks,
+  };
 }

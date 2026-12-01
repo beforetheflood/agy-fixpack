@@ -59,7 +59,8 @@
 - **不占提示词。** 每个 MCP 服务都会在每次对话开头加入工具定义，即使从来不跑构建。改写命令不增加任何东西。
 - **失败信息优先。** 过滤器去掉 ANSI 码和回车刷新的进度行，保留报错行、堆栈以及开头和结尾的上下文，控制在 7.9 KB 以内，让模型直接看到失败原因。
 - **范围很窄。** 只改写权限门禁已判为 L1 安全的命令。需要完整原文的命令（`git diff`）、交互式或 watch 模式命令、管道、重定向和命令串联都不改写。
-- **保持明文。** 改写后的命令在所有平台上都是一条可读的语句：`node '<cli-filter.mjs>' --cap-bytes N --cmd '<命令>'`。早期版本用 base64 编码命令，被 agy 自己的云端安全监控判为混淆。
+- **构建类命令需要手动开启。** 被改写的命令会在 agy 的终端沙箱之外执行（见下条）。所以默认只改写不会运行仓库代码的搜索和状态类命令：`rg`、`grep`、`fd`、`tree`、`git log/status/blame/grep/shortlog`、`docker ps/images/inspect`、`kubectl get/describe`。构建、测试、安装和 lint 命令（`npm test`、`cargo build`、`pytest`、`make`、`go test`、`eslint`、`tsc`、`ruff` 等）会运行仓库里的代码，例如 npm scripts、postinstall、`build.rs`、`conftest.py`、Makefile、JS 配置文件，或 `node_modules`、`.venv` 里的工具副本。只有开启 `wrapBuildCommands` 后它们才会被过滤，并且会在沙箱之外以你的全部用户权限运行。只在你信任的仓库中开启。
+- **保持明文。** 改写后的命令在所有平台上都是一条可读的语句：`node '<cli-filter.mjs>' --cap-bytes N --cmd '<命令>'`。早期版本用 base64 编码命令，被 agy 自己的云端安全监控判为混淆。`cli-filter.mjs` 只接受 `--cmd` 这一种输入。
 - **考虑沙箱。** agy 会在终端沙箱之外执行被 Hook 改写的命令，因此 setup 维护一条只匹配这条语句的 `permissions.allow` 规则。由于只有 L1 安全的命令会被改写，这条规则不会让灰区命令绕过 agy 的审查。权限门禁还会用 `realpath` 解析过滤器路径，只认 `agy-fixpack` 自己的脚本，仓库里放一个同名的 `cli-filter.mjs` 无法借此绕过检查。
 - **退出码准确。** 命令在你自己的 shell 中执行（bash/zsh；Windows 上有 PowerShell 7 就用 7，否则用 5.1）。PowerShell 会把原生退出码压成 0/1，所以 Windows 上退出码非零时，过滤器还会输出 `[agy-fixpack: exit code N]`。
 

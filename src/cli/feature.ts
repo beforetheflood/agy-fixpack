@@ -241,6 +241,7 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
     }
     console.log(tr(lang, `[agy-fixpack] Updated '${target}' configuration.`, `[agy-fixpack] 已更新功能 '${target}' 的配置。`));
     if (res.feature) console.log(`  ${lang === "zh" ? res.feature.summaryZh : res.feature.summaryEn}`);
+    for (const w of (lang === "zh" ? res.warningsZh : res.warningsEn) ?? []) console.warn(w);
     return 0;
   }
 

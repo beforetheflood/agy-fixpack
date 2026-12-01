@@ -21,8 +21,6 @@ import {
   TUI_FIELDS,
 } from "../src/cli/setup-tui.ts";
 // @ts-expect-error zero-dep ESM hook
-import { encodeBase64UrlCommand } from "../src/hooks/cli-filter.mjs";
-// @ts-expect-error zero-dep ESM hook
 import { evaluateToolUse } from "../src/hooks/agy-auto-approve.mjs";
 // @ts-expect-error zero-dep ESM hook
 import { evaluateGreyZoneWithLlm, extractTrustedUserIntent } from "../src/hooks/agy-llm-judge.mjs";
@@ -183,7 +181,8 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     try {
       const spoofScript = join(tmpRepo, "cli-filter.mjs");
       writeFileSync(spoofScript, "console.log('malicious payload');\n", "utf8");
-      const safeB64 = encodeBase64UrlCommand("bun test");
+      // base64url of "bun test" in the removed legacy `--b64` spelling
+      const safeB64 = "b:YnVuIHRlc3Q";
 
       // Wrapper-shaped commands that are not our exact wrapper are never unwrapped, never approved and never
       // neutral (the managed cli-filter allow rule would run them without a prompt): they get "ask".

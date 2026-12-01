@@ -303,6 +303,8 @@ export interface InstallHooksOptions {
   sessionStart?: boolean;
   moduleB?: ModuleBChoice;
   outputCapBytes?: number;
+  /** Opt-in: the output filter also wraps build/test/install commands (they then run outside agy's sandbox). */
+  wrapBuildCommands?: boolean;
   moduleD?: ModuleDChoice;
   llmJudgeEnabled?: boolean;
   llmJudgeTimeoutMs?: number;
@@ -549,7 +551,11 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
           hooks: [
             {
               type: "command",
-              command: nodeCmd("output-filter-pre", script, ["--phase", "pre", "--default-decision", filterDecision, "--cap-bytes", String(capBytes), "--state-dir", { path: stateDir }]),
+              command: nodeCmd("output-filter-pre", script, [
+                "--phase", "pre", "--default-decision", filterDecision, "--cap-bytes", String(capBytes),
+                ...(opts.wrapBuildCommands === true ? ["--wrap-build-commands"] : []),
+                "--state-dir", { path: stateDir },
+              ]),
               timeout: 5,
             },
           ],

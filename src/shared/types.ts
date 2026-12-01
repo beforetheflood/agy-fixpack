@@ -120,6 +120,16 @@ export interface AgyFixpackConfig {
   autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
   autoApproveRules: AgyFixpackAutoApproveRules;
   stopGuard: AgyFixpackStopGuardConfig;
+  outputFilter: AgyFixpackOutputFilterConfig;
+}
+
+export interface AgyFixpackOutputFilterConfig {
+  /**
+   * Also route build/test/install/lint commands (npm test, cargo build, pytest, make, eslint, ...) through the output
+   * filter. Off by default: a filtered command runs outside agy's terminal sandbox with the user's full permissions,
+   * and these commands run code from the repository.
+   */
+  wrapBuildCommands: boolean;
 }
 
 export interface PaneSegment {
@@ -391,6 +401,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },
   autoApproveRules: { allowCommandPrefixes: [], excludeCommandPrefixes: [] },
   stopGuard: { verifyCmd: "auto" },
+  outputFilter: { wrapBuildCommands: false },
 };
 
 export const DEFAULT_MODULE_SELECTIONS: ModuleSelections = {

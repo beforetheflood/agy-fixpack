@@ -119,7 +119,7 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 
 ### Tier 1
 
-- **输出过滤（`<= 7.9 KB`）。** 对权限门禁已判为 L1 安全的高噪命令，`PreToolUse` Hook 会把它改写成一条明文语句：`node '<cli-filter.mjs>' --cap-bytes N --cmd '<命令>'`。过滤器去掉 ANSI 和进度条噪声，保留报错行和退出码，在 agy 把输出落盘之前直接内联返回。命令保持明文，是因为 agy 自己的云端安全监控会把编码过的命令判为混淆。agy 会在终端沙箱之外执行被 Hook 改写的命令，所以 setup 会加一条匹配这条过滤语句的受管 `permissions.allow` 规则（卸载时移除）。灰区命令、管道、重定向和交互式命令都不会被改写。Windows 上退出码非零时还会额外输出 `[agy-fixpack: exit code N]`，因为 PowerShell 会把原生退出码压成 0/1。
+- **输出过滤（`<= 7.9 KB`）。** 对权限门禁已判为 L1 安全的高噪命令，`PreToolUse` Hook 会把它改写成一条明文语句：`node '<cli-filter.mjs>' --cap-bytes N --cmd '<命令>'`。过滤器去掉 ANSI 和进度条噪声，保留报错行和退出码，在 agy 把输出落盘之前直接内联返回。命令保持明文，是因为 agy 自己的云端安全监控会把编码过的命令判为混淆。agy 会在终端沙箱之外执行被 Hook 改写的命令，所以 setup 会加一条匹配这条过滤语句的受管 `permissions.allow` 规则（卸载时移除）。灰区命令、管道、重定向和交互式命令都不会被改写。默认只过滤不运行仓库代码的搜索和状态类命令（`rg`、`grep`、`fd`、`tree`、`git log/status/blame/grep/shortlog`、`docker ps/images/inspect`、`kubectl get/describe`）。构建、测试、安装和 lint 命令（`npm test`、`cargo build`、`pytest`、`make`、`eslint` 等）只有设置 `wrapBuildCommands=true` 后才会被过滤（setup TUI：命令输出精简）。开启后它们会在 agy 的终端沙箱之外以你的全部用户权限运行，其中也包括仓库里的代码（npm scripts、postinstall、`build.rs`、`conftest.py`、Makefile），所以只在你信任的仓库中开启。Windows 上退出码非零时还会额外输出 `[agy-fixpack: exit code N]`，因为 PowerShell 会把原生退出码压成 0/1。
 - **权限门禁（L0–L3）。** 按 agy 实际处理 `PreToolUse` 返回值的方式实现（已用真机探针确认）：`allow` 是中立值，决定权留给 agy 自己的 Agent Mode / 工具权限策略；`auto_approve` 才是放行；多个 Hook 取最严格的结果。Shell 命令按方言解析（Linux/macOS 上是 bash/zsh，Windows 上是 PowerShell 5.1 / 7 和 `cmd /c`），规则看的是真正执行的命令，而不是引号里的文字或搜索关键词。
   - **L0（`deny`）**——少量红线：删除根目录、home 或系统目录，格式化磁盘与关机，提权（`sudo`、`runas`、`Start-Process -Verb RunAs`；提示里会给出完整命令，由你自己执行），下载即执行（`curl | sh`、`iwr | iex`、`Invoke-Expression`），`-EncodedCommand`，`git push --force` / `+refspec` / `--mirror`，读取宿主机凭据（`~/.ssh`、`~/.aws`、`~/.gnupg`、云服务与 agent 的 OAuth 令牌，包括经 symlink 和通配符的访问），云元数据 SSRF 和 `LD_PRELOAD`。
   - **L1（`auto_approve`）**——日常开发：工作区内的读取、搜索与编辑，常见工具链的测试/构建/lint，安装清单中已声明的依赖，本地可逆的 git 操作，删除可再生成的构建产物，写入 agent 自己的 artifact 目录，以及工作区外的非敏感读取。`invoke_subagent` 也自动放行。
@@ -225,7 +225,7 @@ agy-fixpack feature uninstall <功能ID>
 | 功能 ID | 层级 | 默认（`unattended`） | 主要参数（`--set`） |
 | :--- | :---: | :---: | :--- |
 | `statusline` | T1 | 开 | `preset=compact\|balanced\|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status` |
-| `output-filter` | T1 | 开 | `enabled=true\|false`、`capBytes=7900`（`512–65536`） |
+| `output-filter` | T1 | 开 | `enabled=true\|false`、`capBytes=7900`（`512–65536`）、`wrapBuildCommands=false`（需手动开启；开启后构建/测试命令在 agy 沙箱之外运行） |
 | `auto-approve` | T1 | 开 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`；可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec`、`judgeStage2ReasoningEffort`；前缀规则 `allowCommandPrefixes` / `excludeCommandPrefixes`（用 `;` 分隔） |
 | `rules` | T1 | 开 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`narrateProgress` |
 | `stop-guard` | T1 | 关 | `enabled=true\|false`、`verifyCmd=auto\|<命令>\|""` |

@@ -10,7 +10,7 @@ import { checkFailureLedgerStrike, evaluateHeadlessCap } from "../src/hooks/agy-
 // @ts-expect-error zero-dep ESM hook script
 import { evaluateToolUse } from "../src/hooks/agy-auto-approve.mjs";
 // @ts-expect-error zero-dep ESM hook script
-import { compressCliOutput, decodeBase64UrlCommand, encodeBase64UrlCommand, MAX_FILTERED_OUTPUT_BYTES, normalizeTerminalOutput } from "../src/hooks/cli-filter.mjs";
+import { compressCliOutput, MAX_FILTERED_OUTPUT_BYTES, normalizeTerminalOutput } from "../src/hooks/cli-filter.mjs";
 // @ts-expect-error zero-dep ESM hook script
 import { appendAuditEntry, evaluatePreToolOutputFilter, shouldWrapCommand, trimToolOutputPayload } from "../src/hooks/agy-output-filter.mjs";
 // @ts-expect-error zero-dep ESM hook script
@@ -164,10 +164,6 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     const rawSpinner = "\x1B[32mBuilding...\x1B[0m\r\x1B[2KStep 1/3\rStep 3/3 done\n\x1B]0;title\x07OK";
     expect(normalizeTerminalOutput(rawSpinner)).toBe("Step 3/3 done\nOK");
 
-    const cmd = `bun test "src/my file.ts" --filter '中文'`;
-    const enc = encodeBase64UrlCommand(cmd);
-    expect(enc.startsWith("b:")).toBe(true);
-    expect(decodeBase64UrlCommand(enc)).toBe(cmd);
 
     const zeroErrLines = [
       ...Array.from({ length: 300 }, (_, i) => `compiled module ${i} ${"x".repeat(40)}`),
@@ -193,49 +189,55 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(failRes.text).toContain("AssertionError mismatch");
 
     const exit42Cmd = `node -e "for (let i = 0; i < 600; i++) console.log('line ' + i + ' ' + 'a'.repeat(80)); console.error('FAIL boom_marker_42'); process.exit(42)"`;
-    const proc42 = runNodeHook("cli-filter.mjs", ["--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES), "--b64", encodeBase64UrlCommand(exit42Cmd)]);
+    const proc42 = runNodeHook("cli-filter.mjs", ["--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES), "--cmd", exit42Cmd]);
     expect(proc42.status).toBe(42);
     expect(Buffer.byteLength(proc42.stdout, "utf8")).toBeLessThanOrEqual(MAX_FILTERED_OUTPUT_BYTES);
     expect(proc42.stdout).toContain("FAIL boom_marker_42");
 
     const exit0Cmd = `node -e "console.log('utf8-ok: 中文测试')"`;
-    const proc0 = runNodeHook("cli-filter.mjs", ["--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES), "--b64", encodeBase64UrlCommand(exit0Cmd)]);
+    const proc0 = runNodeHook("cli-filter.mjs", ["--cap-bytes", String(MAX_FILTERED_OUTPUT_BYTES), "--cmd", exit0Cmd]);
     expect(proc0.status).toBe(0);
     expect(proc0.stdout).toContain("utf8-ok: 中文测试");
   }, 20_000);
 
   it("agy-output-filter handles PreToolUse overwrite, --default-decision ask/allow, and PostToolUse audit", () => {
-    expect(shouldWrapCommand("bun test tests/hooks.test.ts")).toBe(true);
-    expect(shouldWrapCommand("npm run build")).toBe(true);
-    expect(shouldWrapCommand("pytest tests/test_app.py")).toBe(true);
-    expect(shouldWrapCommand("python -m pytest tests/")).toBe(true);
-    expect(shouldWrapCommand("make test")).toBe(true);
+    const BUILD = { wrapBuildCommands: true };
+    expect(shouldWrapCommand("bun test tests/hooks.test.ts", BUILD)).toBe(true);
+    expect(shouldWrapCommand("npm run build", BUILD)).toBe(true);
+    expect(shouldWrapCommand("pytest tests/test_app.py", BUILD)).toBe(true);
+    expect(shouldWrapCommand("python -m pytest tests/", BUILD)).toBe(true);
+    expect(shouldWrapCommand("make test", BUILD)).toBe(true);
     expect(shouldWrapCommand("git log -n 20")).toBe(true);
-    expect(shouldWrapCommand("git -C D:\\Project\\repo --no-pager log -p -n 15")).toBe(true);
-    expect(shouldWrapCommand('git -C "C:\\My Repo" status')).toBe(true);
-    expect(shouldWrapCommand("npm --prefix packages/app test")).toBe(true);
-    expect(shouldWrapCommand("cargo test")).toBe(true);
-    // Long-running servers, watchers, streaming logs, bare run commands, and verbatim diff/show MUST NOT be wrapped
-    expect(shouldWrapCommand("bun test --watch")).toBe(false);
-    expect(shouldWrapCommand("npm run dev")).toBe(false);
-    expect(shouldWrapCommand("npm --prefix packages/app run dev")).toBe(false);
-    expect(shouldWrapCommand("bun run dev")).toBe(false);
-    expect(shouldWrapCommand("node server.js")).toBe(false);
-    expect(shouldWrapCommand("docker compose up")).toBe(false);
-    expect(shouldWrapCommand("kubectl logs -f pod/api")).toBe(false);
-    expect(shouldWrapCommand("python manage.py runserver")).toBe(false);
-    expect(shouldWrapCommand("cargo run")).toBe(false);
-    expect(shouldWrapCommand("npx prisma migrate dev")).toBe(false);
-    expect(shouldWrapCommand("git diff --stat")).toBe(false);
-    expect(shouldWrapCommand("git -C D:\\Project\\repo diff --stat")).toBe(false);
-    expect(shouldWrapCommand("git --no-pager show HEAD")).toBe(false);
-    expect(shouldWrapCommand("bun test && rm -rf /")).toBe(false);
-    expect(shouldWrapCommand("echo hi > out.txt")).toBe(false);
-    expect(shouldWrapCommand("node cli-filter.mjs --b64 b:abc")).toBe(false);
+    expect(shouldWrapCommand("git -C D:\\Project\\repo --no-pager log -p -n 15")).toBe(false); // -C could point git at a planted repository
+    expect(shouldWrapCommand('git -C "C:\\My Repo" status')).toBe(false);
+    expect(shouldWrapCommand("npm --prefix packages/app test", BUILD)).toBe(true);
+    expect(shouldWrapCommand("cargo test", BUILD)).toBe(true);
+    // Long-running servers, watchers, streaming logs, bare run commands, and verbatim diff/show are never wrapped,
+    // not even with the build-command opt-in
+    for (const cmd of [
+      "bun test --watch",
+      "npm run dev",
+      "npm --prefix packages/app run dev",
+      "bun run dev",
+      "node server.js",
+      "docker compose up",
+      "kubectl logs -f pod/api",
+      "python manage.py runserver",
+      "cargo run",
+      "npx prisma migrate dev",
+      "git diff --stat",
+      "git -C D:\\Project\\repo diff --stat",
+      "git --no-pager show HEAD",
+      "bun test && rm -rf /",
+      "echo hi > out.txt",
+      "node cli-filter.mjs --b64 b:abc",
+    ]) {
+      expect([cmd, shouldWrapCommand(cmd), shouldWrapCommand(cmd, BUILD)]).toEqual([cmd, false, false]);
+    }
 
     const wrapped = evaluatePreToolOutputFilter({
       toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
-    });
+    }, { wrapBuildCommands: true });
     expect(wrapped.decision).toBe("allow");
     expect(wrapped.overwrite?.CommandLine).toContain("cli-filter.mjs");
     expect(wrapped.overwrite?.CommandLine).toContain("--cap-bytes 7900");

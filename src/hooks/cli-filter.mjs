@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency bounded CLI output filter for agy-fixpack.
-// Invoked transparently via PreToolUse `overwrite` with the original command in plain text (`--cmd` / `--cmd-env`;
-// legacy `--b64` is still accepted). Never encode: agy's cloud safety monitor flags encoded commands as obfuscation.
+// Invoked transparently via PreToolUse `overwrite` with the original command in plain text (`--cmd`), the only
+// accepted command source. Never encode: agy's cloud safety monitor flags encoded commands as obfuscation.
 // preserving exact exit codes while capping output <= 7,900 B (<= 8,800 B with host banner).
 
 import { existsSync } from "node:fs";
@@ -174,17 +174,6 @@ export function compressCliOutput(rawText, maxBytes = MAX_FILTERED_OUTPUT_BYTES)
   return { trimmed: true, text: candidate };
 }
 
-export function decodeBase64UrlCommand(raw) {
-  const body = raw.startsWith("b:") ? raw.slice(2) : raw;
-  const padded = body.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (body.length % 4)) % 4);
-  return Buffer.from(padded, "base64").toString("utf8");
-}
-
-export function encodeBase64UrlCommand(command) {
-  const b64 = Buffer.from(command, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-  return `b:${b64}`;
-}
-
 function decodeTailRingUtf8(buf) {
   // Skip up to 3 leading UTF-8 continuation bytes (10xxxxxx) if ring slice split a multi-byte char
   let offset = 0;
@@ -205,9 +194,6 @@ function buildPowerShellCommand(command) {
     "exit 0",
   ].join("\n");
 }
-
-/** Plain, human-readable wrapper (no base64: agy's own safety monitor flags encoded commands as obfuscation). */
-export const FILTER_CMD_ENV = "AGY_FIXPACK_FILTER_CMD";
 
 function quotePosix(s) {
   return `'${String(s).replace(/'/g, "'\\''")}'`;
@@ -334,11 +320,12 @@ function isMainModule() {
     : import.meta.url === target;
 }
 
-const CLI_FLAGS = new Set(["--cap-bytes", "--cmd", "--cmd-env", "--b64"]);
+const CLI_FLAGS = new Set(["--cap-bytes", "--cmd"]);
 
 /**
- * Strict argv parser: only known `--flag value` pairs, each at most once, and exactly one command source. Anything
- * else is refused, so an appended second `--cmd` can never replace the command the permission gate reviewed.
+ * Strict argv parser: only `--cap-bytes N` and `--cmd <command>`, each at most once, with `--cmd` required. Anything
+ * else is refused (including the removed `--b64` / `--cmd-env` inputs), so an appended second `--cmd` can never
+ * replace the command the permission gate reviewed.
  */
 export function parseCliFilterArgs(argv) {
   const seen = new Map();
@@ -349,17 +336,10 @@ export function parseCliFilterArgs(argv) {
     }
     seen.set(flag, argv[i + 1]);
   }
-  const sources = ["--cmd", "--cmd-env", "--b64"].filter((f) => seen.has(f));
-  if (sources.length !== 1) return { ok: false, reason: "exactly one of --cmd / --cmd-env / --b64 is required" };
+  if (!seen.has("--cmd")) return { ok: false, reason: "--cmd is required" };
   const capRaw = seen.get("--cap-bytes");
   if (capRaw !== undefined && !/^\d+$/.test(capRaw)) return { ok: false, reason: "--cap-bytes must be a number" };
-  return {
-    ok: true,
-    cap: Number(capRaw) || MAX_FILTERED_OUTPUT_BYTES,
-    cmd: seen.get("--cmd") ?? null,
-    envName: seen.get("--cmd-env") ?? null,
-    b64: seen.get("--b64") ?? null,
-  };
+  return { ok: true, cap: Number(capRaw) || MAX_FILTERED_OUTPUT_BYTES, cmd: seen.get("--cmd") };
 }
 
 if (isMainModule()) {
@@ -368,12 +348,11 @@ if (isMainModule()) {
     process.stderr.write(`[agy-fixpack cli-filter] ${args.reason}\n`);
     process.exit(2);
   }
-  const command = args.cmd !== null ? args.cmd : args.envName ? process.env[args.envName] : decodeBase64UrlCommand(args.b64);
+  const command = args.cmd;
   if (!command) {
-    process.stderr.write("[agy-fixpack cli-filter] missing --cmd / --cmd-env command\n");
+    process.stderr.write("[agy-fixpack cli-filter] empty --cmd command\n");
     process.exit(2);
   }
-  if (args.envName) delete process.env[args.envName];
   const exitCode = await runWrappedCommand(command, args.cap);
   // Windows PowerShell -Command flattens a native exit code to 0/1, so the exact code is also reported in the output.
   if (process.platform === "win32" && exitCode !== 0) process.stdout.write(`[agy-fixpack: exit code ${exitCode}]\n`);

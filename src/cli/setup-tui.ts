@@ -58,6 +58,9 @@ export interface TuiFieldDef {
   placeholder?: string;
   getValue: (state: TuiState) => string | number | boolean;
   setValue: (state: TuiState, val: string | number | boolean) => string | null;
+  /** Bool fields only: notice shown in the status line when the user switches the field on. */
+  enableWarningEn?: string;
+  enableWarningZh?: string;
 }
 
 export interface TuiState {
@@ -74,7 +77,7 @@ export interface TuiState {
   mode: "browse" | "edit" | "confirm-uninstall" | "confirm-quit";
   editBuffer: string;
   editError: string | null;
-  toast: { kind: "info" | "ok" | "err"; text: string } | null;
+  toast: { kind: "info" | "ok" | "warn" | "err"; text: string } | null;
   ctx: TuiContext;
 }
 
@@ -339,6 +342,32 @@ export const TUI_FIELDS: TuiFieldDef[] = [
       s.outputCapBytes = Math.floor(n);
       return null;
     },
+  },
+  {
+    id: "outputFilter.wrapBuildCommands",
+    tab: "tier1",
+    groupEn: "Output Filter",
+    groupZh: "命令输出精简",
+    labelEn: "Also Filter Build/Test Commands",
+    labelZh: "也过滤构建/测试命令",
+    descEn:
+      "Off by default; the filter then only handles search and status commands (rg, grep, fd, tree, git log/status, docker ps, kubectl get). " +
+      "When on, build, test and install commands (npm test, cargo build, pytest, make, eslint, ...) are filtered too. " +
+      "Warning: they then run outside agy's terminal sandbox with your full user permissions, including code from the " +
+      "repository (npm scripts, postinstall, build.rs, conftest.py, Makefiles). Only enable it for repositories you trust.",
+    descZh:
+      "默认关闭，此时过滤器只处理搜索和状态类命令（rg、grep、fd、tree、git log/status、docker ps、kubectl get）。" +
+      "开启后，构建、测试和安装命令（npm test、cargo build、pytest、make、eslint 等）也会被过滤。" +
+      "警告：这些命令会在 agy 的终端沙箱之外运行，拥有你的全部用户权限，其中也包括仓库里的代码" +
+      "（npm scripts、postinstall、build.rs、conftest.py、Makefile）。只在你信任的仓库中开启。",
+    kind: "bool",
+    getValue: (s) => s.config.outputFilter.wrapBuildCommands === true,
+    setValue: (s, v) => {
+      s.config.outputFilter = { ...s.config.outputFilter, wrapBuildCommands: Boolean(v) };
+      return null;
+    },
+    enableWarningEn: "Build/test/install commands will run outside agy's sandbox with your full permissions, repo code included. Trusted repos only.",
+    enableWarningZh: "构建/测试/安装命令将在 agy 沙箱之外以你的全部权限运行（包括仓库代码）。只用于你信任的仓库。",
   },
   {
     id: "rules.target",
@@ -897,6 +926,7 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
         stackWithDefault: Boolean(state.selections.statusline?.stackWithDefault),
       },
       autoApproveJudge: { ...state.config.autoApproveJudge },
+      outputFilter: { ...state.config.outputFilter },
     },
   });
 
@@ -1118,9 +1148,13 @@ export function applyTuiKey(state: TuiState, key: string): TuiActionResult {
   // Toggle / adjust / edit active field
   if (field.kind === "bool") {
     if (key === "space" || key === "enter" || key === "left" || key === "right") {
-      field.setValue(state, !Boolean(field.getValue(state)));
+      const nextOn = !Boolean(field.getValue(state));
+      field.setValue(state, nextOn);
       state.dirty = true;
       state.toast = null;
+      if (nextOn && field.enableWarningEn) {
+        state.toast = { kind: "warn", text: tr(state.lang, field.enableWarningEn, field.enableWarningZh ?? field.enableWarningEn) };
+      }
     }
     return "continue";
   }
@@ -1318,7 +1352,7 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
         : `${C.green}ON${C.reset} (${truncatePlain(state.config.autoApproveJudge.model || "unset", 14)}, L3:${state.config.autoApproveJudge.fallback})`
       : `${C.gray}OFF${C.reset} (L3:${state.config.autoApproveJudge.fallback})`;
     rightRows.push(`  Tier 1 HUD   : ${state.selections.statusline?.enabled !== false ? `${C.green}ON${C.reset} (${state.selections.statusline?.preset})` : `${C.gray}OFF${C.reset}`}`);
-    rightRows.push(`  Output Filter: ${state.selections.moduleB === "builtin-output-cap" ? `${C.green}ON${C.reset} (${state.outputCapBytes}B)` : `${C.gray}OFF${C.reset}`}`);
+    rightRows.push(`  Output Filter: ${state.selections.moduleB === "builtin-output-cap" ? `${C.green}ON${C.reset} (${state.outputCapBytes}B${state.config.outputFilter.wrapBuildCommands ? `, ${C.yellow}+build${C.reset}` : ""})` :`${C.gray}OFF${C.reset}`}`);
     rightRows.push(`  Auto-Approve : ${C.cyan}${state.selections.moduleD}${C.reset}`);
     rightRows.push(`  LLM Judge    : ${judgeTag}`);
     rightRows.push(`  Compaction   : ${state.selections.moduleA.contextCompaction400k ? `${C.green}ON${C.reset} (${capK}k)` : `${C.gray}OFF${C.reset}`}`);
@@ -1357,8 +1391,8 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
   } else if (state.mode === "confirm-quit") {
     statusLine = `${C.yellow}${C.bold}[!] ${tr(state.lang, "You have unsaved changes. [S] Save & Exit  [D] Discard & Exit  [Esc] Stay", "您有尚未保存的修改：[S] 保存并退出  [D] 放弃并退出  [Esc] 返回")}${C.reset}`;
   } else if (state.toast) {
-    const color = state.toast.kind === "ok" ? C.brightGreen : state.toast.kind === "err" ? C.red : C.brightCyan;
-    const icon = state.toast.kind === "ok" ? "[OK]" : state.toast.kind === "err" ? "[ERR]" : "[i]";
+    const color = state.toast.kind === "ok" ? C.brightGreen : state.toast.kind === "err" ? C.red : state.toast.kind === "warn" ? C.yellow : C.brightCyan;
+    const icon = state.toast.kind === "ok" ? "[OK]" : state.toast.kind === "err" ? "[ERR]" : state.toast.kind === "warn" ? "[!]" : "[i]";
     statusLine = `${color}${icon} ${truncatePlain(state.toast.text, innerW - 8)}${C.reset}`;
   } else {
     statusLine = `${C.dim}${tr(

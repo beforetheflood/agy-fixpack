@@ -88,15 +88,15 @@ describe("output-filter wrapper agrees with the managed allow rule", () => {
       const r = evaluatePreToolOutputFilter(run(cmd, "W"), { platform: "win32", classify: false, defaultDecision: "allow" });
       expect([cmd, r.overwrite]).toEqual([cmd, undefined]);
     }
-    const ok = evaluatePreToolOutputFilter(run("bun test", "W"), { platform: "win32", classify: false, defaultDecision: "allow", filterScriptPath: FILTER });
-    expect(ok.overwrite?.CommandLine).toBe(buildFilteredCommandLine("bun test", FILTER, 7900, "win32"));
+    const ok = evaluatePreToolOutputFilter(run("git status", "W"), { platform: "win32", classify: false, defaultDecision: "allow", filterScriptPath: FILTER });
+    expect(ok.overwrite?.CommandLine).toBe(buildFilteredCommandLine("git status", FILTER, 7900, "win32"));
     // ...and the gate unwraps exactly that text back to the inner command.
-    expect(unwrapOutputFilter(ok.overwrite?.CommandLine, "win32")).toBe("bun test");
+    expect(unwrapOutputFilter(ok.overwrite?.CommandLine, "win32")).toBe("git status");
   });
 
   it("the output filter classifies with the configured state dir and platform", () => {
     let seen: Record<string, unknown> | null = null;
-    evaluatePreToolOutputFilter(run("bun test"), {
+    evaluatePreToolOutputFilter(run("git status"), {
       classifyImpl: (_p: unknown, o: Record<string, unknown>) => { seen = o; return { verdict: "approve" }; },
       filterScriptPath: FILTER,
     });

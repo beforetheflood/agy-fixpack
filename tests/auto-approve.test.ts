@@ -5,8 +5,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { join } from "node:path";
 // @ts-expect-error zero-dep ESM hook module
 import { classifyPreToolUse, decidePreToolUse, loadUserRules, logDecision, unwrapOutputFilter } from "../src/hooks/agy-auto-approve.mjs";
-// @ts-expect-error zero-dep ESM hook module
-import { encodeBase64UrlCommand } from "../src/hooks/cli-filter.mjs";
 
 const L = { platform: "linux", home: "/home/u", rules: { allow: [["hc", "ls"]], exclude: [["hc", "kill"]] } };
 const W = { platform: "win32", home: "C:\\Users\\u", rules: { allow: [], exclude: [] }, env: { TEMP: "C:\\Users\\u\\AppData\\Local\\Temp" } };
@@ -261,7 +259,7 @@ describe("auto-approve filesystem-level checks (real host paths)", () => {
 
   it("unwraps only our own output-filter wrapper", () => {
     const real = join(import.meta.dir, "..", "src", "hooks", "cli-filter.mjs");
-    const b64 = encodeBase64UrlCommand("bun test");
+    const b64 = "b:YnVuIHRlc3Q"; // base64url of "bun test" (removed legacy spelling)
     expect(unwrapOutputFilter(`node '${real}' --cap-bytes 7900 --cmd 'bun test'`)).toBe("bun test");
     // The encoded legacy form is no longer generated and no longer unwrapped.
     expect(unwrapOutputFilter(`node '${real}' --cap-bytes 7900 --b64 ${b64}`)).not.toBe("bun test");
