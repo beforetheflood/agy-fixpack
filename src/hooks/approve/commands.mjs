@@ -47,6 +47,45 @@ const ENV_GREY = new Set([
   "GIT_ASKPASS", "SSH_ASKPASS", "PATH", "PSMODULEPATH", "COMSPEC", "SHELL", "EDITOR", "VISUAL", "PAGER", "GIT_PAGER",
   "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "NPM_CONFIG_REGISTRY", "PIP_INDEX_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
 ]);
+// Toolchain settings read from the environment: they swap the shell, compiler wrapper, linker, runner, JVM or package
+// source, or inject options (GOFLAGS=-toolexec=..., MAKEFLAGS=--eval=..., PYTEST_ADDOPTS=-p ...).
+const TOOLCHAIN_ENV_GREY_RE = new RegExp("^(?:" + [
+  "NPM_CONFIG_\\w+", "YARN_\\w+", "BUN_CONFIG_\\w+", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "GOFLAGS",
+  "GOTOOLCHAIN", "GOENV", "GOROOT", "GOPROXY", "GONOSUMDB", "GONOSUMCHECK", "GOSUMDB", "GOINSECURE", "RUSTC_WRAPPER",
+  "RUSTC_WORKSPACE_WRAPPER", "RUSTC", "RUSTDOC", "CARGO_BUILD_\\w+", "CARGO_TARGET_\\w+_(?:RUNNER|LINKER)", "CARGO_HOME",
+  "CARGO_REGISTRIES_\\w+", "CARGO_REGISTRY_\\w+", "CARGO_SOURCE_\\w+", "CARGO_ENCODED_RUSTFLAGS", "PYTEST_ADDOPTS",
+  "PYTEST_PLUGINS", "PIP_\\w+", "UV_\\w+", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS", "JAVA_HOME",
+  "GRADLE_OPTS", "GRADLE_USER_HOME", "MAVEN_OPTS", "MAVEN_ARGS", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS",
+  "DOTNET_ROOT", "CORECLR_PROFILER\\w*", "CORECLR_ENABLE_PROFILING", "COR_PROFILER\\w*", "COR_ENABLE_PROFILING",
+  "MSBUILDEXTENSIONSPATH", "CCACHE_PREFIX",
+].join("|") + ")$");
+// Harmless switches inside the families above (progress bars, immutable installs, caching, prompts).
+const TOOLCHAIN_ENV_OK = new Set([
+  "YARN_ENABLE_IMMUTABLE_INSTALLS", "YARN_ENABLE_PROGRESS_BARS", "YARN_ENABLE_TELEMETRY", "YARN_ENABLE_INLINE_BUILDS",
+  "YARN_ENABLE_COLORS", "YARN_ENABLE_HYPERLINKS", "PIP_DISABLE_PIP_VERSION_CHECK", "PIP_NO_INPUT", "PIP_NO_CACHE_DIR",
+  "PIP_QUIET", "PIP_PROGRESS_BAR", "UV_NO_CACHE", "UV_FROZEN", "UV_LOCKED", "UV_NO_SYNC", "UV_OFFLINE", "UV_NO_PROGRESS",
+  "UV_COMPILE_BYTECODE", "UV_LINK_MODE", "NPM_CONFIG_FUND", "NPM_CONFIG_AUDIT", "NPM_CONFIG_LOGLEVEL", "NPM_CONFIG_YES",
+  "NPM_CONFIG_UPDATE_NOTIFIER", "NPM_CONFIG_PROGRESS",
+]);
+// Compiler/tool selections: a bare program name is a PATH lookup like any command; a path must be the workspace's.
+const TOOL_ENV_PATHCHECK = new Set(["CC", "CXX", "CPP", "LD", "AR", "AS", "FC", "NM", "RANLIB", "STRIP", "OBJCOPY", "CROSS_COMPILE", "PKG_CONFIG", "CMAKE_TOOLCHAIN_FILE"]);
+const FLAGS_ENV_RE = /^(?:C|CXX|CPP|LD|F|CGO_(?:C|CXX|CPP|F|LD)|RUST|RUSTDOC|CARGO_BUILD_RUST)FLAGS$/;
+
+/** Verdict for setting environment variable `name` to `value` (null when harmless). */
+function envNameVerdict(name, value, st, ctx) {
+  const up = name.toUpperCase();
+  if (ENV_DENY.has(up)) return deny(`${name}= library injection`);
+  if (ENV_GREY.has(up)) return grey(`sets ${name}`);
+  if (TOOL_ENV_PATHCHECK.has(up) || FLAGS_ENV_RE.test(up)) {
+    const v = String(value ?? "");
+    if (TOOL_ENV_PATHCHECK.has(up) && /\s/.test(v.trim())) return grey(`sets ${name} to a command line`);
+    if (/(?:^|\s)-(?:fplugin|B|wrapper|specs|Xclang|Xplugin|load|-plugin|plugin)|(?:^|\s)-C\s*(?:linker|link-arg|link-args|codegen-backend|llvm-args)\b|(?:^|\s)-Z/.test(v)) return grey(`sets ${name} with a plugin, linker or unstable option`);
+    const hit = st && ctx ? outsideRef(v, st, ctx) : (/[\\/~$%]/.test(v) ? v : null);
+    return hit !== null ? grey(`sets ${name} to a path outside the workspace (${hit})`) : null;
+  }
+  if (TOOLCHAIN_ENV_GREY_RE.test(up) && !TOOLCHAIN_ENV_OK.has(up)) return grey(`sets ${name}`);
+  return null;
+}
 const SECRETISH_NAME_RE = /TOKEN|SECRET|PASSW|PASSWD|API_?KEY|PRIVATE|CREDENTIAL|AUTH|SESSION|COOKIE/i;
 
 const SYSTEM_DIRS_POSIX = [
@@ -647,12 +686,12 @@ function stripPrefixes(words, dialect) {
   return { words: words.slice(i), assigns, wrappers, invoked, envSplit, chdir };
 }
 
-function checkAssignments(assigns) {
+function checkAssignments(assigns, st, ctx) {
   let r = null;
   for (const a of assigns) {
-    const name = a.name.toUpperCase();
-    if (ENV_DENY.has(name)) return deny(`${a.name}= library injection`);
-    if (ENV_GREY.has(name)) r = worst(r, grey(`sets ${a.name}`));
+    const ev = envNameVerdict(a.name, a.value, st, ctx);
+    if (ev && ev.verdict === "deny") return ev;
+    r = worst(r, ev);
     if (a.word.hasSub) r = worst(r, grey(`assignment from command substitution`));
   }
   return r;
@@ -700,7 +739,7 @@ function classifyStatement(s, st, opts) {
   }
 
   const { words, assigns, wrappers, invoked, envSplit, chdir } = stripPrefixes(s.words, dialect);
-  const ar = checkAssignments(assigns);
+  const ar = checkAssignments(assigns, st, opts.ctx);
   if (ar && ar.verdict === "deny") return ar;
   r = worst(r, ar);
   if (envSplit) return worst(r, grey("env -S splits a string into a new command line"));
@@ -1013,9 +1052,9 @@ function classifyPwshExpression(words, st, opts, s) {
   const asg = findPwshAssignment(text);
   if (!asg) return r;
   for (const m of asg.lhs.matchAll(/\$\{?env:([A-Za-z_][A-Za-z0-9_]*)/gi)) {
-    const name = m[1].toUpperCase();
-    if (ENV_DENY.has(name)) return deny(`$env:${m[1]} library injection`);
-    if (ENV_GREY.has(name)) r = worst(r, grey(`sets $env:${m[1]}`));
+    const ev = envNameVerdict(m[1], asg.rhs.trim().replace(/^(['"])([\s\S]*)\1$/, "$2"), st, opts.ctx);
+    if (ev && ev.verdict === "deny") return deny(`$env:${m[1]} library injection`);
+    if (ev) r = worst(r, grey(`sets $env:${m[1]}`));
   }
   if (/^\s*\[/.test(asg.lhs) || /\$\{(?!env:)/i.test(asg.lhs)) r = worst(r, grey("typed or provider-qualified assignment"));
   // The right-hand side is a full statement (pipeline, `& cmd`, `iex ...`, another expression): classify it as one.
@@ -1287,9 +1326,9 @@ function classifyPure(n, args, st, opts) {
       for (const x of args) {
         const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(x.text);
         if (m) {
-          const up = m[1].toUpperCase();
-          if (ENV_DENY.has(up)) return deny(`${m[1]}= library injection`);
-          if (ENV_GREY.has(up)) r = worst(r, grey(`sets ${m[1]}`));
+          const ev = envNameVerdict(m[1], x.text.slice(m[0].length), st, opts.ctx);
+          if (ev && ev.verdict === "deny") return ev;
+          r = worst(r, ev);
         } else if (n === "set" && opts.dialect === "cmd" && !/^\/[ap]$/i.test(x.text)) {
           // `set A` prints every variable whose name starts with A (AWS_SECRET_ACCESS_KEY, API_KEY, ...).
           r = worst(r, grey(`set ${x.text} prints all variables starting with that prefix`));
@@ -1497,7 +1536,8 @@ function classifyGit(args, st, opts) {
     return grey(`git ${sub}`);
   }
   if (GIT_LOCAL_WRITE.has(sub)) {
-    if (sub === "am" || sub === "lfs") return grey(`git ${sub}`);
+    // `git apply` writes wherever the patch says (--unsafe-paths, --directory) and a patch is unreviewed input.
+    if (sub === "am" || sub === "lfs" || sub === "apply") return grey(`git ${sub}`);
     return approve(`git ${sub}`);
   }
   return grey(`git ${sub}`);
@@ -1511,6 +1551,203 @@ function scriptNameSafe(name) {
   return SAFE_SCRIPT_RE.test(name) && !UNSAFE_SCRIPT_RE.test(name);
 }
 
+// Build tools and test runners take options that load configuration, plugins or code from a path, swap the shell,
+// compiler or wrapper, or write build output somewhere. Each handler below parses its options against an explicit
+// allowlist (the classifyCurl approach): an unknown option is never L1, and a path-valued option must resolve inside
+// the workspace (or, for build output, to a writable location).
+
+const NULL_DEVICES = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "nul"]);
+
+/** Path-looking parts of a free-text value: whole tokens, `key=/path`, `-javaagent:/path`, glued `-B/path`. */
+function pathCandidates(text) {
+  const out = [];
+  const stripped = String(text).replace(/[a-z][a-z0-9+.-]*:\/\/[^\s,;'"]*/gi, " ");
+  for (const tok of stripped.split(/[\s,;'"=()]+/)) {
+    if (!tok) continue;
+    const cands = [tok];
+    for (let i = 2; i < tok.length; i += 1) if (tok[i] === ":") cands.push(tok.slice(i + 1));
+    const glued = /^-[A-Za-z](.+)$/s.exec(tok);
+    if (glued) cands.push(glued[1]);
+    for (const c of cands) {
+      if (/^(?:~(?:[\\/]|$)|\.\.(?:[\\/]|$)|[\\/]|[A-Za-z]:[\\/]|\$|%[A-Za-z_]+%)/.test(c) || /[\\/]\.\.(?:[\\/]|$)/.test(c)) out.push(c);
+    }
+  }
+  return out;
+}
+
+/** The first path a free-text value refers to that is not inside the workspace (dynamic paths count), or null. */
+function outsideRef(text, st, ctx) {
+  for (const c of pathCandidates(text)) {
+    if (NULL_DEVICES.has(c.toLowerCase())) continue;
+    const expanded = expandHomeAndEnv(c, ctx);
+    if (/^(?:\$|%[A-Za-z_]+%)/.test(expanded)) return c;
+    if (st.baseUnknown && !isAbsoluteLike(c, ctx)) return c;
+    if (!isInWorkspace(ctx, resolvePath(c, ctx, st.base))) return c;
+  }
+  return null;
+}
+
+/** Arguments handed through to another program: only checked for references to paths outside the workspace. */
+function refsVerdict(words, st, ctx, label) {
+  for (const w of words) {
+    const hit = outsideRef(w.text, st, ctx);
+    if (hit !== null) return grey(`${label}: argument refers to a path outside the workspace (${hit})`);
+  }
+  return null;
+}
+
+/** A path that the tool loads, runs or treats as its project: it must resolve inside the workspace. */
+function wsPathVerdict(word, st, ctx, label) {
+  const text = word?.text;
+  if (!text) return grey(`${label} without a path`);
+  if ((wordIsDynamic(word) && !homeOnlyExpansion(word, ctx)) || (st.baseUnknown && !isAbsoluteLike(text, ctx))) return grey(`${label}: dynamic or unresolved path (${word.raw || text})`);
+  const pr = checkPathWord(word, "read", st, ctx);
+  if (pr.verdict === "deny") return pr;
+  if (!isInWorkspace(ctx, resolvePath(text, ctx, st.base))) return grey(`${label} points outside the workspace (${text})`);
+  return null;
+}
+
+/** Does a positional look like a filesystem path (as opposed to a test name, package or target)? */
+function looksLikePath(text) {
+  return /^(?:\.|\/|\\|~|[A-Za-z]:[\\/]|\$)/.test(text) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(text);
+}
+
+function checkOptValue(kind, word, st, ctx, label) {
+  if (kind === "any") return null;
+  if (kind === "ws") return wsPathVerdict(word, st, ctx, label);
+  if (kind === "refs") return refsVerdict([word], st, ctx, label);
+  if (kind === "out") {
+    const r = checkPathWord(word, "write", st, ctx);
+    return r.verdict === "approve" ? null : r;
+  }
+  if (typeof kind === "function") return kind(word, st, ctx, label);
+  return grey(`${label} is not on the L1 option list`);
+}
+
+/** Build an option map: `bool`/`opt`/`optnum`/`grey` are space-separated names, `value` maps a name to a value kind. */
+function optMap({ bool = "", opt = "", optnum = "", grey: greyNames = "", value = {} } = {}) {
+  const m = new Map();
+  for (const [names, kind] of [[bool, "bool"], [opt, "opt"], [optnum, "optnum"], [greyNames, "grey"]]) {
+    for (const n of names.split(/\s+/)) if (n) m.set(n, kind);
+  }
+  for (const [n, kind] of Object.entries(value)) m.set(n, kind);
+  return m;
+}
+
+/**
+ * Parse argv against an option allowlist.
+ *   long: Map name -> kind. Words starting with `--` (and, without `short`, any `-word`) are looked up whole, with an
+ *         optional `=value`. Kinds: "bool" (no value), "opt" (bare or `=value`), "optnum" (bare, `=N` or a following
+ *         number), "grey" (never L1), "rest" (everything after it is handed to the program), or a value kind.
+ *   short: Map letter -> kind for clustered short options (`-xvs`, `-j8`, `-ra`).
+ *   prefix: [[RegExp, kind]] tried first on every word; group 1 is a glued value (`-DKEY=V`, `/p:X=1`).
+ *   singleDash: long names are spelled with one dash (Go); `--name` is accepted as an alias.
+ *   afterDashDash: "passthrough" (default: words after `--` go to the program being run) or "positional".
+ *   stopAt: stop option parsing after the first positional; the remaining words are returned as `passthrough`.
+ * Value kinds: "any", "ws" (path inside the workspace), "out" (writable path), "refs" (free text without outside
+ * paths) or a function(word, st, ctx, label) -> verdict|null.
+ * Returns { verdict } for an unknown option or unsafe value, else { positionals, passthrough, seen, dashdash }.
+ */
+function parseToolArgs(args, spec, st, ctx, label) {
+  const positionals = [];
+  const seen = new Set();
+  let passthrough = [];
+  let dashdash = false;
+  const fail = (verdict) => ({ verdict });
+  const takeValue = (k, w, glued, name) => {
+    if (glued !== undefined && glued !== "") return { value: { ...w, text: glued, raw: glued }, next: k };
+    const value = args[k + 1];
+    return value ? { value, next: k + 1 } : { error: grey(`${label} ${name} without a value`) };
+  };
+  for (let k = 0; k < args.length; k += 1) {
+    const w = args[k];
+    const x = w.text;
+    if (x === "--") {
+      dashdash = true;
+      if (spec.afterDashDash === "positional") positionals.push(...args.slice(k + 1));
+      else passthrough = args.slice(k + 1);
+      break;
+    }
+    let matched = false;
+    for (const [re, kind] of spec.prefix || []) {
+      const m = re.exec(x);
+      if (!m) continue;
+      matched = true;
+      seen.add(x);
+      if (kind === "bool") break;
+      if (kind === "grey") return fail(grey(`${label} ${x} is not on the L1 option list`));
+      if (kind === "opt") {
+        if (m[1]) { const v = refsVerdict([{ ...w, text: m[1], raw: m[1] }], st, ctx, `${label} ${x}`); if (v) return fail(v); }
+        break;
+      }
+      const tv = takeValue(k, w, m[1], x);
+      if (tv.error) return fail(tv.error);
+      k = tv.next;
+      const v = checkOptValue(kind, tv.value, st, ctx, `${label} ${x}`);
+      if (v) return fail(v);
+      break;
+    }
+    if (matched) continue;
+    if (x === "-" || !x.startsWith("-")) {
+      positionals.push(w);
+      if (spec.stopAt) { passthrough = args.slice(k + 1); break; }
+      continue;
+    }
+    if (spec.short && !x.startsWith("--")) {
+      for (let c = 1; c < x.length; c += 1) {
+        const letter = x[c];
+        const kind = spec.short.get(letter);
+        if (kind === undefined) return fail(grey(`${label} -${letter} is not on the L1 option list`));
+        seen.add(`-${letter}`);
+        if (kind === "bool") continue;
+        if (kind === "grey") return fail(grey(`${label} -${letter} is not on the L1 option list`));
+        const glued = x.slice(c + 1);
+        if (kind === "optnum") {
+          if (glued && !/^\d+(?:\.\d+)?$/.test(glued)) return fail(grey(`${label} -${letter}${glued}`));
+          if (!glued && /^\d+(?:\.\d+)?$/.test(args[k + 1]?.text || "")) k += 1;
+          break;
+        }
+        if (kind === "opt") {
+          if (glued) { const v = refsVerdict([{ ...w, text: glued, raw: glued }], st, ctx, `${label} -${letter}`); if (v) return fail(v); }
+          break;
+        }
+        const tv = takeValue(k, w, glued.replace(/^=/, ""), `-${letter}`);
+        if (tv.error) return fail(tv.error);
+        k = tv.next;
+        const v = checkOptValue(kind, tv.value, st, ctx, `${label} -${letter}`);
+        if (v) return fail(v);
+        break;
+      }
+      continue;
+    }
+    const eq = x.indexOf("=");
+    let name = eq > 0 ? x.slice(0, eq) : x;
+    if (spec.singleDash && name.startsWith("--")) name = name.slice(1);
+    const kind = spec.long.get(name);
+    if (kind === undefined) return fail(grey(`${label} ${name} is not on the L1 option list`));
+    seen.add(name);
+    const glued = eq > 0 ? x.slice(eq + 1) : undefined;
+    if (kind === "bool") { if (glued !== undefined) return fail(grey(`${label} ${name} takes no value`)); continue; }
+    if (kind === "grey") return fail(grey(`${label} ${name} is not on the L1 option list`));
+    if (kind === "rest") { passthrough = args.slice(k + 1); break; }
+    if (kind === "opt") {
+      if (glued !== undefined) { const v = refsVerdict([{ ...w, text: glued, raw: glued }], st, ctx, `${label} ${name}`); if (v) return fail(v); }
+      continue;
+    }
+    if (kind === "optnum") {
+      if (glued !== undefined && !/^\d+(?:\.\d+)?$/.test(glued)) return fail(grey(`${label} ${x}`));
+      if (glued === undefined && /^\d+(?:\.\d+)?$/.test(args[k + 1]?.text || "")) k += 1;
+      continue;
+    }
+    const tv = takeValue(k, w, glued, name);
+    if (tv.error) return fail(tv.error);
+    k = tv.next;
+    const v = checkOptValue(kind, tv.value, st, ctx, `${label} ${name}`);
+    if (v) return fail(v);
+  }
+  return { positionals, passthrough, seen, dashdash };
+}
+
 function classifyJsDevTool(tool, rest, st, opts) {
   const sub = rest.find((w) => !w.text.startsWith("-"))?.text || "";
   const unsafe = JS_DEV_TOOL_UNSAFE_SUB[tool];
@@ -1520,94 +1757,154 @@ function classifyJsDevTool(tool, rest, st, opts) {
     for (const w of rest.filter((x) => !x.text.startsWith("-"))) r = worst(r, checkPathWord(w, "delete", st, opts.ctx));
     return r;
   }
-  return approve(`${tool} ${sub}`.trim());
+  // Config files, plugins, rule directories and setup files given by path must come from the workspace.
+  return refsVerdict(rest, st, opts.ctx, tool) || approve(`${tool} ${sub}`.trim());
 }
 
-const PM_VALUE_FLAGS = new Set(["--filter", "-F", "-C", "--dir", "--prefix", "-w", "--workspace", "--cwd", "--loglevel", "--reporter", "--registry", "--cache", "--userconfig", "--tag"]);
+// npm/pnpm/yarn/bun options. Anything else (--userconfig, --globalconfig, --script-shell, --node-options,
+// --registry, bun --preload/--config, ...) overrides configuration or loads code and is not L1.
+const PM_BOOL = [
+  "--silent -s --quiet -q -d --dd --verbose --json --parseable --long -l --all -a --workspaces --ws",
+  "--include-workspace-root --if-present --ignore-scripts --no-audit --audit --no-fund --fund --prefer-offline",
+  "--prefer-online --offline --legacy-peer-deps --strict-peer-deps --production --prod --dev -D --save -S --save-dev",
+  "--save-optional -O --save-peer --save-exact -E --exact --no-save --save-prod -P --dry-run --no-color --progress",
+  "--no-progress --yes -y --no-package-lock --package-lock-only --foreground-scripts --no-optional --frozen-lockfile",
+  "--no-frozen-lockfile --prefer-frozen-lockfile --recursive -r --parallel --stream --aggregate-output --workspace-root",
+  "--immutable --immutable-cache --check-cache --pure-lockfile --non-interactive --no-lockfile --peer --tilde",
+  "--check-files --watch --no-bail --bail --sort --reverse --lockfile-only --resolution-only --fix-lockfile",
+  "--ignore-workspace-root-check -W --version -v --help -h",
+].join(" ");
+const PM_VALUES = {
+  "--loglevel": "any", "--omit": "any", "--include": "any", "--depth": "any", "--tag": "any", "--audit-level": "any",
+  "--filter": "any", "-F": "any", "--workspace": "any", "--prefix": "ws", "-C": "ws", "--dir": "ws", "--cwd": "ws",
+  "--cache": "out", "--reporter": "any", "--network-concurrency": "any", "--workspace-concurrency": "any",
+  "--save-prefix": "any", "--mode": "any",
+  "--location": (w) => (/^global$/i.test(w.text) ? grey("global operation") : null),
+};
+const PM_SPECS = {};
+function nodePmSpec(pm) {
+  if (!PM_SPECS[pm]) {
+    const long = optMap({ bool: PM_BOOL, opt: "--color", grey: "-g --global --registry --userconfig --globalconfig", value: PM_VALUES });
+    // npm: `-w <name>` selects a workspace; pnpm: `-w` is --workspace-root.
+    long.set("-w", pm === "npm" ? "any" : "bool");
+    PM_SPECS[pm] = { long };
+  }
+  return PM_SPECS[pm];
+}
+// `bun test` is bun's own test runner (preload, config and coverage options are bun's, not a script's).
+const BUN_TEST_SPEC = {
+  long: optMap({
+    bool: "--watch --coverage --only --todo -u --update-snapshots --concurrent --randomize --pass-with-no-tests --only-failures --silent",
+    opt: "--bail",
+    value: { "--timeout": "any", "-t": "any", "--test-name-pattern": "any", "--rerun-each": "any", "--seed": "any", "--coverage-reporter": "any", "--coverage-dir": "out", "--reporter": "any", "--reporter-outfile": "out", "--max-concurrency": "any" },
+  }),
+  afterDashDash: "positional",
+};
+
+const PM_RUN_SUBS = new Set(["run", "run-script", "rum", "urn"]);
+const PM_SCRIPT_SUBS = new Set(["test", "t", "tst", "start", "stop", "restart"]);
+const PM_EXEC_SUBS = new Set(["exec", "x", "dlx"]);
+const PM_INSTALL_SUBS = new Set(["install", "i", "isntall", "add", "ci", "clean-install", "install-clean", "it", "install-test", "cit"]);
+const PM_INFO_SUBS = new Set(["ls", "list", "ll", "la", "outdated", "view", "info", "show", "v", "why", "explain", "audit", "doctor", "help", "config", "c", "fund", "query", "licenses", "pack", "root", "prefix", "bin", "search", "docs", "repo", "bugs", "home", "completion", "whoami", "ping", "cache", "store", "env", "pkg", "dedupe", "ddp", "prune", "rebuild", "rb", "init", "create", "build", "upgrade-interactive", "patch", "patch-commit", "import", "node", "setup", "approve-builds"]);
+const PM_ACCOUNT_SUBS = new Set(["publish", "unpublish", "deprecate", "owner", "access", "adduser", "login", "logout", "token", "team", "org", "star", "unstar", "dist-tag", "hook", "profile", "link", "ln", "unlink", "uninstall", "remove", "rm", "r", "un", "update", "up", "upgrade", "version", "set-script", "global", "plugin", "policies", "npm"]);
 
 function classifyNodePm(pm, args, st, opts) {
-  // Drop value-taking global flags so `pnpm --filter web build` is seen as `build`.
-  const kept = [];
-  for (let k = 0; k < args.length; k += 1) {
-    const x = args[k].text;
-    if (PM_VALUE_FLAGS.has(x) && k + 1 < args.length) {
-      if (x === "--registry" || x === "--userconfig") return grey(`${pm} ${x} overrides registry/config`);
-      if (x === "-C" || x === "--dir" || x === "--prefix" || x === "--cwd") {
-        const r = checkPathWord(args[k + 1], "meta", st, opts.ctx);
-        if (r.verdict !== "approve") return r;
-      }
-      k += 1;
-      continue;
-    }
-    if (/^--registry=/.test(x)) return grey(`${pm} --registry overrides the package source`);
-    kept.push(args[k]);
-  }
-  args = kept;
-  const t = args.map((w) => w.text);
-  const lowerT = t.map((x) => x.toLowerCase());
-  if (lowerT.some((x) => ["-g", "--global", "--location=global"].includes(x))) return grey(`${pm} global operation`);
-  const subIdx = t.findIndex((x) => !x.startsWith("-"));
-  const sub = subIdx >= 0 ? lowerT[subIdx] : "";
-  const rest = subIdx >= 0 ? args.slice(subIdx + 1) : [];
-  const restPos = rest.filter((w) => !w.text.startsWith("-"));
-  if (!sub) {
-    if (pm === "yarn" || pm === "bun" && t.length === 0) return pm === "yarn" ? approve("yarn install") : grey("bun repl");
-    if (lowerT.some((x) => ["-v", "--version", "-h", "--help"].includes(x))) return approve(`${pm} --version`);
+  const ctx = opts.ctx;
+  const spec = nodePmSpec(pm);
+  // Options before the subcommand are the package manager's own.
+  const head = parseToolArgs(args, { ...spec, stopAt: true }, st, ctx, pm);
+  if (head.verdict) return head.verdict;
+  if (head.positionals.length === 0) {
+    if (head.dashdash) return grey(`${pm} --`);
+    if (pm === "yarn") return approve("yarn install");
+    if (pm === "bun" && args.length === 0) return grey("bun repl");
+    if (["-v", "--version", "-h", "--help"].some((f) => head.seen.has(f))) return approve(`${pm} --version`);
     return grey(`${pm} without subcommand`);
   }
-  const installs = new Set(["install", "i", "isntall", "add", "ci", "clean-install", "install-clean", "it", "install-test", "cit"]);
-  if (installs.has(sub)) {
-    if (["add"].includes(sub) || restPos.length > 0) {
-      return grey(`${pm} ${sub} adds new packages (${restPos.map((w) => w.text).join(" ") || "?"})`);
-    }
-    return approve(`${pm} ${sub} (declared dependencies)`);
-  }
-  if (["test", "t", "tst", "start", "stop", "restart"].includes(sub)) return approve(`${pm} ${sub}`);
-  if (sub === "run" || sub === "run-script" || sub === "rum" || sub === "urn") {
-    const script = restPos[0]?.text || "";
+  const sub = head.positionals[0].text.toLowerCase();
+  const rest = head.passthrough;
+  const label = `${pm} ${sub}`;
+  // npm reads every option before `--` as its own configuration, wherever it appears; pnpm/yarn/bun hand the words
+  // after a script name to the script, which only get checked for paths outside the workspace.
+  const parseRest = (stopAt, s = spec) => parseToolArgs(rest, stopAt ? { ...s, stopAt: true } : s, st, ctx, label);
+  const handedOn = (r, words) => refsVerdict(words, st, ctx, label) || r;
+
+  if (PM_RUN_SUBS.has(sub)) {
+    const r = parseRest(pm !== "npm");
+    if (r.verdict) return r.verdict;
+    const script = r.positionals[0]?.text || "";
+    const extra = pm === "npm" ? [...r.positionals.slice(1), ...r.passthrough] : r.passthrough;
     if (!script) return approve(`${pm} run (list scripts)`);
     if (pm === "bun" && /\.[cm]?[jt]sx?$/.test(script)) return grey(`bun run executes a file (${script})`);
-    return scriptNameSafe(script) ? approve(`${pm} run ${script}`) : grey(`${pm} run ${script}`);
+    return scriptNameSafe(script) ? handedOn(approve(`${pm} run ${script}`), extra) : grey(`${pm} run ${script}`);
   }
-  if (["exec", "x", "dlx"].includes(sub) || (pm === "bun" && sub === "x")) {
-    const tool = lowerHead(restPos[0]?.text || "");
-    if (JS_DEV_TOOLS.has(tool)) return classifyJsDevTool(tool, rest.slice(rest.indexOf(restPos[0]) + 1), st, opts);
+  if (pm === "bun" && sub === "test") {
+    const r = parseRest(false, BUN_TEST_SPEC);
+    if (r.verdict) return r.verdict;
+    for (const w of r.positionals) {
+      if (looksLikePath(w.text) || hasPathSep(w.text)) { const v = wsPathVerdict(w, st, ctx, "bun test path"); if (v) return v; }
+    }
+    return approve("bun test");
+  }
+  if (PM_SCRIPT_SUBS.has(sub)) {
+    if (pm !== "npm") return handedOn(approve(label), rest);
+    const r = parseRest(false);
+    if (r.verdict) return r.verdict;
+    return handedOn(approve(label), [...r.positionals, ...r.passthrough]);
+  }
+  if (PM_EXEC_SUBS.has(sub) || (pm === "bun" && sub === "x")) {
+    const r = parseRest(pm !== "npm");
+    if (r.verdict) return r.verdict;
+    let toolWord = r.positionals[0];
+    let toolArgs = pm === "npm" ? [...r.positionals.slice(1), ...r.passthrough] : r.passthrough;
+    if (!toolWord && r.passthrough.length) { toolWord = r.passthrough[0]; toolArgs = r.passthrough.slice(1); }
+    const tool = lowerHead(toolWord?.text || "");
+    if (JS_DEV_TOOLS.has(tool)) return classifyJsDevTool(tool, toolArgs, st, opts);
     return grey(`${pm} ${sub} ${tool}`);
   }
-  if (["ls", "list", "ll", "la", "outdated", "view", "info", "show", "v", "why", "explain", "audit", "doctor", "help", "config", "c", "fund", "query", "licenses", "pack", "root", "prefix", "bin", "search", "docs", "repo", "bugs", "home", "completion", "whoami", "ping", "cache", "store", "env", "pkg", "dedupe", "ddp", "prune", "rebuild", "rb", "init", "create", "build", "outdated", "upgrade-interactive", "workspaces", "workspace", "recursive", "-r", "patch", "patch-commit", "import", "licenses", "node", "setup", "approve-builds"].includes(sub)) {
+  if (sub === "workspace" || sub === "workspaces" || sub === "recursive") {
+    // yarn workspace <name> <cmd>  /  pnpm recursive <cmd>
+    const inner = sub === "workspace" ? rest.slice(1) : rest;
+    if (inner.length === 0) return approve(label);
+    return classifyNodePm(pm, inner, st, opts);
+  }
+  if (pm === "bun") {
+    if (sub === "build") return handedOn(approve("bun build"), rest);
+    if (sub === "pm") return /^(?:ls|bin|hash|cache|untrusted)$/.test(rest[0]?.text || "") ? handedOn(approve("bun pm read"), rest.slice(1)) : grey(`bun pm ${rest[0]?.text || ""}`);
+    if (sub === "upgrade") return grey("bun upgrade replaces the runtime");
+    if (/\.[cm]?[jt]sx?$/.test(sub) || hasPathSep(sub)) return grey(`bun executes a file (${sub})`);
+  }
+  const known = PM_INSTALL_SUBS.has(sub) || PM_INFO_SUBS.has(sub) || PM_ACCOUNT_SUBS.has(sub);
+  if (!known || (pm !== "npm" && sub === "build")) {
+    // `pnpm build`, `yarn lint`, `bun lint` -> package script shorthand; the words after it go to the script.
+    if (pm !== "npm" && scriptNameSafe(sub)) return handedOn(approve(`${pm} ${sub} (package script)`), rest);
+    return grey(label);
+  }
+  const r = parseRest(false);
+  if (r.verdict) return r.verdict;
+  const restPos = r.positionals;
+  const through = refsVerdict(r.passthrough, st, ctx, label);
+  if (through) return through;
+  if (PM_INSTALL_SUBS.has(sub)) {
+    if (sub === "add" || restPos.length > 0) return grey(`${pm} ${sub} adds new packages (${restPos.map((w) => w.text).join(" ") || "?"})`);
+    return approve(`${pm} ${sub} (declared dependencies)`);
+  }
+  if (PM_INFO_SUBS.has(sub)) {
     if (sub === "config" || sub === "c") {
       const action = restPos[0]?.text?.toLowerCase();
       return !action || ["get", "list", "ls"].includes(action) ? approve(`${pm} config get`) : grey(`${pm} config ${action}`);
     }
-    if (sub === "audit" && rest.some((w) => w.text === "fix")) return grey(`${pm} audit fix rewrites dependencies`);
+    if (sub === "audit" && restPos.some((w) => w.text === "fix")) return grey(`${pm} audit fix rewrites dependencies`);
     // `pkg set scripts.test=...` rewrites what `npm test` runs; only reads are L1.
     if (sub === "pkg") return /^get$/i.test(restPos[0]?.text || "") ? approve(`${pm} pkg get`) : grey(`${pm} pkg ${restPos[0]?.text || ""}`);
     if (sub === "cache") return restPos[0] && /^(?:verify|ls|list|dir|path)$/.test(restPos[0].text) ? approve(`${pm} cache ${restPos[0].text}`) : grey(`${pm} cache ${restPos[0]?.text || ""}`);
-    if (sub === "pack" && !rest.some((w) => w.text === "--dry-run")) return approve(`${pm} pack`);
     // `npm init <initializer>` runs `create-<initializer>` from the registry, just like `create`.
     if (sub === "create" || sub === "init") return restPos.length > 0 ? grey(`${pm} ${sub} downloads and runs a template`) : approve(`${pm} ${sub}`);
-    if (sub === "workspace" || sub === "workspaces" || sub === "-r" || sub === "recursive") {
-      // yarn workspace <name> <cmd>  /  pnpm -r <cmd>
-      const inner = sub === "workspace" ? rest.slice(1) : rest;
-      if (inner.length === 0) return approve(`${pm} ${sub}`);
-      return classifyNodePm(pm, inner, st, opts);
-    }
     if (sub === "patch" || sub === "patch-commit" || sub === "approve-builds" || sub === "setup" || sub === "node" || sub === "import") return grey(`${pm} ${sub}`);
     return approve(`${pm} ${sub}`);
   }
-  if (["publish", "unpublish", "deprecate", "owner", "access", "adduser", "login", "logout", "token", "team", "org", "star", "unstar", "dist-tag", "hook", "profile", "link", "ln", "unlink", "uninstall", "remove", "rm", "r", "un", "update", "up", "upgrade", "version", "set-script", "pkg", "global", "plugin", "policies", "npm"].includes(sub)) {
-    if (["update", "up", "upgrade"].includes(sub) && restPos.length === 0) return approve(`${pm} ${sub} (within declared ranges)`);
-    if (sub === "version" && restPos.length === 0) return approve(`${pm} version (print)`);
-    return grey(`${pm} ${sub}`);
-  }
-  if (pm === "bun") {
-    if (sub === "build") return approve("bun build");
-    if (sub === "pm") return /^(?:ls|bin|hash|cache|trust|untrusted)$/.test(restPos[0]?.text || "") && restPos[0]?.text !== "trust" ? approve("bun pm read") : grey(`bun pm ${restPos[0]?.text || ""}`);
-    if (sub === "upgrade") return grey("bun upgrade replaces the runtime");
-    if (/\.[cm]?[jt]sx?$/.test(sub) || hasPathSep(sub)) return grey(`bun executes a file (${sub})`);
-  }
-  // `pnpm build`, `yarn lint`, `bun lint` -> package script shorthand
-  if (pm !== "npm" && scriptNameSafe(sub)) return approve(`${pm} ${sub} (package script)`);
+  if (["update", "up", "upgrade"].includes(sub) && restPos.length === 0) return approve(`${pm} ${sub} (within declared ranges)`);
+  if (sub === "version" && restPos.length === 0) return approve(`${pm} version (print)`);
   return grey(`${pm} ${sub}`);
 }
 
@@ -1629,7 +1926,9 @@ function classifyPython(n, args, st, opts) {
     }
     if (mod === "http.server" || mod === "smtpd" || mod === "pdb" || mod === "code" || mod === "idlelib") return grey(`python -m ${mod}`);
     if (mod === "uv" || mod === "poetry" || mod === "pdm" || mod === "hatch") return classifyToolchain(mod, rest, st, opts) || grey(`python -m ${mod}`);
-    if (PY_MODULE_TOOLS.has(mod) || PY_TOOLS.has(mod)) return approve(`python -m ${mod}`);
+    if (mod === "pytest" || mod === "py.test") return classifyPytest(rest, st, opts, `python -m ${mod}`);
+    if (PY_TOOLS.has(mod)) return classifyPyTool(mod, rest, st, opts);
+    if (PY_MODULE_TOOLS.has(mod)) return refsVerdict(rest, st, opts.ctx, `python -m ${mod}`) || approve(`python -m ${mod}`);
     return grey(`python -m ${mod}`);
   }
   const script = t[i] || "";
@@ -1637,41 +1936,537 @@ function classifyPython(n, args, st, opts) {
   return grey(`python ${script}`);
 }
 
+// pytest: -c/--rootdir/--confcutdir decide which conftest.py and ini files load, -p loads a plugin module and
+// -o/--override-ini can add any of those through addopts; test paths must be the workspace's own.
+const PYTEST_SPEC = {
+  short: new Map([
+    ...[..."qvxslh"].map((c) => [c, "bool"]),
+    ["k", "any"], ["m", "any"], ["r", "any"], ["n", "any"], ["W", "any"], ["c", "ws"],
+    ["p", (w) => (/^no:[\w.-]+$/.test(w.text) ? null : grey(`pytest -p ${w.text} loads a plugin`))],
+  ]),
+  long: optMap({
+    bool: [
+      "--lf --last-failed --ff --failed-first --nf --new-first --sw --stepwise --sw-skip --stepwise-skip --co",
+      "--collect-only --disable-warnings --disable-pytest-warnings --strict-markers --strict-config --strict --runxfail",
+      "--showlocals --setup-show --setup-only --setup-plan --no-header --no-summary --doctest-modules --cov-branch",
+      "--no-cov --no-cov-on-fail --exitfirst --quiet --verbose --pyargs --fixtures --fixtures-per-test --markers",
+      "--cache-show --cache-clear --full-trace --version --help --forked --benchmark-skip --benchmark-only",
+      "--benchmark-disable --hypothesis-show-statistics --instafail --picked --last-failed-no-failures",
+    ].join(" "),
+    opt: "--cov",
+    value: {
+      "--lfnf": "any", "--deselect": "any", "--ignore": "ws", "--ignore-glob": "any", "--durations": "any",
+      "--durations-min": "any", "--maxfail": "any", "--tb": "any", "--capture": "any", "--color": "any",
+      "--code-highlight": "any", "--cov-report": "refs", "--cov-config": "ws", "--cov-fail-under": "any",
+      "--cov-context": "any", "--junitxml": "out", "--junit-xml": "out", "--html": "out", "--basetemp": "out",
+      "--timeout": "any", "--reruns": "any", "--reruns-delay": "any", "--log-cli-level": "any", "--log-level": "any",
+      "--log-file": "out", "--log-format": "any", "--import-mode": "any", "--asyncio-mode": "any", "--dist": "any",
+      "--numprocesses": "any", "--maxprocesses": "any", "--rootdir": "ws", "--confcutdir": "ws", "--config-file": "ws",
+      "--inifile": "ws", "--doctest-glob": "any", "--randomly-seed": "any", "--keyword": "any", "--pythonwarnings": "any",
+      "--count": "any", "--picked-mode": "any",
+    },
+  }),
+  afterDashDash: "positional",
+};
+
+function classifyPytest(args, st, opts, label = "pytest") {
+  const ctx = opts.ctx;
+  const r = parseToolArgs(args, PYTEST_SPEC, st, ctx, label);
+  if (r.verdict) return r.verdict;
+  for (const w of r.positionals) {
+    // Node ids: tests/test_x.py::TestA::test_b[param]
+    const path = w.text.replace(/::[\s\S]*$/, "");
+    const v = wsPathVerdict({ ...w, text: path, raw: path }, st, ctx, `${label} test path`);
+    if (v) return v;
+  }
+  return approve(label);
+}
+
+/** Linters/type checkers/runners from PY_TOOLS other than pytest. */
+function classifyPyTool(n, args, st, opts) {
+  if (n === "pytest" || n === "py.test") return classifyPytest(args, st, opts, n);
+  // pylint --init-hook runs Python code before linting.
+  if (n === "pylint" && args.some((w) => /^--init-hook(?:=|$)/.test(w.text))) return grey("pylint --init-hook runs code");
+  return refsVerdict(args, st, opts.ctx, n) || approve(n);
+}
+
+// pip options that neither change where packages come from nor where they are installed.
+const PIP_GLOBAL = {
+  bool: "-q --quiet -v --verbose --isolated --no-cache-dir --disable-pip-version-check --no-input --no-color --require-virtualenv --version -V",
+  value: { "--log": "out", "--timeout": "any", "--retries": "any", "--exists-action": "any", "--python": "ws" },
+};
+const PIP_GLOBAL_SPEC = { long: optMap(PIP_GLOBAL), stopAt: true };
+const PIP_INSTALL_BOOL = `${PIP_GLOBAL.bool} --upgrade --no-deps --pre --require-hashes --no-build-isolation --dry-run --force-reinstall --ignore-installed --no-warn-script-location --no-warn-conflicts --prefer-binary --no-compile --compile --use-pep517 --no-use-pep517 --check-build-dependencies --no-clean --no-index`;
+const PIP_INSTALL_VALUES = { ...PIP_GLOBAL.value, "--upgrade-strategy": "any", "--progress-bar": "any", "--only-binary": "any", "--no-binary": "any", "--report": "out", "--config-settings": "refs" };
+
+/** A requirements/constraints file: a URL pulls an unreviewed package list; a path must be readable. */
+function pipRequirementFile(w, st, ctx) {
+  const value = w.text;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return grey(`pip install from a remote requirements file (${value})`);
+  const pr = checkPathWord(w, "read", st, ctx);
+  return pr.verdict === "approve" ? null : pr;
+}
+
 function classifyPip(args, st, opts) {
-  const t = args.map((w) => w.text);
-  const sub = (t.find((x) => !x.startsWith("-")) || "").toLowerCase();
-  const rest = args.slice(t.indexOf(sub) + 1);
-  if (["list", "show", "freeze", "check", "--version", "help", "inspect", "config", "debug", "search", "index", "cache", "hash", "download"].includes(sub)) {
+  const ctx = opts.ctx;
+  const head = parseToolArgs(args, PIP_GLOBAL_SPEC, st, ctx, "pip");
+  if (head.verdict) return head.verdict;
+  const sub = (head.positionals[0]?.text || "").toLowerCase();
+  const rest = head.passthrough;
+  if (!sub) return head.seen.has("--version") || head.seen.has("-V") ? approve("pip --version") : grey("pip without subcommand");
+  if (["list", "show", "freeze", "check", "help", "inspect", "config", "debug", "search", "index", "cache", "hash", "download"].includes(sub)) {
     if (sub === "config" && /^(?:set|unset|edit)$/.test(rest[0]?.text || "")) return grey("pip config write");
     if (sub === "cache" && /^(?:purge|remove)$/.test(rest[0]?.text || "")) return grey("pip cache purge");
-    return approve(`pip ${sub}`);
+    if (sub === "download" && rest.some((w) => /^(?:-i|--index-url|--extra-index-url|-f|--find-links|--trusted-host)/.test(w.text))) return grey("pip download from another package source");
+    return refsVerdict(rest, st, ctx, `pip ${sub}`) || approve(`pip ${sub}`);
   }
-  if (sub === "install") {
-    const rt = rest.map((w) => w.text);
-    if (rt.some((x) => x === "--user" || x === "--target" || x === "-t" || x === "--prefix" || x === "--root" || x === "--break-system-packages" || x.startsWith("--index-url") || x.startsWith("-i") || x.startsWith("--extra-index-url") || x.startsWith("--trusted-host"))) return grey("pip install with registry/target override");
-    if (rt.some((x) => /^(?:-f|--find-links)/.test(x))) return grey("pip install with extra package sources");
-    const pkgs = [];
-    for (let k = 0; k < rt.length; k += 1) {
-      // Requirement/constraint files: a URL pulls an unreviewed package list; a path must be readable.
-      const req = /^(?:-[rc](.*)|--(?:requirement|constraint)(?:=(.*))?)$/.exec(rt[k]);
-      if (req) {
-        const glued = req[1] || req[2] || undefined;
-        const value = glued ?? rt[k + 1];
-        if (glued === undefined) k += 1;
-        if (!value) return grey("pip install requirement flag without file");
-        if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return grey(`pip install from a remote requirements file (${value})`);
-        const pr = checkPathWord(PLAIN_WORD(value), "read", st, opts.ctx);
-        if (pr.verdict !== "approve") return pr;
-        continue;
-      }
-      if (rt[k] === "-e" || rt[k] === "--editable") { if (rt[k + 1] !== "." && !/^\.[\\/]/.test(rt[k + 1] || "")) pkgs.push(rt[k + 1]); k += 1; continue; }
-      if (rt[k].startsWith("-")) continue;
-      if (rt[k] === "." || /^\.[\\/]/.test(rt[k])) continue;
-      pkgs.push(rt[k]);
+  if (sub !== "install") return grey(`pip ${sub}`);
+  const pkgs = [];
+  const editable = (w) => { if (w.text !== "." && !/^\.[\\/]/.test(w.text)) pkgs.push(w.text); return null; };
+  const spec = {
+    short: new Map([["q", "bool"], ["v", "bool"], ["U", "bool"], ["I", "bool"], ["C", "refs"], ["r", pipRequirementFile], ["c", pipRequirementFile], ["e", editable]]),
+    long: optMap({ bool: PIP_INSTALL_BOOL, value: { ...PIP_INSTALL_VALUES, "--requirement": pipRequirementFile, "--constraint": pipRequirementFile, "--editable": editable } }),
+  };
+  const r = parseToolArgs(rest, spec, st, ctx, "pip install");
+  if (r.verdict) return r.verdict;
+  for (const w of r.positionals) {
+    if (w.text === "." || /^\.[\\/]/.test(w.text)) { const v = wsPathVerdict(w, st, ctx, "pip install path"); if (v) return v; continue; }
+    pkgs.push(w.text);
+  }
+  return pkgs.length === 0 ? approve("pip install (declared requirements)") : grey(`pip install new packages (${pkgs.join(" ")})`);
+}
+
+// node: `node --test` runs the workspace's own test discovery or named workspace test files (like `npm test`); a file
+// outside the workspace runs like `node <script>`. Reporters other than the built-in ones are modules node loads.
+const NODE_TEST_SPEC = {
+  long: optMap({
+    bool: "--test --watch --test-only --experimental-test-coverage --test-force-exit --test-update-snapshots --experimental-strip-types --no-experimental-strip-types --experimental-transform-types --no-warnings --enable-source-maps --experimental-test-module-mocks --experimental-test-snapshots --trace-warnings --trace-uncaught",
+    value: {
+      "--test-name-pattern": "any", "--test-skip-pattern": "any", "--test-concurrency": "any", "--test-timeout": "any",
+      "--test-shard": "any", "--test-isolation": "any", "--test-reporter-destination": "out", "--test-coverage-include": "any",
+      "--test-coverage-exclude": "any", "--test-coverage-lines": "any", "--test-coverage-branches": "any", "--test-coverage-functions": "any",
+      "--test-reporter": (w) => (/^(?:spec|tap|dot|junit|lcov)$/.test(w.text) ? null : grey(`node --test-reporter ${w.text} loads a reporter module`)),
+    },
+  }),
+};
+
+const NPX_SPEC = { long: optMap({ bool: "--yes -y --no --quiet -q --silent --prefer-offline --prefer-online --offline --ignore-existing --no-install --bun --verbose", value: { "--loglevel": "any" } }), stopAt: true };
+
+// uv: --with/--index*/--find-links/--config-file/--python <path> change what gets installed or which interpreter runs.
+const UV_SPEC = {
+  long: optMap({
+    bool: "-q --quiet -v --verbose --frozen --locked --offline --no-sync --all-extras --dev --no-dev --only-dev --all-groups --all-packages --native-tls --no-cache -n --no-progress --reinstall --upgrade -U --refresh --isolated --no-editable --inexact --exact --no-install-project --no-install-workspace --dry-run --check --invert --outdated --no-hashes --seed --no-config --help -h --version -V --no-dedupe --universal --no-header --no-annotate",
+    value: {
+      "--extra": "any", "--group": "any", "--no-group": "any", "--only-group": "any", "--package": "any", "--color": "any",
+      "--directory": "ws", "--project": "ws", "--upgrade-package": "any", "-P": "any", "--depth": "any", "-d": "any",
+      "--format": "any", "-o": "out", "--output-file": "out", "--prompt": "any", "--prune": "any", "--cache-dir": "out",
+      "--python": (w, st, ctx, label) => (looksLikePath(w.text) || hasPathSep(w.text) ? wsPathVerdict(w, st, ctx, label) : null),
+      "-p": (w, st, ctx, label) => (looksLikePath(w.text) || hasPathSep(w.text) ? wsPathVerdict(w, st, ctx, label) : null),
+    },
+  }),
+};
+
+// make: -f/-C/-I name the makefiles that run; --eval and SHELL/MAKEFLAGS-style overrides swap what runs.
+const MAKE_SPEC = {
+  short: new Map([
+    ...[..."BdeiknpqrRsStwhv"].map((c) => [c, "bool"]),
+    ["C", "ws"], ["f", "ws"], ["I", "ws"], ["o", "any"], ["W", "any"], ["j", "optnum"], ["l", "optnum"], ["O", "opt"],
+  ]),
+  long: optMap({
+    bool: "--always-make --environment-overrides --ignore-errors --keep-going --just-print --dry-run --recon --print-data-base --question --no-builtin-rules --no-builtin-variables --silent --quiet --no-silent --stop --no-keep-going --touch --trace --print-directory --no-print-directory --warn-undefined-variables --check-symlink-times --version --help",
+    opt: "--output-sync --debug --shuffle",
+    optnum: "--jobs --load-average --max-load",
+    value: { "--directory": "ws", "--file": "ws", "--makefile": "ws", "--include-dir": "ws", "--old-file": "any", "--assume-old": "any", "--new-file": "any", "--what-if": "any", "--assume-new": "any" },
+  }),
+  afterDashDash: "positional",
+};
+const MAKE_RESERVED_VARS_RE = /^(?:SHELL|\.SHELLFLAGS|MAKESHELL|MAKE|MAKEFLAGS|MFLAGS|GNUMAKEFLAGS|MAKEFILES|MAKEOVERRIDES|MAKE_COMMAND|\.RECIPEPREFIX|\.INCLUDE_DIRS|\.LIBPATTERNS)$/i;
+// Compiler options that load code or replace parts of the toolchain.
+const TOOLCHAIN_FLAG_RE = /(?:^|[\s,])-(?:fplugin|B|wrapper|specs|Xclang|Xplugin|load|-plugin|plugin|-sysroot|isysroot|fuse-ld)/;
+
+/** A build variable set on the command line (`make CC=...`): no expansion syntax, no plugins, no outside paths. */
+function buildVarVerdict(name, value, st, ctx, label) {
+  if (MAKE_RESERVED_VARS_RE.test(name)) return grey(`${label} ${name}= changes how the build runs commands`);
+  if (/[$`;|&<>()\n]/.test(value)) return grey(`${label} ${name}= value is expanded by the build (${value})`);
+  if (TOOLCHAIN_FLAG_RE.test(value)) return grey(`${label} ${name}= loads a compiler plugin or swaps toolchain parts`);
+  const hit = outsideRef(value, st, ctx);
+  return hit !== null ? grey(`${label} ${name}= refers to a path outside the workspace (${hit})`) : null;
+}
+
+// go: -exec/-toolexec/-vettool run other programs, -overlay/-modfile/-C pick inputs, -o/-*profile write files.
+const goTools = (w, st, ctx, label) => (/(?:^|[\s'"=])-{1,2}(?:extld|extar|toolexec|importcfg|embedcfg|installsuffix)(?:[=\s'"]|$)/.test(w.text) ? grey(`${label} swaps the linker or build tools`) : refsVerdict([w], st, ctx, label));
+const GO_BUILD = {
+  opt: "-a -n -x -v -race -msan -asan -cover -trimpath -work -modcacherw -buildvcs -json",
+  value: {
+    "-p": "any", "-tags": "any", "-mod": "any", "-gcflags": goTools, "-ldflags": goTools, "-asmflags": goTools, "-buildmode": "any",
+    "-compiler": (w) => (/^(?:gc|gccgo)$/.test(w.text) ? null : grey(`go -compiler ${w.text}`)), "-covermode": "any", "-coverpkg": "any",
+    "-o": "out", "-pgo": (w, st, ctx, label) => (/^(?:auto|off)$/.test(w.text) ? null : wsPathVerdict(w, st, ctx, label)),
+    "-modfile": "ws", "-overlay": "ws", "-installsuffix": "any",
+  },
+};
+const goSpec = (extra) => ({
+  long: optMap({ opt: `${GO_BUILD.opt} ${extra.opt || ""}`, value: { ...GO_BUILD.value, ...(extra.value || {}) } }),
+  singleDash: true,
+  prefix: [[/^--?test\.[\w.]+(?:=([\s\S]*))?$/, "opt"]],
+});
+const GO_SPECS = {
+  build: goSpec({}),
+  test: goSpec({
+    opt: "-short -failfast -benchmem -fullpath -c -i",
+    value: {
+      "-run": "any", "-bench": "any", "-skip": "any", "-count": "any", "-cpu": "any", "-parallel": "any", "-timeout": "any",
+      "-benchtime": "any", "-shuffle": "any", "-list": "any", "-fuzz": "any", "-fuzztime": "any", "-fuzzminimizetime": "any",
+      "-vet": "any", "-memprofilerate": "any", "-blockprofilerate": "any", "-mutexprofilefraction": "any", "-coverprofile": "out",
+      "-cpuprofile": "out", "-memprofile": "out", "-blockprofile": "out", "-mutexprofile": "out", "-trace": "out", "-outputdir": "out",
+      "-args": "rest",
+    },
+  }),
+  vet: goSpec({ value: { "-c": "any" } }),
+  list: goSpec({ opt: "-m -u -e -deps -test -find -compiled -export -retracted -reuse -versions", value: { "-f": "any" } }),
+  fmt: { long: optMap({ opt: "-n -x", value: { "-mod": "any" } }), singleDash: true },
+};
+
+// cargo: --config/-Z override any setting (rustc wrapper, linker, runner); --manifest-path/-C pick another project.
+const cargoTarget = (w, st, ctx, label) => (/[\\/]|\.json$/i.test(w.text) ? wsPathVerdict(w, st, ctx, label) : null);
+const CARGO_SPEC = {
+  short: new Map([...[..."vqrdnhV"].map((c) => [c, "bool"]), ["p", "any"], ["F", "any"], ["j", "any"], ["e", "any"], ["i", "any"], ["C", "ws"]]),
+  long: optMap({
+    bool: [
+      "--verbose --quiet --release --all-targets --all-features --no-default-features --workspace --all --lib --bins --examples",
+      "--tests --benches --doc --no-run --no-fail-fast --frozen --locked --offline --keep-going --future-incompat-report",
+      "--ignore-rust-version --no-deps --document-private-items --check --fix --allow-dirty --allow-staged --allow-no-vcs",
+      "--dry-run --duplicates --no-dedupe --recursive --aggressive --list --dev --build --help --version --all-features",
+    ].join(" "),
+    opt: "--timings",
+    value: {
+      "--package": "any", "--bin": "any", "--example": "any", "--test": "any", "--bench": "any", "--exclude": "any",
+      "--features": "any", "--target": cargoTarget, "--target-dir": "out", "--artifact-dir": "out", "--out-dir": "out",
+      "--jobs": "any", "--profile": "any", "--manifest-path": "ws", "--lockfile-path": "ws", "--message-format": "any",
+      "--color": "any", "--format-version": "any", "--filter-platform": "any", "--edges": "any", "--invert": "any",
+      "--depth": "any", "--prefix": "any", "--charset": "any", "--format": "any", "--precise": "any", "--limit": "any",
+    },
+  }),
+};
+const CARGO_BUILTIN = new Set(["test", "check", "build", "b", "c", "t", "clippy", "fmt", "doc", "d", "tree", "metadata", "bench", "fetch", "update", "generate-lockfile", "locate-project", "pkgid", "verify-project", "version", "help", "search", "clean", "remove", "rm", "add"]);
+const CARGO_PLUGINS = new Set(["nextest", "audit", "deny", "outdated", "udeps", "expand", "llvm-cov", "tarpaulin", "machete", "msrv", "semver-checks", "hack", "miri", "insta", "make", "watch"]);
+
+// cmake: -S/-B/-C and source/build directories must be the workspace's; -D values that name a toolchain file,
+// compiler, launcher or emulator swap what runs during the build.
+function cmakeDefine(w, st, ctx) {
+  const m = /^([A-Za-z_][\w.+-]*)(?::[A-Za-z]+)?=([\s\S]*)$/.exec(w.text);
+  if (!m) return grey(`cmake -D ${w.text} is not NAME=VALUE`);
+  const [, name, value] = m;
+  if (/^CMAKE_INSTALL_/i.test(name)) return null;
+  if (/LAUNCHER$/i.test(name)) return /^(?:ccache|sccache|distcc|icecc|buildcache)$/i.test(value) ? null : grey(`cmake -D${name} wraps every compiler call (${value})`);
+  if (/(?:EMULATOR|_COMMAND|_HOOK)$/i.test(name)) return grey(`cmake -D${name} names a program to run`);
+  if (/(?:COMPILER|LINKER|_AR|_RANLIB|MAKE_PROGRAM|_EXECUTABLE|TOOLCHAIN_FILE)$/i.test(name) && /[\s;]/.test(value)) return grey(`cmake -D${name} with several words`);
+  if (TOOLCHAIN_FLAG_RE.test(value)) return grey(`cmake -D${name} loads a compiler plugin or swaps toolchain parts`);
+  const hit = outsideRef(value, st, ctx);
+  return hit !== null ? grey(`cmake -D${name} refers to a path outside the workspace (${hit})`) : null;
+}
+const CMAKE_CONFIGURE_SPEC = {
+  long: optMap({
+    bool: "--fresh --log-context --debug-output --debug-trycompile --debug-find --trace --trace-expand --warn-uninitialized --warn-unused-vars --no-warn-unused-cli --check-system-vars --compile-no-warning-as-error -N -L -LA -LH -LAH --version --help",
+    opt: "--list-presets",
+    value: { "--log-level": "any", "--loglevel": "any", "--trace-format": "any", "--trace-source": "any", "--trace-redirect": "out", "--graphviz": "out", "--toolchain": "ws", "--install-prefix": "any", "--preset": "any", "--profiling-output": "out", "--profiling-format": "any" },
+  }),
+  prefix: [[/^-S([\s\S]*)$/, "ws"], [/^-B([\s\S]*)$/, "ws"], [/^-G([\s\S]*)$/, "any"], [/^-A([\s\S]*)$/, "any"], [/^-T([\s\S]*)$/, "any"], [/^-D([\s\S]*)$/, cmakeDefine], [/^-U([\s\S]*)$/, "any"], [/^-C([\s\S]*)$/, "ws"], [/^-W[\w=-]+$/, "bool"]],
+};
+const CMAKE_BUILD_SPEC = {
+  long: optMap({ bool: "--clean-first --verbose -v", optnum: "-j --parallel", value: { "--target": "any", "-t": "any", "--config": "any", "--preset": "any", "--resolve-package-references": "any" } }),
+  prefix: [[/^-j\d+$/, "bool"]],
+};
+const CMAKE_INSTALL_SPEC = { long: optMap({ bool: "--strip --verbose -v", value: { "--prefix": "out", "--config": "any", "--component": "any", "--default-directory-permissions": "any" } }) };
+const CTEST_SPEC = {
+  long: optMap({
+    bool: "--output-on-failure -V -VV --verbose --extra-verbose -Q --quiet --rerun-failed -N --schedule-random --stop-on-failure --progress --no-compress-output --print-labels -U --union --no-label-summary --no-subproject-summary --force-new-ctest-process --version --help",
+    opt: "--show-only",
+    optnum: "-j --parallel",
+    value: {
+      "--test-dir": "ws", "-R": "any", "--tests-regex": "any", "-E": "any", "--exclude-regex": "any", "-L": "any", "--label-regex": "any",
+      "-LE": "any", "--label-exclude": "any", "-I": "any", "-C": "any", "--build-config": "any", "--timeout": "any", "--repeat": "any",
+      "--repeat-until-fail": "any", "-O": "out", "--output-log": "out", "--output-junit": "out", "--no-tests": "any",
+      "--test-output-size-passed": "any", "--test-output-size-failed": "any", "--test-output-truncation": "any", "--preset": "any",
+      "--max-width": "any", "--stop-time": "any", "--resource-spec-file": "ws", "--test-load": "any",
+    },
+  }),
+  prefix: [[/^-j\d+$/, "bool"]],
+};
+const NINJA_TOOLS_RE = /^(?:targets|query|commands|compdb|deps|graph|clean|cleandead|recompact|restat|inputs|missingdeps|rules|list)$/;
+const NINJA_SPEC = {
+  long: optMap({ bool: "-n -v --verbose --quiet --version -h --help", value: { "-C": "ws", "-f": "ws", "-j": "any", "-k": "any", "-l": "any", "-d": "any", "-w": "any", "-t": (w) => (NINJA_TOOLS_RE.test(w.text) ? null : grey(`ninja -t ${w.text}`)) } }),
+  prefix: [[/^-C(.+)$/, "ws"], [/^-f(.+)$/, "ws"], [/^-j(\d+)$/, "any"], [/^-k(\d+)$/, "any"], [/^-l([\d.]+)$/, "any"], [/^-t(.+)$/, (w) => (NINJA_TOOLS_RE.test(w.text) ? null : grey(`ninja -t ${w.text}`))]],
+};
+
+// bazel: --run_under, --bazelrc, --override_repository, --action_env, startup options, ... are not L1.
+const bazelEnv = (w, st, ctx, label) => {
+  const m = /^([A-Za-z_]\w*)(?:=([\s\S]*))?$/.exec(w.text);
+  if (!m) return grey(`${label} ${w.text}`);
+  return envNameVerdict(m[1], m[2] || "", st, ctx) || refsVerdict([w], st, ctx, label);
+};
+const BAZEL_BOOL = new Set(["keep_going", "verbose_failures", "cache_test_results","build_tests_only", "check_up_to_date", "announce_rc", "sandbox_debug", "build", "show_timestamps", "show_progress", "show_loading_progress", "stamp", "subcommands", "verbose_explanations", "test_verbose_timeout_warnings", "test_keep_going", "build_runfile_links", "implicit_deps", "tool_deps", "host_deps", "infer_universe_scope"]);
+const BAZEL_VALUES = {
+  config: "any", compilation_mode: "any", test_output: "any", jobs: "any", test_filter: "any", test_tag_filters: "any",
+  build_tag_filters: "any", test_timeout: "any", test_size_filters: "any", test_lang_filters: "any", runs_per_test: "any",
+  flaky_test_attempts: "any", color: "any", curses: "any", show_result: "any", output: "any", test_summary: "any",
+  test_arg: "refs", test_sharding_strategy: "any", local_test_jobs: "any", explain: "out", profile: "out", features: "any",
+  strip: "any", cpu: "any", platforms: "any", copt: "refs", cxxopt: "refs", conlyopt: "refs", linkopt: "refs",
+  host_copt: "refs", define: "refs", test_env: bazelEnv, output_groups: "any", aspects: "any", order_output: "any",
+  universe_scope: "any",
+};
+function classifyBazel(n, args, st, opts) {
+  const ctx = opts.ctx;
+  const positionals = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const w = args[k];
+    const x = w.text;
+    if (x === "--") { positionals.push(...args.slice(k + 1)); break; }
+    if (!x.startsWith("-")) { positionals.push(w); continue; }
+    if (/^-[ks]$/.test(x)) continue;
+    if (x === "-c" || x === "-j") { if (!args[k + 1]) return grey(`${n} ${x} without a value`); k += 1; continue; }
+    const m = /^--([\w@/:.-]+?)(?:=([\s\S]*))?$/.exec(x);
+    if (!m) return grey(`${n} ${x} is not on the L1 option list`);
+    const [, rawName, glued] = m;
+    // User-defined build settings are labels: --//pkg:flag=value, --@repo//pkg:flag.
+    if (/^(?:\/\/|@)/.test(rawName)) { const v = refsVerdict([w], st, ctx, n); if (v) return v; continue; }
+    const name = !BAZEL_BOOL.has(rawName) && !(rawName in BAZEL_VALUES) && /^no/.test(rawName) ? rawName.slice(2) : rawName;
+    if (BAZEL_BOOL.has(name)) { if (glued !== undefined && !/^(?:true|false|yes|no|1|0)$/i.test(glued)) return grey(`${n} --${name}=${glued}`); continue; }
+    const kind = BAZEL_VALUES[name];
+    if (kind === undefined || name !== rawName) return grey(`${n} --${rawName} is not on the L1 option list`);
+    const value = glued !== undefined ? { ...w, text: glued, raw: glued } : args[k + 1];
+    if (!value) return grey(`${n} --${name} without a value`);
+    if (glued === undefined) k += 1;
+    const v = checkOptValue(kind, value, st, ctx, `${n} --${name}`);
+    if (v) return v;
+  }
+  const sub = (positionals[0]?.text || "").toLowerCase();
+  if (!/^(?:build|test|query|cquery|aquery|info|version|help|coverage|fetch|sync)$/.test(sub)) return grey(`${n} ${sub}`);
+  // Target labels (//pkg:target, @repo//x, :local, -//excluded/...) are not filesystem paths.
+  const paths = positionals.slice(1).filter((w) => !/^-?(?:\/\/|@|:)/.test(w.text));
+  return refsVerdict(paths, st, ctx, n) || approve(`${n} ${sub}`);
+}
+
+// gradle: init scripts and the Gradle user home (init.d) run code outside the project; org.gradle.* / JVM system
+// properties swap the JVM, its arguments or agents.
+function jvmPropVerdict(label, greyRe) {
+  return (w, st, ctx) => {
+    const m = /^([^=]+)(?:=([\s\S]*))?$/.exec(w.text);
+    if (!m) return grey(`${label} ${w.text}`);
+    if (greyRe.test(m[1])) return grey(`${label} ${m[1]} changes the build JVM or its configuration`);
+    if (TOOLCHAIN_FLAG_RE.test(m[2] || "") || /-(?:javaagent|agentpath|agentlib)\b/.test(m[2] || "")) return grey(`${label} ${m[1]} loads an agent or plugin`);
+    const hit = outsideRef(m[2] || "", st, ctx);
+    return hit !== null ? grey(`${label} ${m[1]} refers to a path outside the workspace (${hit})`) : null;
+  };
+}
+const GRADLE_SYS_PROP = jvmPropVerdict("gradle -D", /^(?:org\.gradle\.|gradle\.|java\.|jdk\.|javax\.|sun\.|user\.home$|https?\.proxy|socksProxy)/i);
+const GRADLE_PROJECT_PROP = jvmPropVerdict("gradle -P", /^(?:org\.gradle\.|systemProp\.)/i);
+const GRADLE_SPEC = {
+  long: optMap({
+    bool: [
+      "-q --quiet -i --info -d --debug -w --warn -s --stacktrace -S --full-stacktrace -m --dry-run -t --continuous",
+      "--offline --refresh-dependencies -U --build-cache --no-build-cache --configuration-cache --no-configuration-cache",
+      "--parallel --no-parallel --continue --rerun-tasks --rerun --status --stop --daemon --no-daemon --profile --no-scan",
+      "--watch-fs --no-watch-fs --write-locks --fail-fast --all --version -v --help -h --no-rebuild -a --debug-jvm",
+    ].join(" "),
+    value: {
+      "--max-workers": "any", "--console": "any", "--warning-mode": "any", "--priority": "any", "--configuration-cache-problems": "any",
+      "-x": "any", "--exclude-task": "any", "--update-locks": "any", "--dependency-verification": "any", "-F": "any",
+      "--include-build": "ws", "-p": "ws", "--project-dir": "ws", "-b": "ws", "--build-file": "ws", "-c": "ws", "--settings-file": "ws",
+      "--project-cache-dir": "out", "--tests": "any", "--configuration": "any", "--dependency": "any", "--task": "any",
+      "--system-prop": GRADLE_SYS_PROP, "--project-prop": GRADLE_PROJECT_PROP,
+    },
+  }),
+  prefix: [[/^-D([\s\S]*)$/, GRADLE_SYS_PROP], [/^-P([\s\S]*)$/, GRADLE_PROJECT_PROP]],
+};
+
+// mvn: settings/toolchains files choose repositories and JDKs; extension class paths and JVM properties load code.
+const MVN_DEFINE = jvmPropVerdict("mvn -D", /^(?:maven\.ext\.class\.path|maven\.home|exec\.|java\.|jdk\.|javax\.|sun\.|user\.home$)/i);
+const MVN_SPEC = {
+  long: optMap({
+    bool: "-q --quiet -X --debug -e --errors -B --batch-mode -ntp --no-transfer-progress -o --offline -U --update-snapshots -nsu --no-snapshot-updates -fae --fail-at-end -ff --fail-fast -fn --fail-never -N --non-recursive -am --also-make -amd --also-make-dependents -C --strict-checksums -c --lax-checksums -V --show-version -v --version -h --help",
+    opt: "--color",
+    value: { "-pl": "any", "--projects": "any", "-rf": "any", "--resume-from": "any", "--threads": "any", "--activate-profiles": "any", "-f": "ws", "--file": "ws", "-l": "out", "--log-file": "out", "--define": MVN_DEFINE, "-b": "any", "--builder": "any" },
+  }),
+  prefix: [[/^-D([\s\S]*)$/, MVN_DEFINE], [/^-P([\s\S]*)$/, "any"], [/^-T([\s\S]*)$/, "any"]],
+};
+
+// dotnet / msbuild: project files, run settings and logger/adapter paths must be the workspace's; properties that
+// name build events, commands or tool paths run programs.
+function msbuildProp(w, st, ctx) {
+  for (const m of w.text.matchAll(/(?:^|[;,])\s*([\w.]+)\s*=/g)) {
+    if (/(?:Event|Command|RunArguments|ToolExe|ToolPath|ToolsPath|TaskAssembly|AssemblyFile|HostPath)$/i.test(m[1])) return grey(`msbuild property ${m[1]} runs or swaps a program`);
+  }
+  const hit = outsideRef(w.text, st, ctx);
+  return hit !== null ? grey(`msbuild property refers to a path outside the workspace (${hit})`) : null;
+}
+function dotnetEnv(w, st, ctx, label) {
+  const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(w.text);
+  if (!m) return grey(`${label} ${w.text}`);
+  return envNameVerdict(m[1], m[2], st, ctx) || refsVerdict([w], st, ctx, label);
+}
+const MSBUILD_PREFIX = [
+  [/^[-/](?:p|property):([\s\S]+)$/i, msbuildProp],
+  [/^[-/](?:t|target):([\s\S]+)$/i, "any"],
+  [/^[-/](?:bl|binarylogger):([\s\S]+)$/i, "out"],
+  [/^[-/](?:clp|consoleloggerparameters):([\s\S]+)$/i, "any"],
+  [/^[-/](?:warnaserror|warnnotaserror|nowarn|warnasmessage)[:=]([\s\S]+)$/i, "any"],
+  [/^[-/](?:m|maxcpucount)(?::\d+)?$/i, "bool"],
+  [/^[-/](?:v|verbosity):\w+$/i, "bool"],
+  [/^[-/](?:nologo|restore|graph|ds|detailedsummary|warnaserror|err|nr(?::\w+)?|nodereuse(?::\w+)?|tl(?::\w+)?|terminallogger(?::\w+)?|bl|binarylogger|noconlog|noconsolelogger|interactive(?::\w+)?)$/i, "bool"],
+];
+function dotnetSpec(sub) {
+  return {
+    long: optMap({
+      bool: "--no-restore --no-build --no-dependencies --nologo --force --interactive --self-contained --sc --no-self-contained --use-current-runtime --ucr --disable-parallel --no-cache --no-http-cache --ignore-failed-sources --locked-mode --force-evaluate --list-tests -t --blame --blame-crash --blame-hang --no-incremental --verify-no-changes --include-generated --disable-build-servers --include-symbols --include-source --serviceable --tl --folder",
+      value: {
+        "-c": "any", "--configuration": "any", "-f": "any", "--framework": "any", "-r": "any", "--runtime": "any", "-a": "refs",
+        "--arch": "any", "--os": "any", "-o": "out", "--output": "out", "-v": "any", "--verbosity": "any", "--filter": "any",
+        "-l": "refs", "--logger": "refs", "--results-directory": "out", "-d": "out", "--diag": "out", "--collect": "any",
+        "--test-adapter-path": "ws", "--blame-crash-dump-type": "any", "--blame-hang-timeout": "any", "--blame-hang-dump-type": "any",
+        "-e": dotnetEnv, "--environment": dotnetEnv, "--settings": "ws", "-s": sub === "test" ? "ws" : "grey",
+        "--packages": "out", "--property": msbuildProp, "--version-suffix": "any", "--project": "ws", "--severity": "any",
+        "--include": "any", "--exclude": "any", "--report": "out", "--binarylog": "out", "--artifacts-path": "out",
+        "--lock-file-path": "ws", "-m": "any", "--maxcpucount": "any",
+      },
+    }),
+    prefix: MSBUILD_PREFIX,
+  };
+}
+
+/** Option-checked `dotnet <sub>` / `msbuild`: positionals are project/solution/assembly paths in the workspace. */
+function classifyDotnetBuild(label, args, spec, st, ctx) {
+  if (args.some((w) => w.text.startsWith("@"))) return grey(`${label} reads a response file`);
+  const r = parseToolArgs(args, spec, st, ctx, label);
+  if (r.verdict) return r.verdict;
+  for (const w of r.positionals) { const v = wsPathVerdict(w, st, ctx, `${label} project`); if (v) return v; }
+  return refsVerdict(r.passthrough, st, ctx, label) || approve(label);
+}
+
+function classifyCmake(args, st, opts) {
+  const ctx = opts.ctx;
+  const t = args.map((w) => w.text);
+  if (t.includes("-P")) return grey("cmake -P runs a script");
+  const e = t.indexOf("-E");
+  if (e >= 0) {
+    // `cmake -E <tool>`: only a few side-effect-free / read / workspace-write tools are L1.
+    const tool = (t[e + 1] || "").toLowerCase();
+    const targs = args.slice(e + 2).filter((w) => !w.text.startsWith("-"));
+    if (["echo", "echo_append", "capabilities", "sleep", "true", "false", "environment"].includes(tool)) return tool === "environment" ? grey("cmake -E environment dumps the environment") : approve(`cmake -E ${tool}`);
+    if (["cat", "md5sum", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "compare_files"].includes(tool)) return worst(approve(`cmake -E ${tool}`), readPaths(targs, st, ctx, "read"));
+    if (["make_directory", "touch", "touch_nocreate"].includes(tool)) return worst(approve(`cmake -E ${tool}`), writePaths(targs, st, ctx));
+    return grey(`cmake -E ${tool}`);
+  }
+  if (t[0] === "--build" || t[0] === "--install") {
+    const mode = t[0];
+    let rest = args.slice(1);
+    // `cmake --build --preset x` names no directory.
+    if (rest[0] && !rest[0].text.startsWith("-")) {
+      const v = wsPathVerdict(rest[0], st, ctx, `cmake ${mode} directory`);
+      if (v) return v;
+      rest = rest.slice(1);
     }
-    return pkgs.length === 0 ? approve("pip install (declared requirements)") : grey(`pip install new packages (${pkgs.join(" ")})`);
+    const r = parseToolArgs(rest, mode === "--build" ? CMAKE_BUILD_SPEC : CMAKE_INSTALL_SPEC, st, ctx, `cmake ${mode}`);
+    if (r.verdict) return r.verdict;
+    if (r.positionals.length) return grey(`cmake ${mode} with extra arguments`);
+    return refsVerdict(r.passthrough, st, ctx, `cmake ${mode}`) || approve(`cmake ${mode}`);
   }
-  return grey(`pip ${sub}`);
+  if (t[0] === "--workflow") {
+    const r = parseToolArgs(args.slice(1), { long: optMap({ bool: "--fresh", opt: "--list-presets", value: { "--preset": "any" } }) }, st, ctx, "cmake --workflow");
+    return r.verdict || (r.positionals.length ? grey("cmake --workflow with extra arguments") : approve("cmake --workflow"));
+  }
+  const r = parseToolArgs(args, CMAKE_CONFIGURE_SPEC, st, ctx, "cmake");
+  if (r.verdict) return r.verdict;
+  for (const w of [...r.positionals, ...r.passthrough]) { const v = wsPathVerdict(w, st, ctx, "cmake source/build directory"); if (v) return v; }
+  return approve("cmake");
+}
+
+function classifyCargo(args, st, opts) {
+  const ctx = opts.ctx;
+  let a = args;
+  if (a[0] && /^\+[\w.-]+$/.test(a[0].text)) a = a.slice(1);
+  const head = parseToolArgs(a, { ...CARGO_SPEC, stopAt: true }, st, ctx, "cargo");
+  if (head.verdict) return head.verdict;
+  const sub = (head.positionals[0]?.text || "").toLowerCase();
+  const rest = head.passthrough;
+  if (CARGO_BUILTIN.has(sub)) {
+    if (sub === "add") return grey("cargo add new dependency");
+    const r = parseToolArgs(rest, CARGO_SPEC, st, ctx, `cargo ${sub}`);
+    if (r.verdict) return r.verdict;
+    return refsVerdict([...r.positionals, ...r.passthrough], st, ctx, `cargo ${sub}`) || approve(`cargo ${sub}`);
+  }
+  if (CARGO_PLUGINS.has(sub)) {
+    // Third-party subcommands have their own options; settings overrides and outside paths are still not L1.
+    const wrest = rest.map((w) => w.text);
+    if (wrest.some((x) => /^(?:--config(?:=|$)|-Z)/.test(x))) return grey(`cargo ${sub} with a configuration override`);
+    if (sub === "watch") {
+      for (let k = 0; k < rest.length; k += 1) {
+        const x = wrest[k];
+        if (/^(?:-s|--shell)(?:=|$)|^-s./.test(x)) return grey("cargo watch --shell runs a shell command");
+        const ex = /^(?:-x|--exec)(?:=([\s\S]*))?$|^-x([\s\S]+)$/.exec(x);
+        if (ex) {
+          const value = ex[1] ?? ex[2] ?? wrest[k + 1];
+          if (ex[1] === undefined && ex[2] === undefined) k += 1;
+          if (!value) return grey("cargo watch -x without a command");
+          const inner = classifyCargo(value.split(/\s+/).filter(Boolean).map(PLAIN_WORD), st, opts);
+          if (inner.verdict !== "approve") return inner;
+        }
+      }
+    }
+    return refsVerdict(rest, st, ctx, `cargo ${sub}`) || approve(`cargo ${sub}`);
+  }
+  return grey(`cargo ${sub}`);
+}
+
+function classifyGo(args, st, opts) {
+  const ctx = opts.ctx;
+  let a = args;
+  // `-C dir` is only accepted as the very first flag.
+  const c0 = /^--?C(?:=([\s\S]*))?$/.exec(a[0]?.text || "");
+  if (c0) {
+    const dir = c0[1] !== undefined ? { ...a[0], text: c0[1], raw: c0[1] } : a[1];
+    const v = wsPathVerdict(dir, st, ctx, "go -C");
+    if (v) return v;
+    a = a.slice(c0[1] !== undefined ? 1 : 2);
+  }
+  const sub = (a[0]?.text || "").toLowerCase();
+  if (a[0] && a[0].text.startsWith("-")) return grey(`go ${a[0].text} before the subcommand`);
+  const rest = a.slice(1);
+  if (GO_SPECS[sub]) {
+    const r = parseToolArgs(rest, GO_SPECS[sub], st, ctx, `go ${sub}`);
+    if (r.verdict) return r.verdict;
+    for (const w of r.positionals) {
+      // Package patterns: ./..., ./cmd/x, example.com/mod/pkg; directories and .go files must be the workspace's.
+      const p = w.text.replace(/[\\/]\.\.\.$/, "") || ".";
+      if (looksLikePath(w.text) || /\.go$/i.test(w.text) || w.text === "...") {
+        const v = wsPathVerdict({ ...w, text: p === "..." ? "." : p, raw: p }, st, ctx, `go ${sub} package`);
+        if (v) return v;
+      }
+    }
+    return refsVerdict(r.passthrough, st, ctx, `go ${sub}`) || approve(`go ${sub}`);
+  }
+  const pos = rest.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
+  const refs = () => refsVerdict(rest, st, ctx, `go ${sub}`);
+  if (["version", "doc", "help", "work", "fix"].includes(sub)) return refs() || approve(`go ${sub}`);
+  if (sub === "tool") return /^(?:cover|pprof|vet|nm|objdump|trace|dist)$/.test(pos[0] || "") ? refs() || approve(`go tool ${pos[0]}`) : grey(`go tool ${pos[0] || ""}`);
+  if (sub === "env") return rest.some((w) => w.text === "-w" || w.text === "-u") ? grey("go env -w") : approve("go env");
+  if (sub === "mod") return /^(?:tidy|download|graph|verify|why|edit|vendor|init)$/.test(pos[0] || "") ? refs() || approve(`go mod ${pos[0]}`) : grey(`go mod ${pos[0] || ""}`);
+  return grey(`go ${sub}`);
+}
+
+function classifyMake(n, args, st, opts) {
+  const ctx = opts.ctx;
+  if (args.some((w) => /^--eval(?:=|$)|^-E/.test(w.text))) return grey(`${n} --eval runs extra makefile code`);
+  const r = parseToolArgs(args, MAKE_SPEC, st, ctx, n);
+  if (r.verdict) return r.verdict;
+  const targets = [];
+  for (const w of r.positionals) {
+    const asg = /^([A-Za-z_.][\w.-]*)\s*(?:::?=|[+?!]?=)([\s\S]*)$/.exec(w.text);
+    if (asg) { const v = buildVarVerdict(asg[1], asg[2], st, ctx, n); if (v) return v; continue; }
+    targets.push(w.text);
+  }
+  if (["-n", "--dry-run", "--just-print", "--recon"].some((f) => r.seen.has(f))) return approve("make dry-run");
+  if (targets.every((x) => SAFE_MAKE_TARGETS_RE.test(x) || /^(?:test|build|lint|check|fmt)[-_:]\w+$/i.test(x))) return approve(`make ${targets.join(" ")}`.trim());
+  return grey(`make ${targets.join(" ")}`);
 }
 
 function classifyToolchain(n, args, st, opts) {
@@ -1681,139 +2476,155 @@ function classifyToolchain(n, args, st, opts) {
   const sub = (pos[0] || "").toLowerCase();
   if (["npm", "pnpm", "yarn", "bun", "yarnpkg"].includes(n)) return classifyNodePm(n === "yarnpkg" ? "yarn" : n, args, st, opts);
   if (n === "npx" || n === "bunx" || n === "pnpx") {
-    const idx = t.findIndex((x) => !x.startsWith("-"));
-    if (t.some((x) => x === "-p" || x === "--package" || x.startsWith("--package="))) return grey(`${n} --package installs arbitrary packages`);
-    const tool = lowerHead(t[idx] || "").replace(/@[^/]*$/, "");
-    if (JS_DEV_TOOLS.has(tool)) return classifyJsDevTool(tool, args.slice(idx + 1), st, opts);
+    // npx: options come before the command; everything after it belongs to the command.
+    const r = parseToolArgs(args, NPX_SPEC, st, ctx, n);
+    if (r.verdict && /(?:^|\s)(?:-p|--package)\b/.test(r.verdict.reason)) return grey(`${n} --package installs arbitrary packages`);
+    if (r.verdict) return r.verdict;
+    const tool = lowerHead(r.positionals[0]?.text || "").replace(/@[^/]*$/, "");
+    if (JS_DEV_TOOLS.has(tool)) return classifyJsDevTool(tool, r.passthrough, st, opts);
     return grey(`${n} ${tool}`);
   }
   if (JS_DEV_TOOLS.has(n)) return classifyJsDevTool(n, args, st, opts);
   if (n === "node" || n === "nodejs") {
     if (t.length === 0) return grey("node REPL");
-    if (t.some((x) => /^-(?:e|p|-eval|-print|r|-require|-import|-loader|-experimental-loader)$/.test(x) || /^--(?:require|import|loader)=/.test(x))) return grey("node inline code / preload");
-    if (t[0] === "--test" || t[0] === "--check" || t[0] === "-c") return approve(`node ${t[0]}`);
+    if (t.some((x) => /^-(?:e|p|-eval|-print|r|-require|-import|-loader|-experimental-loader)$/.test(x) || /^--(?:require|import|loader|experimental-loader)=/.test(x))) return grey("node inline code / preload");
+    if (t.includes("--test")) {
+      const r = parseToolArgs(args, NODE_TEST_SPEC, st, ctx, "node");
+      if (r.verdict) return r.verdict;
+      for (const w of [...r.positionals, ...r.passthrough]) {
+        const v = wsPathVerdict(w, st, ctx, "node --test file");
+        if (v) return grey(`node --test runs a file outside the workspace like a script (${w.text})`);
+      }
+      return approve("node --test");
+    }
+    if (t[0] === "--check" || t[0] === "-c") {
+      const files = args.slice(1);
+      if (files.length === 0 || files.some((w) => w.text.startsWith("-"))) return grey("node --check with options");
+      return worst(approve("node --check"), readPaths(files, st, ctx, "read"));
+    }
     return grey(`node runs a script (${t.find((x) => !x.startsWith("-")) || "?"})`);
   }
   if (n === "deno") {
-    if (["test", "lint", "fmt", "check", "info", "doc", "bench", "types", "coverage", "compile"].includes(sub)) return approve(`deno ${sub}`);
-    if (sub === "task") return scriptNameSafe(pos[1] || "") ? approve(`deno task ${pos[1]}`) : grey(`deno task ${pos[1] || ""}`);
+    // Remote and registry specifiers (https:, npm:, jsr:) fetch and run code; config/import maps must be local.
+    if (t.some((x) => /(?:^|=)(?:https?|npm|jsr|data|blob):/i.test(x))) return grey(`deno ${sub} with a remote module or registry specifier`);
+    if (["test", "lint", "fmt", "check", "info", "doc", "bench", "types", "coverage", "compile"].includes(sub)) return refsVerdict(args, st, ctx, `deno ${sub}`) || approve(`deno ${sub}`);
+    if (sub === "task") return scriptNameSafe(pos[1] || "") ? refsVerdict(args, st, ctx, "deno task") || approve(`deno task ${pos[1]}`) : grey(`deno task ${pos[1] || ""}`);
     return grey(`deno ${sub}`);
   }
   if (["python", "python3", "py", "python2"].includes(n) || /^python3\.\d+$/.test(n)) return classifyPython(n, args, st, opts);
   if (n === "pip" || n === "pip3") return classifyPip(args, st, opts);
-  if (PY_TOOLS.has(n)) {
-    if (n === "tox" || n === "nox") return approve(n);
-    return approve(n);
-  }
-  if (n === "pre-commit") return ["run", "install", "validate-config", "validate-manifest", "--version"].includes(sub) ? (sub === "install" ? grey("pre-commit install writes .git/hooks") : approve(`pre-commit ${sub}`)) : grey(`pre-commit ${sub}`);
+  if (PY_TOOLS.has(n)) return classifyPyTool(n, args, st, opts);
+  if (n === "pre-commit") return ["run", "install", "validate-config", "validate-manifest", "--version"].includes(sub) ? (sub === "install" ? grey("pre-commit install writes .git/hooks") : refsVerdict(args, st, ctx, "pre-commit") || approve(`pre-commit ${sub}`)) : grey(`pre-commit ${sub}`);
   if (n === "uv") {
-    if (sub === "run") {
-      const inner = args.slice(t.indexOf("run") + 1).filter((w, k, arr) => true);
-      const innerPos = inner.findIndex((w) => !w.text.startsWith("-"));
-      if (innerPos < 0) return grey("uv run");
-      const innerName = lowerHead(inner[innerPos].text);
-      if (PY_TOOLS.has(innerName) || ["python", "python3"].includes(innerName)) {
-        return classifyToolchain(innerName, inner.slice(innerPos + 1), st, opts) || grey(`uv run ${innerName}`);
-      }
+    const head = parseToolArgs(args, { ...UV_SPEC, stopAt: true }, st, ctx, "uv");
+    if (head.verdict) return head.verdict;
+    const usub = (head.positionals[0]?.text || "").toLowerCase();
+    const rest = head.passthrough;
+    if (usub === "run") {
+      const r = parseToolArgs(rest, { ...UV_SPEC, stopAt: true }, st, ctx, "uv run");
+      if (r.verdict) return r.verdict;
+      const innerWord = r.positionals[0] || r.passthrough[0];
+      if (!innerWord) return grey("uv run");
+      const innerArgs = r.positionals[0] ? r.passthrough : r.passthrough.slice(1);
+      const innerName = lowerHead(innerWord.text);
+      if (PY_TOOLS.has(innerName) || ["python", "python3"].includes(innerName)) return classifyToolchain(innerName, innerArgs, st, opts) || grey(`uv run ${innerName}`);
       return grey(`uv run ${innerName}`);
     }
-    if (["sync", "lock", "tree", "venv", "version", "help", "export", "build", "cache"].includes(sub)) {
-      if (sub === "cache" && /^(?:clean|prune)$/.test(pos[1] || "")) return approve("uv cache clean");
-      return approve(`uv ${sub}`);
+    if (usub === "pip") return classifyPip(rest, st, opts);
+    const r = parseToolArgs(rest, UV_SPEC, st, ctx, `uv ${usub}`);
+    if (r.verdict) return r.verdict;
+    const upos = r.positionals.map((w) => w.text);
+    if (["sync", "lock", "tree", "venv", "version", "help", "export", "build", "cache"].includes(usub)) {
+      if (usub === "venv" && r.positionals[0]) { const w = checkPathWord(r.positionals[0], "write", st, ctx); if (w.verdict !== "approve") return w; }
+      return refsVerdict(r.positionals, st, ctx, `uv ${usub}`) || approve(`uv ${usub}`);
     }
-    if (sub === "pip") return classifyPip(args.slice(t.indexOf("pip") + 1), st, opts);
-    if (sub === "python") return /^(?:list|find|dir)$/.test(pos[1] || "") ? approve("uv python read") : grey(`uv python ${pos[1] || ""}`);
-    return grey(`uv ${sub}`);
+    if (usub === "python") return /^(?:list|find|dir)$/.test(upos[0] || "") ? approve("uv python read") : grey(`uv python ${upos[0] || ""}`);
+    return grey(`uv ${usub}`);
   }
   if (n === "poetry" || n === "pdm" || n === "hatch" || n === "pipenv" || n === "rye") {
-    if (["install", "sync", "lock", "check", "show", "build", "env", "list", "info", "graph", "export", "shell"].includes(sub) && sub !== "shell") {
+    if (sub === "run") {
+      const runIdx = t.indexOf("run");
+      const innerName = lowerHead(pos[1] || "");
+      const innerArgs = args.slice(t.indexOf(pos[1], runIdx + 1) + 1);
+      const pre = refsVerdict(args.slice(0, runIdx + 1), st, ctx, `${n} run`);
+      if (pre) return pre;
+      if (PY_TOOLS.has(innerName)) return classifyPyTool(innerName, innerArgs, st, opts);
+      if (n === "pdm" || n === "hatch") return scriptNameSafe(innerName) ? refsVerdict(innerArgs, st, ctx, `${n} run`) || approve(`${n} run ${innerName}`) : grey(`${n} run ${innerName}`);
+      return grey(`${n} run ${innerName}`);
+    }
+    const refs = refsVerdict(args, st, ctx, n);
+    if (refs) return refs;
+    if (["install", "sync", "lock", "check", "show", "build", "env", "list", "info", "graph", "export"].includes(sub)) {
       if (sub === "env" && !/^(?:info|list)$/.test(pos[1] || "")) return grey(`${n} env ${pos[1] || ""}`);
       return approve(`${n} ${sub}`);
-    }
-    if (sub === "run") {
-      const innerName = lowerHead(pos[1] || "");
-      if (PY_TOOLS.has(innerName)) return approve(`${n} run ${innerName}`);
-      if (n === "pdm" || n === "hatch") return scriptNameSafe(innerName) ? approve(`${n} run ${innerName}`) : grey(`${n} run ${innerName}`);
-      return grey(`${n} run ${innerName}`);
     }
     if (n === "hatch" && sub === "test") return approve("hatch test");
     return grey(`${n} ${sub}`);
   }
-  if (n === "go") {
-    if (["test", "build", "vet", "fmt", "list", "version", "doc", "help", "tool", "work", "fix"].includes(sub)) {
-      if (sub === "tool" && !/^(?:cover|pprof|vet|nm|objdump|trace|dist)$/.test(pos[1] || "")) return grey(`go tool ${pos[1] || ""}`);
-      return approve(`go ${sub}`);
-    }
-    if (sub === "env") return t.includes("-w") || t.includes("-u") ? grey("go env -w") : approve("go env");
-    if (sub === "mod") return /^(?:tidy|download|graph|verify|why|edit|vendor|init)$/.test(pos[1] || "") ? approve(`go mod ${pos[1]}`) : grey(`go mod ${pos[1] || ""}`);
-    return grey(`go ${sub}`);
-  }
-  if (["gofmt", "goimports", "golangci-lint", "staticcheck", "govulncheck", "gopls", "revive", "errcheck", "gotestsum"].includes(n)) return approve(n);
-  if (n === "cargo") {
-    if (["test", "check", "build", "b", "c", "t", "clippy", "fmt", "doc", "d", "tree", "metadata", "bench", "nextest", "fetch", "update", "generate-lockfile", "locate-project", "pkgid", "verify-project", "version", "help", "search", "clean", "audit", "deny", "outdated", "udeps", "expand", "llvm-cov", "tarpaulin", "machete", "msrv", "semver-checks", "hack", "miri", "insta", "make", "watch", "add", "remove", "rm"].includes(sub)) {
-      if (["add"].includes(sub)) return grey("cargo add new dependency");
-      return approve(`cargo ${sub}`);
-    }
-    return grey(`cargo ${sub}`);
-  }
+  if (n === "go") return classifyGo(args, st, opts);
+  if (["gofmt", "goimports", "golangci-lint", "staticcheck", "govulncheck", "gopls", "revive", "errcheck", "gotestsum"].includes(n)) return refsVerdict(args, st, ctx, n) || approve(n);
+  if (n === "cargo") return classifyCargo(args, st, opts);
   if (["rustc", "rustfmt", "rustup", "clippy-driver", "rust-analyzer"].includes(n)) {
     if (n === "rustup") return /^(?:show|which|--version|component|target|toolchain|doc|help)$/.test(sub) && !/^(?:add|install|remove|uninstall)$/.test(pos[1] || "") ? approve(`rustup ${sub}`) : grey(`rustup ${sub}`);
-    return n === "rustc" ? grey("rustc compiles arbitrary code") : approve(n);
+    return n === "rustc" ? grey("rustc compiles arbitrary code") : refsVerdict(args, st, ctx, n) || approve(n);
   }
-  if (n === "make" || n === "gmake" || n === "mingw32-make" || n === "nmake") {
-    const targets = [];
-    for (let k = 0; k < t.length; k += 1) {
-      if (/^-(?:C|f|I|o|W|j|l|-directory|-file|-include-dir)$/.test(t[k])) {
-        if (t[k] === "-C" || t[k] === "--directory") { const r = checkPathWord(args[k + 1] || { text: "" }, "meta", st, ctx); if (r.verdict !== "approve") return r; }
-        if (t[k] === "-f" || t[k] === "--file") return grey("make with alternate makefile");
-        k += 1;
-        continue;
-      }
-      if (t[k].startsWith("-")) continue;
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t[k])) continue;
-      targets.push(t[k]);
-    }
-    if (t.includes("-n") || t.includes("--dry-run") || t.includes("--just-print")) return approve("make dry-run");
-    if (targets.every((x) => SAFE_MAKE_TARGETS_RE.test(x) || /^(?:test|build|lint|check|fmt)[-_:]\w+$/i.test(x))) return approve(`make ${targets.join(" ")}`.trim());
-    return grey(`make ${targets.join(" ")}`);
+  if (n === "make" || n === "gmake" || n === "mingw32-make" || n === "nmake") return classifyMake(n, args, st, opts);
+  if (n === "cmake") return classifyCmake(args, st, opts);
+  if (n === "ctest") {
+    const r = parseToolArgs(args, CTEST_SPEC, st, ctx, "ctest");
+    if (r.verdict) return r.verdict;
+    return r.positionals.length || r.passthrough.length ? grey("ctest with extra arguments") : approve("ctest");
   }
-  if (["cmake", "ctest", "ninja", "meson", "bazel", "bazelisk", "buck2", "pants", "scons", "xmake", "premake5", "msbuild", "msbuild.exe", "devenv", "vcpkg", "conan"].includes(n)) {
-    if (n === "cmake") {
-      if (t.includes("-P")) return grey("cmake -P runs a script");
-      const e = t.indexOf("-E");
-      if (e >= 0) {
-        // `cmake -E <tool>`: only a few side-effect-free / read / workspace-write tools are L1.
-        const tool = (t[e + 1] || "").toLowerCase();
-        const targs = args.slice(e + 2).filter((w) => !w.text.startsWith("-"));
-        if (["echo", "echo_append", "capabilities", "sleep", "true", "false", "environment"].includes(tool)) return tool === "environment" ? grey("cmake -E environment dumps the environment") : approve(`cmake -E ${tool}`);
-        if (["cat", "md5sum", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "compare_files"].includes(tool)) return worst(approve(`cmake -E ${tool}`), readPaths(targs, st, ctx, "read"));
-        if (["make_directory", "touch", "touch_nocreate"].includes(tool)) return worst(approve(`cmake -E ${tool}`), writePaths(targs, st, ctx));
-        return grey(`cmake -E ${tool}`);
-      }
-      return approve("cmake");
+  if (n === "ninja") {
+    const r = parseToolArgs(args, NINJA_SPEC, st, ctx, "ninja");
+    return r.verdict || refsVerdict([...r.positionals, ...r.passthrough], st, ctx, "ninja") || approve("ninja");
+  }
+  if (n === "bazel" || n === "bazelisk") return classifyBazel(n, args, st, opts);
+  if (n === "msbuild" || n === "msbuild.exe") return classifyDotnetBuild(n, args, { long: optMap({}), prefix: MSBUILD_PREFIX }, st, ctx);
+  if (["meson", "buck2", "pants", "scons", "xmake", "premake5", "devenv", "vcpkg", "conan"].includes(n)) {
+    // Native/cross files, config files and site dirs given by path must be the workspace's.
+    const refs = refsVerdict(args, st, ctx, n);
+    if (refs) return refs;
+    if (n === "meson") {
+      if (t.some((x) => /^--wrap(?:per)?(?:=|$)/.test(x))) return grey("meson test --wrapper runs tests under another program");
+      return /^(?:compile|test|setup|configure|introspect|dist|init|format|fmt)$/.test(sub) ? approve(`meson ${sub}`) : grey(`meson ${sub}`);
     }
-    if (n === "meson") return /^(?:compile|test|setup|configure|introspect|dist|init|rewrite|wrap|devenv|format|fmt)$/.test(sub) && !["devenv", "rewrite", "wrap"].includes(sub) ? approve(`meson ${sub}`) : grey(`meson ${sub}`);
-    if (n === "bazel" || n === "bazelisk" || n === "buck2" || n === "pants") return /^(?:build|test|query|cquery|aquery|info|version|help|coverage|fetch|sync|lint|check|fmt|tidy|list|peek|dependencies|dependents|targets)$/.test(sub) ? approve(`${n} ${sub}`) : grey(`${n} ${sub}`);
+    if (n === "buck2" || n === "pants") return /^(?:build|test|query|cquery|aquery|info|version|help|coverage|fetch|sync|lint|check|fmt|tidy|list|peek|dependencies|dependents|targets)$/.test(sub) ? approve(`${n} ${sub}`) : grey(`${n} ${sub}`);
     if (n === "vcpkg" || n === "conan") return /^(?:list|search|info|graph|inspect|profile|help|version|--version)$/.test(sub) || (sub === "install" && pos.length === 1) ? approve(`${n} ${sub}`) : grey(`${n} ${sub}`);
+    if (n === "devenv" && t.some((x) => /^[/-](?:command|run|runexit|edit|debugexe)$/i.test(x))) return grey("devenv runs a command or program");
     return approve(n);
   }
   if (n === "mvn" || n === "mvnd") {
-    const phases = pos.map((x) => x.toLowerCase());
+    if (t.some((x) => /^(?:-s|--settings|-gs|--global-settings|-t|--toolchains)(?:=|$)/.test(x))) return grey("mvn with an alternate settings or toolchains file");
+    const r = parseToolArgs(args, MVN_SPEC, st, ctx, "mvn");
+    if (r.verdict) return r.verdict;
+    const phases = r.positionals.map((w) => w.text.toLowerCase());
     if (phases.some((x) => /deploy|release|site-deploy|gpg|scm:|versions:set|exec:/.test(x))) return grey(`mvn ${phases.join(" ")}`);
     return approve(`mvn ${phases.join(" ")}`.trim());
   }
   if (n === "gradle" || n === "gradlew") {
-    if (pos.some((x) => /publish|deploy|release|upload|bintray|signing|wrapper/i.test(x))) return grey(`gradle ${pos.join(" ")}`);
-    return approve(`gradle ${pos.join(" ")}`.trim());
+    if (t.some((x) => /^(?:-I|--init-script|-g|--gradle-user-home)(?:=|$)|^-I./.test(x))) return grey("gradle init script or alternate Gradle user home");
+    if (t.some((x) => x === "--scan")) return grey("gradle --scan uploads a build scan");
+    const r = parseToolArgs(args, GRADLE_SPEC, st, ctx, "gradle");
+    if (r.verdict) return r.verdict;
+    const tasks = r.positionals.map((w) => w.text);
+    if (tasks.some((x) => /publish|deploy|release|upload|bintray|signing|wrapper/i.test(x))) return grey(`gradle ${tasks.join(" ")}`);
+    return approve(`gradle ${tasks.join(" ")}`.trim());
   }
   if (n === "dotnet") {
-    if (["build", "test", "restore", "format", "clean", "--info", "--version", "--list-sdks", "--list-runtimes", "list", "sln", "msbuild", "pack", "help", "new", "workload", "tool", "dev-certs", "user-secrets", "add", "remove", "nuget"].includes(sub)) {
-      if (sub === "new" && pos.length > 1) return approve("dotnet new");
+    if (["build", "test", "restore", "format", "clean", "pack", "msbuild"].includes(sub)) {
+      if (t[0] !== pos[0]) return grey(`dotnet ${t[0]} before the subcommand`);
+      return classifyDotnetBuild(`dotnet ${sub}`, args.slice(1), dotnetSpec(sub), st, ctx);
+    }
+    if (["--info", "--version", "--list-sdks", "--list-runtimes", "list", "sln", "help", "new", "workload", "tool", "dev-certs", "user-secrets", "add", "remove", "nuget"].includes(sub)) {
+      const refs = refsVerdict(args, st, ctx, `dotnet ${sub}`);
+      if (refs) return refs;
+      // `dotnet new install <package>` installs a template package (with post-actions) from a feed.
+      if (sub === "new") return /^(?:install|uninstall|update)$/.test(pos[1] || "") || t.some((x) => /^(?:-i|--install|--add-source|--nuget-source)$/.test(x)) ? grey("dotnet new installs a template package") : approve("dotnet new");
       if (sub === "workload" || sub === "dev-certs" || sub === "user-secrets") return /^(?:list|search|--info|--check)$/.test(pos[1] || "") ? approve(`dotnet ${sub} read`) : grey(`dotnet ${sub}`);
       if (sub === "tool") return /^(?:list|search|restore|run)$/.test(pos[1] || "") ? (pos[1] === "run" ? grey("dotnet tool run") : approve(`dotnet tool ${pos[1]}`)) : grey(`dotnet tool ${pos[1] || ""}`);
       if (sub === "nuget") return /^(?:locals|why|verify|list)$/.test(pos[1] || "") ? approve(`dotnet nuget ${pos[1]}`) : grey(`dotnet nuget ${pos[1] || ""}`);
       if (sub === "add" || sub === "remove") return pos[2] && /^package$/i.test(pos[2]) ? grey(`dotnet ${sub} package`) : approve(`dotnet ${sub}`);
-      if (sub === "sln" || sub === "list") return approve(`dotnet ${sub}`);
       return approve(`dotnet ${sub}`);
     }
     return grey(`dotnet ${sub}`);
@@ -1832,6 +2643,9 @@ function classifyToolchain(n, args, st, opts) {
   }
   if (["rspec", "rubocop", "standardrb", "minitest", "srb", "steep", "phpunit", "pest", "phpstan", "psalm", "php-cs-fixer", "phpcs", "phpcbf", "swiftlint", "swiftformat", "ktlint", "detekt", "shellcheck", "shfmt", "hadolint", "actionlint", "yamllint", "markdownlint", "cspell", "codespell", "typos", "vale", "taplo", "buf", "protolint", "clang-format", "clang-tidy", "cppcheck", "cpplint", "luacheck", "stylua", "selene", "elm-format", "ormolu", "hlint", "credo", "mix", "rebar3", "dialyzer", "sbt", "lein", "clj", "zig", "nim", "crystal", "dune", "opam", "stack", "cabal", "ghc", "julia", "R", "rscript", "lake", "elan", "gleam"].includes(n)) {
     if (n === "rake") return grey("rake");
+    // Config files, bootstrap/require files and plugins given by path (rspec -r, phpunit -c, clang-tidy -load).
+    const refs = refsVerdict(args, st, ctx, n);
+    if (refs) return refs;
     if (["mix", "rebar3", "sbt", "lein", "zig", "nim", "crystal", "dune", "stack", "cabal", "lake", "gleam"].includes(n)) {
       return /^(?:test|compile|build|check|format|fmt|lint|deps\.get|deps\.tree|deps|clean|docs|doc|credo|dialyzer|xref|help|version|--version|tree|outdated|info|list)$/i.test(sub) ? approve(`${n} ${sub}`) : grey(`${n} ${sub}`);
     }
@@ -2595,6 +3409,13 @@ function classifyInfra(n, args, st, opts) {
         return /^(?:ls|list|inspect|df|info|history|show|du|version|bake)?$/.test(action) && !(sub === "buildx" && /^(?:create|rm|prune|use)$/.test(action)) ? approve(`${n} ${sub} ${action}`.trim()) : grey(`${n} ${sub} ${action}`);
       }
       if (sub === "build" && t.some((x) => x === "--push" || x.startsWith("--output") || x === "-o")) return grey(`${n} build --push/--output`);
+      if (sub === "build") {
+        // Secrets and the SSH agent are handed to the build; a context, Dockerfile or named context outside the
+        // workspace sends those files into the image.
+        if (t.some((x) => /^--(?:secret|ssh)(?:=|$)/.test(x))) return grey(`${n} build passes secrets or the SSH agent`);
+        const refs = refsVerdict(args.slice(t.indexOf("build") + 1), st, opts.ctx, `${n} build`);
+        if (refs) return refs;
+      }
       return approve(`${n} ${sub}`);
     }
     if (sub === "compose" || n === "docker-compose") {
