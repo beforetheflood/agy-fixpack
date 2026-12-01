@@ -471,8 +471,10 @@ describe("daemon pid identity and lock", () => {
       const repo = join(root, "repo");
       mkdirSync(join(repo, "bin"), { recursive: true });
       writeFileSync(join(repo, "bin", "agy-fixpack.ts"), "process.exit(0);\n");
-      expect(defaultEnsureBackgroundDaemon(join(root, "state"), pluginDir, repo, { HOME: root }, () => "other")).toBe(true);
-      expect(defaultEnsureBackgroundDaemon(join(root, "state"), pluginDir, repo, { HOME: root }, () => "daemon")).toBe(false);
+      // On Windows the real launcher would start a detached process through WMI that keeps daemon.log open.
+      const noRealLaunch = { startOutsideJob: () => 4242 };
+      expect(defaultEnsureBackgroundDaemon(join(root, "state"), pluginDir, repo, { HOME: root }, () => "other", noRealLaunch)).toBe(true);
+      expect(defaultEnsureBackgroundDaemon(join(root, "state"), pluginDir, repo, { HOME: root }, () => "daemon", noRealLaunch)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
