@@ -407,7 +407,8 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
     expect(quoteShellArg("C:\\Users\\Alice Smith\\hooks\\a.mjs")).not.toContain("\n");
     if (process.platform === "win32") {
       expect(quoteShellArg("C:\\")).toBe('"C:\\\\"');
-      expect(quoteShellArg("C:\\100%\\dir\\")).toBe('"C:\\100%%\\dir"');
+      // `%` is not doubled on a cmd.exe /c command line
+      expect(quoteShellArg("C:\\100%\\dir\\")).toBe('"C:\\100%\\dir"');
     } else {
       expect(quoteShellArg("/tmp/it's/dir/")).toBe("'/tmp/it'\\''s/dir'");
     }

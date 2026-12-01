@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgyStore, HerdrPane, HookInstallStatus, ModuleBChoice, ModuleDChoice } from "../shared/types.ts";
 import { getAgyFixpackState, isAgyFixpackServerInitialized, resolveAgyFixpackPluginDir } from "./state.ts";
 
@@ -244,7 +244,9 @@ function writeJsonWithByteExactRestore(
   if (backupFile && existsSync(backupFile)) {
     try {
       const rawOriginal = readFileSync(backupFile, "utf8");
-      const parsedOriginal = JSON.parse(rawOriginal);
+      // A UTF-8 BOM (common for files saved by Windows PowerShell 5.1) is kept, not treated as corruption.
+      const bom = rawOriginal.startsWith("\uFEFF") ? "\uFEFF" : "";
+      const parsedOriginal = JSON.parse(rawOriginal.slice(bom.length));
       if (canonicalJson(parsedOriginal) === canonicalJson(data)) {
         writeRawAtomic(filePath, rawOriginal);
         try { rmSync(backupFile, { force: true }); } catch {}
@@ -252,7 +254,7 @@ function writeJsonWithByteExactRestore(
       }
       // User modified other keys after install: preserve their edits and keep original EOL style
       const eol = rawOriginal.includes("\r\n") ? "\r\n" : "\n";
-      writeRawAtomic(filePath, (JSON.stringify(data, null, 2) + "\n").replace(/\n/g, eol));
+      writeRawAtomic(filePath, bom + (JSON.stringify(data, null, 2) + "\n").replace(/\n/g, eol));
       try { rmSync(backupFile, { force: true }); } catch {}
       return;
     } catch {
@@ -306,14 +308,112 @@ export interface InstallHooksOptions {
   llmJudgeTimeoutMs?: number;
   stopGuard?: boolean;
   headlessCompaction?: boolean;
+  /** Test seams for the Windows command-line strategy (default: the running platform and a real 8.3 lookup). */
+  platform?: NodeJS.Platform;
+  windowsShortPath?: (absPath: string) => string | null;
+}
+
+export interface ShellQuoteOptions {
+  platform?: NodeJS.Platform;
+  windowsShortPath?: (absPath: string) => string | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows hook / statusLine command lines
+//
+// agy runs hook and statusLine commands with Go's exec.Command("cmd.exe", "/c", command). Go escapes every `"`
+// inside the command as `\"`; cmd.exe keeps the backslash and node's argv parser then sees a literal quote, so a
+// double-quoted path ends in MODULE_NOT_FOUND. No double-quoted form survives, so on Windows every path must be
+// passed without quotes:
+//   1. a path without spaces or cmd metacharacters is used as is;
+//   2. otherwise its 8.3 short form (directories are created first, as 8.3 names only exist for existing entries;
+//      the file name itself is kept long when it is already safe, so `agy-statusline.mjs` stays recognisable);
+//   3. otherwise (8.3 names disabled, typical on D:/E: volumes) a tiny launcher .mjs is written into the state dir
+//      and the command becomes `node <launcher>`; the launcher holds the real paths as a JS string literal (UTF-8,
+//      no shell quoting at all) and imports the real hook with the intended argv;
+//   4. only when even the launcher path cannot be expressed without quotes, the old double-quoted form is used.
+// ---------------------------------------------------------------------------------------------
+
+const CMD_UNSAFE_RE = /[\s"&|<>^()%!;,=']/;
+
+function isCmdBareSafe(value: string): boolean {
+  return value.length > 0 && !CMD_UNSAFE_RE.test(value) && !value.endsWith("\\");
+}
+
+function stripTrailingSeparators(rawValue: string): string {
+  return rawValue.replace(/[\r\n"]/g, "").replace(/[\\/]+$/, (m, offset, str) => {
+    // Preserve drive root like `C:\` or POSIX `/`
+    return offset === 0 || (offset === 2 && /^[A-Za-z]:/.test(str)) ? m[0]! : "";
+  });
+}
+
+/** Returns a quote-free spelling of `rawPath` for a Windows `cmd.exe /c` command line, or null when there is none. */
+export function windowsBareCommandPath(rawPath: string, opts: ShellQuoteOptions = {}): string | null {
+  const normalized = stripTrailingSeparators(rawPath);
+  if (isCmdBareSafe(normalized)) return normalized;
+  const shortPath = opts.windowsShortPath ?? tryWindowsShortPath;
+  const sepIdx = Math.max(normalized.lastIndexOf("\\"), normalized.lastIndexOf("/"));
+  const base = sepIdx >= 0 ? normalized.slice(sepIdx + 1) : "";
+  if (sepIdx > 0 && isCmdBareSafe(base)) {
+    const shortDir = shortPath(normalized.slice(0, sepIdx));
+    if (shortDir && isCmdBareSafe(shortDir)) return `${shortDir}\\${base}`;
+  }
+  const shortFull = shortPath(normalized);
+  return shortFull && isCmdBareSafe(shortFull) ? shortFull : null;
+}
+
+export type HookCommandArg = string | { path: string };
+
+export const AGY_FIXPACK_HOOK_LAUNCHER_MARKER = "AGY_FIXPACK_HOOK_LAUNCHER";
+
+/** Writes a launcher that runs `script` with `args` exactly as if `node <script> <args...>` had been started. */
+export function writeHookLauncher(launcherPath: string, script: string, args: string[]): void {
+  const content = [
+    `// ${AGY_FIXPACK_HOOK_LAUNCHER_MARKER} - generated by agy-fixpack install; rewritten on every install.`,
+    'import { pathToFileURL } from "node:url";',
+    `const script = ${JSON.stringify(script)};`,
+    `process.argv = [process.argv[0], script, ...${JSON.stringify(args)}, ...process.argv.slice(2)];`,
+    "await import(pathToFileURL(script).href);",
+    "",
+  ].join("\n");
+  writeRawAtomic(launcherPath, content);
 }
 
 /**
- * Cross-platform shell argument quoting safe for both Windows `cmd /c` and Unix `sh -c`:
- * - Strips trailing path separators (avoids trailing `\"` CRT escape bugs on Windows).
- * - On Windows: escapes `%` as `%%` inside double quotes and strips embedded quotes/newlines.
- * - On POSIX: single-quotes with `'\''`.
+ * Builds `node <script> <args...>` for a hook / statusLine command. POSIX paths are single-quoted; on Windows the
+ * quote-free strategy described above is used. `launcherId` names the launcher directory under the state dir.
  */
+export function buildNodeHookCommand(
+  launcherId: string,
+  script: string,
+  args: HookCommandArg[],
+  stateDir: string,
+  opts: ShellQuoteOptions = {},
+): string {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32") {
+    return ["node", quoteShellArg(script, opts), ...args.map((a) => (typeof a === "string" ? a : quoteShellArg(a.path, opts)))].join(" ");
+  }
+  const bare = [windowsBareCommandPath(script, opts), ...args.map((a) => (typeof a === "string" ? a : windowsBareCommandPath(a.path, opts)))];
+  if (bare.every((b): b is string => b !== null)) return ["node", ...bare].join(" ");
+
+  const rawArgs = args.map((a) => (typeof a === "string" ? a : stripTrailingSeparators(a.path)));
+  try {
+    const launcherPath = join(resolveAgyFixpackPluginDir(stateDir), "launchers", launcherId, basename(script));
+    writeHookLauncher(launcherPath, script, rawArgs);
+    const bareLauncher = windowsBareCommandPath(launcherPath, opts);
+    if (bareLauncher) return `node ${bareLauncher}`;
+  } catch {
+    // fall back to the quoted form below
+  }
+  return ["node", quoteShellArg(script, opts), ...args.map((a) => (typeof a === "string" ? a : quoteShellArg(a.path, opts)))].join(" ");
+}
+
+function ensureDirForShortPath(dir: string, platform: NodeJS.Platform): void {
+  if (platform !== "win32") return;
+  try { mkdirSync(dir, { recursive: true }); } catch {}
+}
+
 function tryWindowsShortPath(absPath: string): string | null {
   if (process.platform !== "win32" || !existsSync(absPath)) return null;
   try {
@@ -334,25 +434,21 @@ function tryWindowsShortPath(absPath: string): string | null {
   return null;
 }
 
-export function quoteShellArg(rawValue: string): string {
-  const normalized = rawValue.replace(/[\r\n"]/g, "").replace(/[\\/]+$/, (m, offset, str) => {
-    // Preserve drive root like `C:\` or POSIX `/`
-    return offset === 0 || (offset === 2 && /^[A-Za-z]:/.test(str)) ? m[0]! : "";
-  });
-  if (process.platform === "win32") {
-    // Go's `exec.Command("cmd.exe", "/c", command)` (used by agy's statusline_runner on Windows)
-    // escapes embedded double-quotes as `\"`, which cmd.exe passes literally to `node` causing MODULE_NOT_FOUND.
-    // Leaving simple paths without spaces or cmd metacharacters unquoted works identically in cmd.exe, PowerShell, and sh.
-    if (normalized.length > 0 && !/[\s"&|<>^()%!;,=']/.test(normalized) && !normalized.endsWith("\\")) {
-      return normalized;
-    }
-    if (/\s/.test(normalized)) {
-      const shortPath = tryWindowsShortPath(normalized);
-      if (shortPath) return shortPath;
-    }
+/**
+ * Cross-platform shell argument quoting for hook command lines:
+ * - Strips trailing path separators and embedded quotes/newlines.
+ * - On Windows: a quote-free spelling when one exists (see the section comment above), else double quotes as the
+ *   last resort. `%` is not doubled: on a `cmd.exe /c` command line (unlike in a .bat file) `%%` is not an escape.
+ * - On POSIX: single-quotes with `'\''`.
+ */
+export function quoteShellArg(rawValue: string, opts: ShellQuoteOptions = {}): string {
+  const normalized = stripTrailingSeparators(rawValue);
+  if ((opts.platform ?? process.platform) === "win32") {
+    const bare = windowsBareCommandPath(normalized, opts);
+    if (bare) return bare;
     // Avoid trailing `\"` CRT escape bug for Windows drive roots like `C:\` -> `"C:\\"`
     const safeWin = normalized.endsWith("\\") ? `${normalized}\\` : normalized;
-    return `"${safeWin.replace(/%/g, "%%")}"`;
+    return `"${safeWin}"`;
   }
   return `'${normalized.replace(/'/g, "'\\''")}'`;
 }
@@ -370,6 +466,12 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
   if (!Object.keys(config).some((k) => isManagedOrLegacyKey(k))) {
     snapshotOriginalFileOnce(hooksFilePath, stateDir, "hooks");
   }
+  const quoteOpts: ShellQuoteOptions = { platform: opts.platform, windowsShortPath: opts.windowsShortPath };
+  // 8.3 short names only exist for existing directories.
+  ensureDirForShortPath(stateDir, opts.platform ?? process.platform);
+  ensureDirForShortPath(bindingDir, opts.platform ?? process.platform);
+  const nodeCmd = (launcherId: string, script: string, args: HookCommandArg[]) =>
+    buildNodeHookCommand(launcherId, script, args, stateDir, quoteOpts);
 
   // Remove any existing agy-fixpack-* and legacy agy-next-* keys before writing enabled hooks; never touch user hooks
   for (const key of Object.keys(config)) {
@@ -382,7 +484,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
       SessionStart: [
         {
           type: "command",
-          command: `node ${quoteShellArg(script)} --binding-dir ${quoteShellArg(bindingDir)}`,
+          command: nodeCmd("session-start", script, ["--binding-dir", { path: bindingDir }]),
           timeout: 5,
         },
       ],
@@ -395,7 +497,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
       PreInvocation: [
         {
           type: "command",
-          command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
+          command: nodeCmd("headless-cap", script, ["--state-dir", { path: stateDir }]),
           timeout: 5,
         },
       ],
@@ -417,7 +519,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
           hooks: [
             {
               type: "command",
-              command: `node ${quoteShellArg(script)} --mode ${mode} --state-dir ${quoteShellArg(stateDir)}`,
+              command: nodeCmd("auto-approve", script, ["--mode", mode, "--state-dir", { path: stateDir }]),
               timeout: judgeTimeoutSec,
             },
           ],
@@ -444,7 +546,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
           hooks: [
             {
               type: "command",
-              command: `node ${quoteShellArg(script)} --phase pre --default-decision ${filterDecision} --cap-bytes ${capBytes} --state-dir ${quoteShellArg(stateDir)}`,
+              command: nodeCmd("output-filter-pre", script, ["--phase", "pre", "--default-decision", filterDecision, "--cap-bytes", String(capBytes), "--state-dir", { path: stateDir }]),
               timeout: 5,
             },
           ],
@@ -456,7 +558,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
           hooks: [
             {
               type: "command",
-              command: `node ${quoteShellArg(script)} --phase post --state-dir ${quoteShellArg(stateDir)}`,
+              command: nodeCmd("output-filter-post", script, ["--phase", "post", "--state-dir", { path: stateDir }]),
               timeout: 5,
             },
           ],
@@ -471,7 +573,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
       Stop: [
         {
           type: "command",
-          command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
+          command: nodeCmd("stop-guard", script, ["--state-dir", { path: stateDir }]),
           timeout: 65,
         },
       ],
@@ -655,6 +757,12 @@ export function syncOutputFilterPermission(opts: { home?: string; stateDir?: str
     else perms["allow"] = next;
     if (Object.keys(perms).length === 0 && created.createdPermissions) delete settings["permissions"];
     else settings["permissions"] = perms;
+    // The pre-install backup is shared with the managed statusLine. Once that is gone too, this is the last managed
+    // piece: consume the backup (byte-exact / EOL-preserving restore) instead of leaking it.
+    if (!isManagedStatusLineValue(settings["statusLine"])) {
+      writeJsonWithByteExactRestore(settingsFilePath, settings, opts.stateDir, "settings");
+      return { changed: true };
+    }
   }
   writeHooksJson(settingsFilePath, settings);
   return { changed: true };
@@ -669,6 +777,8 @@ export function installAgyFixpackStatusLine(opts: {
   home?: string;
   stateDir?: string;
   stackWithDefault?: boolean;
+  platform?: NodeJS.Platform;
+  windowsShortPath?: (absPath: string) => string | null;
 } = {}): { status: StatusLineInstallStatus; hadPrevious: boolean; previousValue?: unknown } {
   const home = opts.home ?? homedir();
   const settingsFilePath = agySettingsFilePath(home);
@@ -679,6 +789,9 @@ export function installAgyFixpackStatusLine(opts: {
   }
   const stateDir = opts.stateDir ?? getAgyFixpackState().stateDir;
   const settings = readHooksJsonStrict(settingsFilePath);
+  const quoteOpts: ShellQuoteOptions = { platform: opts.platform, windowsShortPath: opts.windowsShortPath };
+  // 8.3 short names only exist for existing directories.
+  ensureDirForShortPath(stateDir, opts.platform ?? process.platform);
 
   const existing = settings["statusLine"];
   const hadPrevious = existing !== undefined && !isManagedStatusLineValue(existing);
@@ -690,7 +803,7 @@ export function installAgyFixpackStatusLine(opts: {
 
   const statusLineValue = {
     type: "command",
-    command: `node ${quoteShellArg(script)} --state-dir ${quoteShellArg(stateDir)}`,
+    command: buildNodeHookCommand("statusline", script, ["--state-dir", { path: stateDir }], stateDir, quoteOpts),
     padding: 0,
     enabled: true,
     stack_with_default: stackWithDefault,

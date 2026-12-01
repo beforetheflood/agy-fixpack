@@ -2,6 +2,7 @@
 // Supports Windows Terminal, PowerShell, macOS Terminal, and Linux xterm with CJK-safe box alignment.
 
 import { stdin as defaultInput, stdout as defaultOutput } from "node:process";
+import { join } from "node:path";
 import {
   clampContextCap,
   CONTEXT_CAP_MAX_TOKENS,
@@ -901,7 +902,13 @@ export function fieldsForTab(tab: TuiTabId): TuiFieldDef[] {
   return TUI_FIELDS.filter((f) => f.tab === tab);
 }
 
-export function createTuiState(lang: CliLang, ctx: TuiContext): TuiState {
+export function createTuiState(lang: CliLang, ctxIn: TuiContext): TuiState {
+  // A custom --home brings its own state dir (same derivation as the installer); otherwise the TUI would read and
+  // save the real home's config while installing hooks into the custom home.
+  const ctx: TuiContext = {
+    ...ctxIn,
+    stateDir: ctxIn.stateDir ?? (ctxIn.home ? join(ctxIn.home, ".local", "state", "agy-fixpack") : undefined),
+  };
   const store = getAgyFixpackState(ctx.stateDir);
   const config = structuredClone(store.getConfig());
   const selections = structuredClone(getEffectiveSelections(ctx.stateDir));

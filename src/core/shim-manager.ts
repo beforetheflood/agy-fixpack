@@ -174,31 +174,87 @@ function quotePowerShellSingle(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-function buildWindowsShimContent(bunBin: string, entryScript: string, realAgy: string | null = null): string {
-  const safeBun = bunBin.replace(/[\r\n"]/g, "");
-  const safeEntry = entryScript.replace(/[\r\n"]/g, "");
-  const safeReal = realAgy ? realAgy.replace(/[\r\n"%]/g, "") : "";
+/**
+ * cmd.exe decodes a batch file with the console's OEM code page (e.g. CP936), so non-ASCII bytes written as UTF-8
+ * turn into garbage. Paths under the user profile are therefore written through %LOCALAPPDATA% / %APPDATA% /
+ * %USERPROFILE% (which cmd.exe expands in UTF-16), and a literal `%` is doubled because batch files treat it as a
+ * variable sigil.
+ */
+function batchPathLiteral(rawPath: string, env: Record<string, string | undefined>): string {
+  const clean = rawPath.replace(/[\r\n"]/g, "");
+  const lower = clean.toLowerCase();
+  const vars = ["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
+    .map((name) => ({ name, value: (env[name] ?? "").replace(/[\\/]+$/, "") }))
+    .filter((v) => v.value.length > 0 && !/[%"\r\n]/.test(v.value))
+    .sort((a, b) => b.value.length - a.value.length);
+  for (const v of vars) {
+    const prefix = v.value.toLowerCase();
+    if (lower === prefix || lower.startsWith(`${prefix}\\`) || lower.startsWith(`${prefix}/`)) {
+      return `%${v.name}%${clean.slice(v.value.length).replace(/%/g, "%%")}`;
+    }
+  }
+  return clean.replace(/%/g, "%%");
+}
+
+/**
+ * agy.cmd uses labels and gotos instead of parenthesised blocks: %ERRORLEVEL% inside `( ... )` is expanded before
+ * the block runs (the bypass branch always exited 0), and a `)` among the forwarded arguments closed the block early.
+ */
+export function buildWindowsShimContent(
+  bunBin: string,
+  entryScript: string,
+  realAgy: string | null = null,
+  env: Record<string, string | undefined> = {},
+): string {
+  const safeBun = batchPathLiteral(bunBin, env);
+  const safeEntry = batchPathLiteral(entryScript, env);
+  const safeReal = realAgy ? batchPathLiteral(realAgy, env) : "";
+  const body = [
+    // AGY_FIXPACK_BYPASS=1 runs the real agy directly, with no wrapper process in between.
+    ...(safeReal
+      ? [
+          'if not "%AGY_FIXPACK_BYPASS%"=="1" goto agyfx_wrapper',
+          `if not exist "${safeReal}" goto agyfx_wrapper`,
+          `"${safeReal}" %*`,
+          "goto agyfx_end",
+        ]
+      : []),
+    ":agyfx_wrapper",
+    `if not exist "${safeBun}" goto agyfx_path_bun`,
+    `"${safeBun}" run "${safeEntry}" agy %*`,
+    "goto agyfx_end",
+    ":agyfx_path_bun",
+    `bun run "${safeEntry}" agy %*`,
+    ":agyfx_end",
+  ];
+  // A path that is still non-ASCII (e.g. a checkout outside the profile in a non-ASCII folder) is only read correctly
+  // after switching the batch parser to UTF-8; the caller's code page is restored before exiting.
+  const needsUtf8 = body.some((line) => /[^\x00-\x7f]/.test(line));
   return [
     "@echo off",
-    `REM ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+    `REM ${AGY_FIXPACK_SHIM_MARKER} - managed by agy-fixpack (Tier 2)`,
     "setlocal",
-    // AGY_FIXPACK_BYPASS=1 runs the real agy directly, with no wrapper process in between.
-    ...(safeReal ? [`if "%AGY_FIXPACK_BYPASS%"=="1" if exist "${safeReal}" (`, `  "${safeReal}" %*`, "  exit /b %ERRORLEVEL%", ")"] : []),
-    `if exist "${safeBun}" (`,
-    `  "${safeBun}" run "${safeEntry}" agy %*`,
-    ") else (",
-    `  bun run "${safeEntry}" agy %*`,
-    ")",
-    "exit /b %ERRORLEVEL%",
+    ...(needsUtf8
+      ? [
+          'set "AGYFX_PREV_CP="',
+          "for /f \"tokens=*\" %%a in ('chcp') do for %%b in (%%a) do set \"AGYFX_PREV_CP=%%b\"",
+          "chcp 65001 >nul",
+        ]
+      : []),
+    ...body,
+    // ERRORLEVEL is read outside any block, before the code page is restored.
+    'set "AGYFX_RC=%ERRORLEVEL%"',
+    ...(needsUtf8 ? ['if defined AGYFX_PREV_CP chcp %AGYFX_PREV_CP:.=% >nul 2>&1'] : []),
+    "exit /b %AGYFX_RC%",
     "",
   ].join("\r\n");
 }
 
-function buildWindowsPs1ShimContent(bunBin: string, entryScript: string, realAgy: string | null = null): string {
+export function buildWindowsPs1ShimContent(bunBin: string, entryScript: string, realAgy: string | null = null): string {
   const safeBun = quotePowerShellSingle(bunBin.replace(/[\r\n]/g, ""));
   const safeEntry = quotePowerShellSingle(entryScript.replace(/[\r\n]/g, ""));
-  return [
-    `# ${AGY_FIXPACK_SHIM_MARKER} — managed by agy-fixpack (Tier 2)`,
+  const lines = [
+    `# ${AGY_FIXPACK_SHIM_MARKER} - managed by agy-fixpack (Tier 2)`,
     ...(realAgy
       ? [
           `$real = ${quotePowerShellSingle(realAgy.replace(/[\r\n]/g, ""))}`,
@@ -207,14 +263,18 @@ function buildWindowsPs1ShimContent(bunBin: string, entryScript: string, realAgy
       : []),
     `$bun = ${safeBun}`,
     `$entry = ${safeEntry}`,
-    "if (Test-Path -LiteralPath $bun) {",
-    "  & $bun run $entry agy @args",
-    "} else {",
-    "  & bun run $entry agy @args",
+    "if (-not (Test-Path -LiteralPath $bun)) {",
+    // A missing bun must not fall through to `exit $LASTEXITCODE`, which is 0 when nothing ran.
+    "  $found = Get-Command bun -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1",
+    "  if (-not $found) { [Console]::Error.WriteLine('agy-fixpack: bun was not found on PATH'); exit 127 }",
+    "  $bun = $found.Source",
     "}",
+    "& $bun run $entry agy @args",
     "exit $LASTEXITCODE",
     "",
-  ].join("\r\n");
+  ];
+  // Windows PowerShell 5.1 reads a BOM-less script with the ANSI code page; the BOM keeps non-ASCII paths intact.
+  return `\uFEFF${lines.join("\r\n")}`;
 }
 
 function writeFileAtomicShim(targetPath: string, content: string, mode: number, chmodExec: boolean): void {
@@ -272,18 +332,75 @@ export function getAgyShimStatus(opts: ShimOptions = {}): AgyShimStatus {
 
 // ---------------------------------------------------------------------------------------------
 // Windows user PATH management. The shim only works when it precedes the real agy on PATH, and a printed
-// hint is not enough in practice. We edit HKCU\Environment\Path with reg.exe (preserving REG_EXPAND_SZ so
-// %USERPROFILE%-style entries keep expanding), then broadcast WM_SETTINGCHANGE so new terminals see it.
+// hint is not enough in practice. We edit HKCU\Environment\Path through .NET's registry API in Windows PowerShell:
+// the value is read unexpanded (REG_EXPAND_SZ entries such as %USERPROFILE%\bin survive), crosses the process
+// boundary as UTF-8 base64 (reg.exe prints in the OEM code page and mangles non-ASCII entries), and the new value
+// is handed over through an environment variable (UTF-16, no command-line quoting). Then WM_SETTINGCHANGE is
+// broadcast so new terminals see it. Any read failure aborts the edit: the user PATH is only rewritten when its
+// current value is known exactly.
 // ---------------------------------------------------------------------------------------------
 
 export interface WindowsRegistryRunner {
+  /** Returns null ONLY when the Path value definitely does not exist; throws when it cannot be read. */
   readUserPath(): { value: string; type: "REG_SZ" | "REG_EXPAND_SZ" } | null;
   writeUserPath(value: string, type: "REG_SZ" | "REG_EXPAND_SZ"): void;
   broadcast(): void;
 }
 
 function normWinPathEntry(p: string): string {
-  return p.trim().replace(/[\\/]+$/, "").toLowerCase();
+  return p.trim().replace(/^"+|"+$/g, "").trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
+/** True when the user PATH already has the wanted shape, so nothing must be written back. */
+function windowsUserPathAlreadySynced(prev: string, shimDir: string, mode: "add" | "remove"): boolean {
+  const target = normWinPathEntry(shimDir);
+  const entries = prev.split(";").filter((e) => e.trim().length > 0).map(normWinPathEntry);
+  if (mode === "remove") return !entries.includes(target);
+  return entries[0] === target && entries.indexOf(target, 1) < 0;
+}
+
+export type PowerShellRunner = (script: string, env?: Record<string, string>) => string;
+
+function runWindowsPowerShell(script: string, env?: Record<string, string>): string {
+  // The scripts contain no double quotes, so Windows PowerShell 5.1's command-line re-parsing cannot alter them.
+  return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 20_000,
+    env: env ? { ...process.env, ...env } : process.env,
+  });
+}
+
+const READ_USER_PATH_PS = [
+  "$ErrorActionPreference='Stop'",
+  "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$false)",
+  "if ($null -eq $k) { 'AGYFX-ABSENT'; exit 0 }",
+  "if (-not ($k.GetValueNames() -contains 'Path')) { 'AGYFX-ABSENT'; exit 0 }",
+  "$kind=$k.GetValueKind('Path').ToString()",
+  "$v=[string]$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+  "'AGYFX-OK ' + $kind + ' ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($v))",
+].join("; ");
+
+function writeUserPathScript(kind: "String" | "ExpandString"): string {
+  return [
+    "$ErrorActionPreference='Stop'",
+    "$v=$env:AGYFX_NEW_USER_PATH",
+    "if ($null -eq $v) { throw 'missing value' }",
+    "$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+    `$k.SetValue('Path',$v,[Microsoft.Win32.RegistryValueKind]::${kind})`,
+    "$k.Close()",
+    "'AGYFX-WRITTEN'",
+  ].join("; ");
+}
+
+/** Parses the read script's output; throws on anything that is not a definite answer. */
+export function parseUserPathReadOutput(out: string): { value: string; type: "REG_SZ" | "REG_EXPAND_SZ" } | null {
+  const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 1 && lines[0] === "AGYFX-ABSENT") return null;
+  const m = lines.length === 1 ? /^AGYFX-OK (String|ExpandString)(?: ([A-Za-z0-9+/=]*))?$/.exec(lines[0]!) : null;
+  if (!m) throw new Error(`Unexpected HKCU\\Environment\\Path read result: ${out.slice(0, 200)}`);
+  return { value: Buffer.from(m[2] ?? "", "base64").toString("utf8"), type: m[1] === "ExpandString" ? "REG_EXPAND_SZ" : "REG_SZ" };
 }
 
 /** Pure helper: returns the new user PATH with `shimDir` first (add) or removed (remove). */
@@ -293,33 +410,29 @@ export function computeWindowsUserPath(prev: string, shimDir: string, mode: "add
   return (mode === "add" ? [shimDir, ...entries] : entries).join(";");
 }
 
-export function defaultWindowsRegistryRunner(): WindowsRegistryRunner {
+export function defaultWindowsRegistryRunner(ps: PowerShellRunner = runWindowsPowerShell): WindowsRegistryRunner {
   return {
     readUserPath() {
-      try {
-        const out = execFileSync("reg", ["query", "HKCU\\Environment", "/v", "Path"], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-        const m = /^\s*Path\s+(REG_EXPAND_SZ|REG_SZ)\s+(.*)$/im.exec(out);
-        return m ? { value: m[2]!.trim(), type: m[1] as "REG_SZ" | "REG_EXPAND_SZ" } : { value: "", type: "REG_EXPAND_SZ" };
-      } catch {
-        return { value: "", type: "REG_EXPAND_SZ" };
-      }
+      return parseUserPathReadOutput(ps(READ_USER_PATH_PS));
     },
     writeUserPath(value, type) {
-      execFileSync("reg", ["add", "HKCU\\Environment", "/v", "Path", "/t", type, "/d", value, "/f"], { windowsHide: true, stdio: "ignore" });
+      const out = ps(writeUserPathScript(type === "REG_SZ" ? "String" : "ExpandString"), { AGYFX_NEW_USER_PATH: value });
+      if (!out.includes("AGYFX-WRITTEN")) throw new Error("Writing HKCU\\Environment\\Path did not complete.");
     },
     broadcast() {
       try {
         // Setting any user variable through .NET broadcasts WM_SETTINGCHANGE; the dummy variable is removed again.
-        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[Environment]::SetEnvironmentVariable('AGY_FIXPACK_PATH_SYNC','1','User'); [Environment]::SetEnvironmentVariable('AGY_FIXPACK_PATH_SYNC',$null,'User')"], { windowsHide: true, stdio: "ignore", timeout: 15_000 });
+        ps("[Environment]::SetEnvironmentVariable('AGY_FIXPACK_PATH_SYNC','1','User'); [Environment]::SetEnvironmentVariable('AGY_FIXPACK_PATH_SYNC',$null,'User')");
       } catch {}
     },
   };
 }
 
 export function syncWindowsUserPath(shimDir: string, mode: "add" | "remove", runner: WindowsRegistryRunner = defaultWindowsRegistryRunner()): { changed: boolean; value: string } {
+  // A throwing read propagates to the caller: a PATH whose current value is unknown is never rewritten.
   const cur = runner.readUserPath() ?? { value: "", type: "REG_EXPAND_SZ" as const };
+  if (windowsUserPathAlreadySynced(cur.value, shimDir, mode)) return { changed: false, value: cur.value };
   const next = computeWindowsUserPath(cur.value, shimDir, mode);
-  if (next === cur.value) return { changed: false, value: next };
   runner.writeUserPath(next, cur.type);
   runner.broadcast();
   return { changed: true, value: next };
@@ -343,7 +456,7 @@ export function installAgyShim(opts: ShimOptions = {}): AgyShimStatus {
   mkdirSync(shimDir, { recursive: true });
   const realAgy = resolveRealAgyBinary({ shimDir, home, env, platform });
   if (platform === "win32") {
-    writeFileAtomicShim(shimPath, buildWindowsShimContent(bunBin, entryScript, realAgy), 0o644, false);
+    writeFileAtomicShim(shimPath, buildWindowsShimContent(bunBin, entryScript, realAgy, env), 0o644, false);
     writeFileAtomicShim(join(shimDir, "agy.ps1"), buildWindowsPs1ShimContent(bunBin, entryScript, realAgy), 0o644, false);
     if (opts.manageWindowsPath !== false && (opts.windowsRegistry || env["AGY_FIXPACK_NO_PATH_EDIT"] !== "1")) {
       try {

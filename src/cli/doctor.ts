@@ -2,10 +2,10 @@
 // Diagnostic CLI for agy-fixpack:
 //   agy-fixpack doctor [--home <dir>] [--cwd <dir>] [--state-dir <dir>] [--lang zh|en] [--json]
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -202,6 +202,22 @@ function resolveWhich(cmd: string): string | null {
 
 const TOOLCHAIN_LIST = ["bun", "node", "agy", "hc", "rg", "git"] as const;
 
+/**
+ * Windows cannot start a .cmd/.bat without cmd.exe, and Node >= 18.20.2 / 20.12.2 rejects such an execFile with
+ * EINVAL (the `agy` found on PATH is often our own agy.cmd shim). The script is run through `cmd.exe /d /s /c`;
+ * the path cannot contain a double quote, so quoting it is enough.
+ */
+export function versionProbeCommand(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(path)) {
+    return { file: env["ComSpec"] || "cmd.exe", args: ["/d", "/s", "/c", `""${path}" --version"`], windowsVerbatimArguments: true };
+  }
+  return { file: path, args: ["--version"], windowsVerbatimArguments: false };
+}
+
 export function checkToolchain(): ToolchainEntry[] {
   return TOOLCHAIN_LIST.map((name) => {
     const path = resolveWhich(name);
@@ -210,13 +226,16 @@ export function checkToolchain(): ToolchainEntry[] {
     }
     let version: string | null = null;
     try {
-      const out = execFileSync(path, ["--version"], {
+      const probe = versionProbeCommand(path);
+      const res = spawnSync(probe.file, probe.args, {
         encoding: "utf8",
         timeout: 1500,
         windowsHide: true,
+        windowsVerbatimArguments: probe.windowsVerbatimArguments,
         stdio: ["ignore", "pipe", "pipe"],
-      }).trim();
-      version = out.split(/\r?\n/)[0]?.trim() || null;
+      });
+      if (res.error || res.status !== 0) throw res.error ?? new Error(`exit ${res.status}`);
+      version = (res.stdout ?? "").trim().split(/\r?\n/)[0]?.trim() || null;
     } catch {
       version = null;
     }
@@ -233,10 +252,12 @@ export async function checkToolchainAsync(): Promise<ToolchainEntry[]> {
       }
       let version: string | null = null;
       try {
-        const { stdout } = await execFileAsync(path, ["--version"], {
+        const probe = versionProbeCommand(path);
+        const { stdout } = await execFileAsync(probe.file, probe.args, {
           encoding: "utf8",
           timeout: 1500,
           windowsHide: true,
+          windowsVerbatimArguments: probe.windowsVerbatimArguments,
         });
         version = stdout.trim().split(/\r?\n/)[0]?.trim() || null;
       } catch {
@@ -508,7 +529,7 @@ export function checkVolatileHookTaint(home: string, projectDir: string): Doctor
 
   let parsed: Record<string, unknown>;
   try {
-    const raw = JSON.parse(readFileSync(hooksFile, "utf8")) as unknown;
+    const raw = JSON.parse(readFileSync(hooksFile, "utf8").replace(/^\uFEFF/, "")) as unknown;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return { parseError: `${hooksFile}: top-level value is not a JSON object.`, findings: [] };
     }
@@ -724,23 +745,26 @@ export function computeCacheSurvivalHistogram(home: string): CacheSurvivalHistog
   };
 }
 
-function checkShimPrecedesRealAgy(
+export function checkShimPrecedesRealAgy(
   shimDir: string,
   realAgyPath: string | null,
   env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const pathVal = env["PATH"] ?? env["Path"] ?? "";
-  const sep = process.platform === "win32" ? ";" : ":";
-  const entries = pathVal.split(sep).map((p) => p.trim()).filter(Boolean);
+  const pathKey = platform === "win32" ? Object.keys(env).find((k) => k.toLowerCase() === "path") : undefined;
+  const pathVal = (pathKey ? env[pathKey] : undefined) ?? env["PATH"] ?? env["Path"] ?? "";
+  const sep = platform === "win32" ? ";" : ":";
+  // Windows PATH entries may be wrapped in double quotes ("C:\My Tools"); the quotes are not part of the directory.
+  const entries = pathVal.split(sep).map((p) => p.trim().replace(/^"+|"+$/g, "").trim()).filter(Boolean);
   const norm = (p: string): string => {
-    const r = resolve(p);
-    return process.platform === "win32" ? r.toLowerCase() : r;
+    const r = (platform === "win32" ? win32.resolve(p) : resolve(p)).replace(/(?<=[^\\/:])[\\/]+$/, "");
+    return platform === "win32" ? r.toLowerCase() : r;
   };
   const shimNorm = norm(shimDir);
   const shimIdx = entries.findIndex((e) => norm(e) === shimNorm);
   if (shimIdx < 0) return false;
   if (!realAgyPath) return true;
-  const realNorm = norm(dirname(realAgyPath));
+  const realNorm = norm(platform === "win32" ? win32.dirname(realAgyPath) : dirname(realAgyPath));
   const realIdx = entries.findIndex((e) => norm(e) === realNorm);
   return realIdx < 0 || shimIdx < realIdx;
 }
@@ -748,7 +772,8 @@ function checkShimPrecedesRealAgy(
 function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]): DoctorReport {
   const home = options.home ?? homedir();
   const projectDir = options.projectDir ?? process.cwd();
-  const stateDir = options.stateDir ?? getAgyFixpackState().stateDir;
+  // A custom --home brings its own state dir (same derivation as the installer), never the real home's.
+  const stateDir = options.stateDir ?? (options.home ? join(options.home, ".local", "state", "agy-fixpack") : getAgyFixpackState().stateDir);
   const env = options.env ?? process.env;
 
   const hooks = getHookInstallStatus(home);

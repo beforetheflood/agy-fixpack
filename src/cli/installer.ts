@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   CONTEXT_CAP_MAX_TOKENS,
   CONTEXT_CAP_MIN_TOKENS,
@@ -310,12 +310,58 @@ function resolveEffectiveStateDir(opts: {
   return { home, store, stateDir };
 }
 
+/**
+ * The Windows user PATH (HKCU) belongs to the real account: an install into a custom --home (isolated test runs)
+ * must never edit it.
+ */
+export function shouldManageWindowsUserPath(home: string, realHome: string = homedir(), platform: NodeJS.Platform = process.platform): boolean {
+  const norm = (p: string) => {
+    const r = resolve(p).replace(/[\\/]+$/, "");
+    return platform === "win32" ? r.toLowerCase() : r;
+  };
+  return norm(home) === norm(realHome);
+}
+
 function preflightJsonObjectFile(filePath: string): string | null {
   try {
     readJsonObjectFile(filePath);
     return null;
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
+  }
+}
+
+/** Mirrors the checks syncOutputFilterPermission performs on settings.json. */
+function preflightSettingsPermissionsShape(filePath: string): string | null {
+  try {
+    const settings = readJsonObjectFile(filePath);
+    const perms = settings["permissions"];
+    if (perms === undefined) return null;
+    if (typeof perms !== "object" || perms === null || Array.isArray(perms)) {
+      return `Refusing to modify ${filePath}: "permissions" must be a JSON object.`;
+    }
+    const allow = (perms as Record<string, unknown>)["allow"];
+    if (allow !== undefined && !Array.isArray(allow)) {
+      return `Refusing to modify ${filePath}: "permissions.allow" must be an array.`;
+    }
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+/** A managed fence without its end marker in AGENTS.md would make the rules step throw mid-install. */
+function preflightFencedRulesTarget(selections: ModuleSelections, home: string, projectDir?: string): string | null {
+  if (selections.moduleC.target !== "fenced-agents-md") return null;
+  const body = renderManagedRulesContent(selections.moduleC);
+  if (!body.trim()) return null;
+  const filePath = resolveRulesPath("fenced-agents-md", home, projectDir);
+  if (!existsSync(filePath)) return null;
+  try {
+    upsertFencedBlock(readFileSync(filePath, "utf8"), body);
+    return null;
+  } catch (err) {
+    return `${filePath}: ${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
@@ -341,6 +387,14 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
   ].filter((e): e is string => e !== null);
   if (preflightErrors.length > 0) {
     return { ok: false, errors: preflightErrors, manifest: null, externalHints: [] };
+  }
+  // Shape checks that later steps would only hit after hooks.json was already rewritten.
+  const shapeErrors = [
+    preflightSettingsPermissionsShape(agySettingsFilePath(home)),
+    preflightFencedRulesTarget(normalizeModuleSelections(opts.selections), home, opts.projectDir),
+  ].filter((e): e is string => e !== null);
+  if (shapeErrors.length > 0) {
+    return { ok: false, errors: shapeErrors, manifest: null, externalHints: [] };
   }
 
   try {
@@ -469,10 +523,10 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     // 5. Sync optional Tier-2 agy PATH shim
     let shimDir: string | null = prev?.shimDir ?? null;
     if (normalizedSelections.agyShim === true) {
-      const shimRes = installAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined });
+      const shimRes = installAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined, manageWindowsPath: shouldManageWindowsUserPath(home) });
       shimDir = shimRes.shimDir;
     } else if (prev?.selections?.agyShim || getAgyShimStatus({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined }).installed) {
-      uninstallAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined });
+      uninstallAgyShim({ home, shimDir: opts.shimDir ?? prev?.shimDir ?? undefined, manageWindowsPath: shouldManageWindowsUserPath(home) });
       shimDir = null;
     }
 
@@ -780,6 +834,7 @@ export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
     const shimRes = uninstallAgyShim({
       home,
       shimDir: opts.shimDir ?? manifest?.shimDir ?? undefined,
+      manageWindowsPath: shouldManageWindowsUserPath(home),
     });
 
     // Files that only exist because we created them are removed when nothing but `{}` is left.
