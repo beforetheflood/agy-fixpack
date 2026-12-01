@@ -63,6 +63,8 @@ The common workaround is shipping an MCP server with a custom "filtered exec" to
 - **Signal-first compression**: The lightweight local filter strips ANSI escape codes and carriage-return progress spam, prioritizes error lines and stack traces along with head/tail context, and keeps inline output comfortably under `agy`'s spill threshold so the model sees the real failure immediately.
 - **Preserves command semantics & trust boundaries**: Commands that need exact output (like `git diff`), interactive shells, and already-redirected pipelines are left untouched. On Windows PowerShell, exit codes are explicitly propagated so a failing test never looks like exit `0`. And both the permission gate and judge verify the wrapper via `realpath` against `agy-fixpack`'s own managed script path, so a spoofed `./cli-filter.mjs` in an untrusted repo can never trick the gate into unwrapping an unsafe command.
 
+- **Plain text, sandbox-aware, gate-aligned (2026-12)**: The wrapper keeps the original command readable (`--cmd '<command>'`; on Windows via an environment variable) because agy's own cloud safety monitor flagged an earlier base64 payload as obfuscation. agy runs hook-rewritten commands outside its terminal sandbox, so setup manages one `permissions.allow` rule for the wrapper — and only commands the permission gate already classifies as L1-safe are ever wrapped, so the rule never lets a grey-zone command skip agy's review. Wrapped commands run in the user's own shell (bash/zsh, PowerShell 7 when present).
+
 ---
 
 ## 4. L0–L3 Permission Gate: Why Whitelist-First with Progressive Escalation?
@@ -106,6 +108,8 @@ So keepalive is built as a **self-verifying closed loop**:
   - **First miss**: tighten once to `120s` and test again;
   - **Second miss at `120s`**: abort keepalive immediately until you send a real next turn — never burn quota on a cold prefix.
 
+- **Scope & Idle-to-Compact (2026-12)**: Keepalive only targets model families whose cache economics were measured (Gemini 4, Claude); for other models the status line says `KA n/a(model)` instead of pretending to warm. Optionally (`compactOnMaxPings`), once the last allowed ping is spent and you are still away one more interval, the daemon compacts once so a later return does not re-prefill the whole context.
+
 ---
 
 ## 6. Responsive StatusLine: Useful at a Glance Without Visual Noise
@@ -118,6 +122,8 @@ So keepalive is built as a **self-verifying closed loop**:
   - Three responsive breakpoints: full 2-line HUD (`>= 110` cols), compact 2-line (`80–109` cols), and single-line (`< 80` cols or `compact` preset).
   - Instead of washing out the second line in dim gray, each metric carries clear semantic color (traffic-light context bar, cache hit %, active vs. secondary quota pools, traffic-light remaining %, and Tier-2 state) while muting only the `·` separators. Even when a terminal narrows and triggers truncation, ANSI styling is preserved and reset cleanly — and `NO_COLOR` strips all escapes cleanly.
 - **Cross-platform polish**: On Windows, `agy` runs `statusLine` through `cmd.exe /c`, where nested quotes easily break. The installer emits unquoted simple paths and falls back to Windows 8.3 short paths when spaces are present.
+
+- **Truthful Tier-2 badge (2026-12)**: The badge is driven by a daemon heartbeat and the daemon's own per-pane state (`Tier2: offline`, `not managing this pane`, `Gen #N · KA …`), never inferred from configuration alone.
 
 ---
 

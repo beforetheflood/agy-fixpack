@@ -41,7 +41,7 @@ describe("cloud safety monitor: incremental byte-offset cli-*.log scan, glog spl
       const tsLog = join(logDir, "cli-20261128_190000.log");
       const dupCliLog = join(rootLogDir, "cli.log");
 
-      // Real agy 1.5.20 log shape (from a live cli-*.log): ~7 lines per evaluation + SKIPPED lines (N2).
+      // Real agy 1.5.20 log shape (from a live cli-*.log): ~7 lines per evaluation + SKIPPED lines.
       const evalBlock = (t: string, monitor: string, triggered: boolean, reason = "") => [
         `I1128 ${t}.000001 2000 llm_monitor.go:349] LLM Monitor ${monitor}: Starting evaluation`,
         `I1128 ${t}.000002 2000 llm_monitor.go:636] LLM Monitor ${monitor}: Trajectory formatted, length: 1004`,

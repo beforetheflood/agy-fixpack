@@ -60,7 +60,7 @@ describe("state: 100k-450k contextCap clamping, adaptive precomputeLead & status
   }, 15_000);
 });
 
-describe("shim-manager: Windows user PATH prepend/remove (#3)", () => {
+describe("shim-manager: Windows user PATH prepend/remove", () => {
   it("prepends the shim dir once, preserves other entries and the value type, and removes only our entry", async () => {
     const { computeWindowsUserPath, syncWindowsUserPath } = await import("../src/core/shim-manager.ts");
     expect(computeWindowsUserPath("C:\\a;%USERPROFILE%\\bin", "C:\\Users\\u\\.local\\bin\\agy-fixpack-shim", "add")).toBe("C:\\Users\\u\\.local\\bin\\agy-fixpack-shim;C:\\a;%USERPROFILE%\\bin");
@@ -254,7 +254,7 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
             return { exitCode: 0, stdout: JSON.stringify({ address: "t42" }), stderr: "" };
           }
           if (cmd[1] === "get") {
-            // agy exited with code 2 inside herdr (SH-05): the wrapper must return it, then remove the terminal
+            // agy exited with code 2 inside herdr: the wrapper must return it, then remove the terminal
             return { exitCode: 0, stdout: JSON.stringify({ address: "t42", state: "finished", exit_code: 2 }), stderr: "" };
           }
           return { exitCode: 0, stdout: "", stderr: "" };
@@ -389,7 +389,7 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
       // Verify headless env vars injected properly
       expect(calls[0]?.env["AGY_FIXPACK_BYPASS"]).toBe("1");
       expect(calls[0]?.env["AGY_FIXPACK_HEADLESS_CAP"]).toBe("200000");
-      expect(calls[0]?.env["AGY_FIXPACK_HEADLESS_WARN"]).toBeUndefined(); // soft "Wrap up" warning removed (F2)
+      expect(calls[0]?.env["AGY_FIXPACK_HEADLESS_WARN"]).toBeUndefined(); // soft "Wrap up" warning removed
 
       // Gen #2 received compact handoff prompt without --conversation
       expect(calls[1]?.cmd).not.toContain("--conversation");
@@ -426,7 +426,7 @@ describe("agy-wrapper: 4 deterministic Tier-2 routing paths & headless compactio
     }
   }, 15_000);
 
-  it("Path 4 relays with the in-session summary when the model writes it and ends its turn (F2)", async () => {
+  it("Path 4 relays with the in-session summary when the model writes it and ends its turn", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-fp-wrap-insession-"));
     try {
       const stateDir = join(dir, "state");

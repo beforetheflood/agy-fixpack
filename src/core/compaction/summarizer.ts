@@ -90,7 +90,7 @@ async function summarizeViaAgyCli(
     ...process.env,
     AGY_FIXPACK_INTERNAL_SUMMARIZER: "1",
     AGY_NEXT_INTERNAL_SUMMARIZER: "1",
-    // Never route through agy-shim / Tier-2 wrapper (N4).
+    // Never route through agy-shim / Tier-2 wrapper.
     AGY_FIXPACK_BYPASS: "1",
   };
   delete childEnv["HERDR_PANE_ID"];

@@ -195,7 +195,7 @@ export async function decidePreToolUse(payload, opts = {}) {
     return { decision: fallback, reason: `L2 judge error (${err?.message || err}); L3 fallback -> ${fallback}`, layer: "L3" };
   }
   if (judged?.decision === "allow" || judged?.decision === "auto_approve") {
-    // Record the user words the approval rests on, so the decision log is auditable (AA-05).
+    // Record the user words the approval rests on, so the decision log is auditable.
     const said = typeof payload?.lastUserInput === "string" ? payload.lastUserInput.replace(/\s+/g, " ").trim().slice(0, 160) : "";
     return { decision: "auto_approve", reason: said ? `${judged.reason} (user said: "${said}")` : judged.reason, layer: "L2" };
   }

@@ -346,7 +346,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
   try {
     const prev = readInstalledManifest(stateDir);
     // Remember which agy files did not exist before our FIRST install so uninstall can remove them again
-    // instead of leaving an empty `{}` behind (UN-01 byte-level restore).
+    // instead of leaving an empty `{}` behind.
     const createdFiles = prev
       ? ((prev as ExtendedManifest).createdFiles ?? [])
       : [agyHooksFilePath(home), agySettingsFilePath(home)].filter((f) => !existsSync(f));
@@ -463,7 +463,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
     }
 
     // 4b. Sandbox permission for the output-filter wrapper (see agy-binding.ts for the real-agy rationale). Runs after
-    // the statusLine step so settings.json key order stays stable across feature uninstall/install (IN-03).
+    // the statusLine step so settings.json key order stays stable across feature uninstall/install.
     syncOutputFilterPermission({ home, stateDir, enabled: normalizedSelections.moduleB === "builtin-output-cap" });
 
     // 5. Sync optional Tier-2 agy PATH shim

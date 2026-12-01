@@ -24,7 +24,7 @@ jobs:
       - name: Check hook script syntax
         shell: bash
         run: |
-          for f in src/hooks/*.mjs; do
+          for f in src/hooks/*.mjs src/hooks/approve/*.mjs src/shared/*.mjs; do
             node --check "$f"
           done
       - run: bun run typecheck

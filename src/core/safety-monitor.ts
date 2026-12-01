@@ -11,7 +11,7 @@ const SAFETY_TAIL_BYTES = 64 * 1024;
 
 // Real agy logs print ~7 lines per monitor evaluation (Starting / Trajectory / Calling LLM / response / parsed /
 // Evaluation complete / FINISHED) plus `SKIPPED` lines for monitors that did not run. Count each evaluation exactly
-// once via its FINISHED line, and treat only `triggered=true` as a risk signal (N2).
+// once via its FINISHED line, and treat only `triggered=true` as a risk signal.
 const MONITOR_FINISHED_RE = /\bMonitor\s+(sir_flash_lite|severe_internal_risks_agy)\s+FINISHED:\s*triggered=(true|false)(?:,\s*reason="([^"]*)")?/i;
 const SIR_COUNT_HINT_RE = /\bsir_flash_lite\b[^\n]{0,120}?(?:count|calls|requests|used)\s*[:=]\s*(\d+)/i;
 const GLOG_SPLIT_RE = /(?=[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s)/;

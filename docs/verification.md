@@ -1,33 +1,32 @@
-# Cross-Platform & Harness Verification Report
+# Verification Status
 
-> **Historical (pre-2026-12).** Real-world use in 2026-11 showed that most results below came from mocked hooks and synthetic payloads and did not hold against the real `agy` CLI. The 2026-12 rework is being re-verified end-to-end against real `agy`; treat this page as background only until it is replaced.
+> The pre-2026-12 report that used to live here was based largely on mocked hooks and synthetic payloads and did not hold up in real use. It has been replaced by the real-environment results below.
 
-This report summarizes the verified test suites, cross-OS checks, live `agy` hook checks, responsive `statusLine` HUD checks, and Tier 2 headless/interactive runtime verification for `agy-fixpack`. All tests ran in isolated temporary directories without modifying user configuration files (`~/.gemini/config/` or `~/.gemini/antigravity-cli/settings.json`).
+## 2026-12 rework — real-environment acceptance (Linux)
 
----
+Method: independent verifiers (no access to the implementation) drove the real `agy` 1.5.20 CLI exactly like a user — TUI through tmux or an isolated herdr core, headless `agy -p`, real `setup` / `feature` / `doctor` / `uninstall` — in isolated `HOME` directories, collecting screen captures, transcripts, decision logs and file hashes as evidence. Three rounds were run; every failure was fixed and re-tested.
 
-## 1. Cross-Platform Verification Matrix (Windows 11 / Ubuntu 24.04 / macOS arm64)
+| Area | Result |
+|---|---|
+| Install / configure / uninstall (byte-level idempotency, created files removed again) | Pass |
+| Permission gate L0 / L1 / grey zone (native or L2) incl. symlink and glob escapes | Pass |
+| L2 judge (fallbacks, timeouts, cache, user-intent citation) | Pass; latency p50 ≈ 2.3 s, p95 ≈ 5.3 s on a local gateway (cache hits ≈ 20 ms) |
+| Stop guard (3-retry cap, stall release, logged reasons) | Pass |
+| doctor (health findings with fixes, `toolPermission=strict` warning) | Pass |
+| Status line (layouts, NO_COLOR, real Tier-2 state) | Pass |
+| agy-shim routing, exit codes, `AGY_FIXPACK_BYPASS` | Pass |
+| TUI compaction (precompute, `/clear` hand-off, 4-layer handoff, three generations, input during compaction) | Pass |
+| Headless `-p` relay (in-session summary + fallback, verbatim task, resume IDs, JSON output) | Pass |
+| Output filter (plain-text wrapper, failure lines + exit codes, no approval bypass) | Pass |
+| Keepalive incl. Idle-to-Compact | Pass for cadence, cache hit, suppression, max pings, Idle-to-Compact; the 120 s downgrade / cold abort paths were not reached naturally |
+| Cloud safety monitor (evaluation counting, no false CRITICAL) | Pass |
 
-| Verification Area | Windows 11 (`x64`) | Linux (`Ubuntu 24.04 x86_64`) | macOS (`Darwin arm64`) |
-| :--- | :--- | :--- | :--- |
-| **Toolchain** | `bun 1.4.5`, `node v26.13.0`, `rg 16.0.0`, `hc 0.1.22`, `agy 1.5.20` | `bun 1.4.5`, `node v24.22.3`, `rg 14.1.0`, `hc 0.1.17`, `agy 1.5.14` | `bun 1.4.5`, `node v26.4.0`, `rg 16.0.0`, `hc 0.1.17`, `agy 1.5.19` |
-| **Standalone Test Suite (`bun test`, 10 files)** | **70+ pass / 0 fail** (850+ assertions, `tsc --noEmit` exit `0`, 3-OS GitHub Actions CI green) | **3-OS GitHub Actions CI green** (`ubuntu-latest`) | **3-OS GitHub Actions CI green** (`macos-latest`) |
-| **Typecheck (`tsc --noEmit`)** | Exit `0` | Exit `0` | Exit `0` |
-| **Bilingual CLI (`--lang en` & `zh`)** | `--help` & `feature list` (10 features, Tier 1/2) verified | `--help` & `feature list` (10 features, Tier 1/2) verified | `--help` & `feature list` (10 features, Tier 1/2) verified |
-| **Isolated Full & Per-Feature Lifecycle** (`setup --preset unattended` → `contextCap=300000` OK / `500000` rejected → `statusline preset=compact` → `rules narrateProgress=false` → `install agy-shim` → `doctor --json` → `uninstall --yes`) | Exit `0`; `agy.cmd --version` returned `1.5.19`; `doctor` `6/6` tools, `0` taint; user `hooks.json`, `AGENTS.md`, `verbosity: "medium"` & prior `statusLine` restored; shim & `agy-fixpack-*` removed | Exit `0`; `+x` `agy --version` returned `1.5.14`; `doctor` `6/6` tools, `0` taint; user `hooks.json`, `AGENTS.md`, `verbosity: "medium"` & prior `statusLine` restored; shim & `agy-fixpack-*` removed | Exit `0`; `+x` `agy --version` returned `1.5.19`; `doctor` `6/6` tools, `0` taint; user `hooks.json`, `AGENTS.md`, `verbosity: "medium"` & prior `statusLine` restored; shim & `agy-fixpack-*` removed |
-| **Command Output Filter (`<= 7.9 KB`)** | PowerShell UTF-8: exit code `42` preserved, 500-line/CJK output trimmed to `7,874 B` | POSIX `/bin/sh`: exit code `42` preserved, CJK/ANSI output trimmed to `7,872 B` | BSD `/bin/sh`: exit code `42` preserved, CJK/ANSI output trimmed to `7,872 B` |
-| **Permission Gate & Symlink Escape Defense** | NTFS junction new-file escape → `ask`; self-protection → `deny`; `npm run deploy` → `ask`; internal summarizer → `allow` | Linux symlink new-file escape → `ask`; self-protection → `deny`; `npm run deploy` → `ask`; internal summarizer → `allow` | APFS symlink new-file escape → `ask`; self-protection → `deny`; `npm run deploy` → `ask`; internal summarizer → `allow` |
-| **Tier 2 Headless Daemon (`daemon --once --json`)** | Live isolated `hc` (`agy` + shell pane): exit `0`, `ok=true, total=2, agy=1, skippedNonAgy=1` | Live isolated `hc` (`agy` + shell pane): exit `0`, `ok=true, total=2, agy=1, skippedNonAgy=1` | Live isolated `hc` (`agy` + shell pane): exit `0`, `ok=true, total=2, agy=1, skippedNonAgy=1` |
-| **User Config Isolation** | Real `~/.gemini/config/` & `settings.json` untouched (`0` mutations) | Real `~/.gemini/config/` & `settings.json` untouched (`0` mutations) | Real `~/.gemini/config/` & `settings.json` untouched (`0` mutations) |
+Not yet verified on real machines: Windows (PowerShell 5.1 / 7, cmd, user PATH handling, output-filter allow rule with the Windows wrapper) and macOS. Their command parsing is covered by tests only.
 
----
+## Real `agy` behaviour this project relies on (verified)
 
-## 2. Live `agy` Hook, StatusLine, Shim & Security Verification
-
-- **Frontend-agnostic 2-Tier boundary**: Confirmed the standalone repository contains zero external frontend coupling and zero personal environment leaks.
-- **Live responsive `statusLine` (`agy 1.5.20` + `cmd.exe /c`)**: Captured real `agy 1.5.20` `statusLine` JSON in an isolated `hc` session and verified per-pool quota display (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`, active model pool prioritized), Windows `cmd.exe /c` + `powershell.exe` execution (including spaces in home path), 3 terminal width breakpoints, and monotonic `statusline-daily.json` updates without double-counting.
-- **Live `agy-fixpack agy` & `agy-shim` (`agy.cmd`) passthrough**: Verified `agy.cmd --version` (`1.5.20`), `--help`, and live headless `agy.cmd -p` execution against the real `agy` binary with zero recursion; verified clean Gen #2 `conversation-map.json` persistence and interactive `/clear` takeover confirmation before handoff injection.
-- **L0–L3 whitelist-escalation gate & live L2 LLM judge**: Verified L0 hard-denial of credentials, SSRF, destructive commands, and active global `~/.gemini/config/hooks.json` / `.git/{config,hooks}` (while repo `src/hooks/` escalates to L2/L3); verified `realpathSync` trust-boundary defense against spoofed workspace `./cli-filter.mjs`; verified L2 reasoning-blind & output-blind LLM judge with `<recent_tool_history>` and intent-scoped caching, plus L3 `ask` vs `deny` fallback.
-- **Live background daemon & byte-exact uninstall**: Verified config/runtime separation (`config.json` vs `state.json` — daemon `save()` never overwrites CLI config edits), persisted safety alerts (`state.json` + `alerts.jsonl` + `daemon.log` + `doctor` section `[6]`), live daemon PID termination on `uninstall`, preservation of post-install custom user `statusLine`, and byte-for-byte SHA-256 restore of pre-existing `hooks.json`, `settings.json`, and `AGENTS.md`.
-- **Bounded stop guard**: Verified immediate JSON-EOF stdin handling and 3-retry cap + git diff SHA-256 no-progress stall release in `stop-guard`.
-- **Incremental cloud safety log scanner**: Verified byte-offset tracking, duplicate log deduplication, interleaved log splitting, secret redaction (`Bearer`, `api_key`), `sir_flash_lite` 5-hour cliff alerting (`4,400/5h`), and `severe_internal_risks_agy` burst alerts.
+- PreToolUse `allow` is neutral (agy's own Agent Mode / tool permission decides); `auto_approve` approves; several hooks merge most-restrictive-wins (`deny` > `ask` > `auto_approve` > `allow`).
+- Commands rewritten by a hook `overwrite` run outside agy's terminal sandbox; a managed `permissions.allow` rule in `settings.json` is required for the output filter.
+- agy's own cloud monitor flags encoded (e.g. base64) command payloads as obfuscation, so wrappers stay plain text.
+- `/clear` creates the new conversation immediately, but `SessionStart` fires only with the next prompt.
+- Out-of-workspace reads/edits can still prompt in the default mode even after `auto_approve`; `toolPermission: "strict"` overrides every hook approval.

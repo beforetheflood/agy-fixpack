@@ -120,7 +120,7 @@ export function resolveAgyStoreFromHook(
       pane.pane_id,
       record.sessionId,
       record.transcriptPath,
-      // agy's own working directory (SessionStart payload) wins over the herdr pane's launch directory (N3).
+      // agy's own working directory (SessionStart payload) wins over the herdr pane's launch directory.
       record.cwd ?? pane.foreground_cwd ?? pane.cwd,
     );
   } catch {
@@ -689,7 +689,7 @@ export function installAgyFixpackStatusLine(opts: {
   let out: HooksFileMap = settings;
   if (!("statusLine" in settings) && "permissions" in settings) {
     // Keep a stable key order (statusLine before our managed permissions) so a statusline uninstall/install
-    // cycle is byte-identical (IN-03).
+    // cycle is byte-identical.
     out = {};
     for (const [k, v] of Object.entries(settings)) {
       if (k === "permissions") out["statusLine"] = statusLineValue;
@@ -731,7 +731,7 @@ export function uninstallAgyFixpackStatusLine(opts: {
   }
 
   // The pre-install backup is shared with the output-filter allow rule: while that rule is still managed,
-  // keep the backup for the final restore instead of consuming it here (IN-03).
+  // keep the backup for the final restore instead of consuming it here.
   const keepBackup = hasOutputFilterPermission(home);
   const write = (data: HooksFileMap) =>
     keepBackup ? writeHooksJson(settingsFilePath, data) : writeJsonWithByteExactRestore(settingsFilePath, data, opts.stateDir, "settings");

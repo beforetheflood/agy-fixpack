@@ -105,7 +105,7 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
       expect(firstWarn.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("3-STRIKE FAILURE LEDGER");
       expect(evaluateHeadlessCap({ conversationId: "conv-s1" }, { stateDir: tmp, failureLedger: true })).toEqual({});
 
-      // Opt-in headless `-p` cap handling (F2): below cap -> {} (no soft warning); at cap step 1 -> forceful in-session
+      // Opt-in headless `-p` cap handling: below cap -> {} (no soft warning); at cap step 1 -> forceful in-session
       // summary request (no terminate); next invocation step 2 -> terminate + sentinel pointing at the written summary.
       const sentinelPath = join(tmp, "cap-abc123.json");
       expect(

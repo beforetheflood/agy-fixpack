@@ -343,7 +343,7 @@ export function evaluateStopGate(payload, opts = {}) {
 
   const cwd = String(payload?.cwd || process.cwd());
   const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
-  // Before 2026-12 the gate only read AGY_FIXPACK_VERIFY_CMD, which nothing ever set, so it never fired (V1 SG-02).
+  // Before 2026-12 the gate only read AGY_FIXPACK_VERIFY_CMD, which nothing ever set, so it never fired.
   const configured = (
     opts.verifyCmd ?? process.env.AGY_FIXPACK_VERIFY_CMD ?? process.env.AGY_NEXT_VERIFY_CMD ?? readConfiguredVerifyCmd(stateDir)
   ).trim();
@@ -461,7 +461,7 @@ export function detectProjectVerifyCmd(cwd) {
   return "";
 }
 
-/** Append the stop decision to <state>/debug/events.jsonl so releases and retries are auditable (SG-02/03). */
+/** Append the stop decision to <state>/debug/events.jsonl so releases and retries are auditable. */
 function logStopDecision(stateDir, payload, result) {
   if (!stateDir) return;
   try {

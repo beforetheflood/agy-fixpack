@@ -8,7 +8,7 @@ import { executeCompactionForPane, readUserMessagesAfter } from "../src/core/com
 import { AgyFixpackState } from "../src/core/state.ts";
 import type { HerdrPane } from "../src/shared/types.ts";
 
-describe("compaction: /clear rotation without an immediate SessionStart (V2 CP-02)", () => {
+describe("compaction: /clear rotation without an immediate SessionStart", () => {
   it("injects the handoff once a new conversation directory appears after /clear", async () => {
     const root = mkdtempSync(join(tmpdir(), "agy-fp-rot-"));
     try {
@@ -46,7 +46,7 @@ describe("compaction: /clear rotation without an immediate SessionStart (V2 CP-0
       rmSync(root, { recursive: true, force: true });
     }
   });
-  it("collects genuine user messages that arrived after the summary snapshot (CP-07)", () => {
+  it("collects genuine user messages that arrived after the summary snapshot", () => {
     const root = mkdtempSync(join(tmpdir(), "agy-fp-late-"));
     try {
       const tx = join(root, "t.jsonl");

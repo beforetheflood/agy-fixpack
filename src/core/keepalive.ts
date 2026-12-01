@@ -20,7 +20,7 @@ export interface KeepaliveDeps {
   readScreen?: (paneId: string) => Promise<string | null>;
   now?: () => number;
   random?: () => number;
-  /** Idle-to-Compact hook (F3); the daemon wires this to executeCompactionForPane. */
+  /** Idle-to-Compact hook; the daemon wires this to executeCompactionForPane. */
   idleCompact?: (pane: HerdrPane) => Promise<unknown>;
 }
 

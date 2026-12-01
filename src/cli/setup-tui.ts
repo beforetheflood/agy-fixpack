@@ -963,7 +963,7 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
   const store = getAgyFixpackState(state.ctx.stateDir);
 
   // Apply hooks, rules, statusLine, shim, config & manifest atomically (preflights JSON first!)
-  // Record the named preset when the selections still equal it (IN-01: was always "custom").
+  // Record the named preset when the selections still equal it.
   const pid = PRESET_ORDER[state.presetIdx];
   const presetName: "unattended" | "minimal" | "custom" =
     (pid === "unattended" || pid === "minimal") && JSON.stringify(normalizeForCompare(state.selections)) === JSON.stringify(normalizeForCompare(PRESET_SELECTIONS[pid]))

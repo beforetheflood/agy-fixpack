@@ -781,7 +781,7 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
   const customAgents1890 = scanCustomAgents1890(home, projectDir);
   const permissionPolicy = inspectPermissionPolicy(home);
   const health: DoctorReport["health"] = [];
-  // 1. Managed hooks that the manifest says are installed but are missing from hooks.json (DR-03)
+  // 1. Managed hooks that the manifest says are installed but are missing from hooks.json
   if (manifestRaw) {
     const present = new Set(hooks.installedKeys);
     const missing = manifestRaw.installedHookKeys.filter((k) => !present.has(k));
@@ -854,7 +854,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
 
 export async function runDoctorAsync(options: DoctorOptions = {}): Promise<DoctorReport> {
   const report = buildDoctorReport(options, await checkToolchainAsync());
-  // 3. L2 judge enabled but its endpoint does not answer (DR-03)
+  // 3. L2 judge enabled but its endpoint does not answer
   try {
     const cfg = getAgyFixpackState(report.stateDir).getConfig().autoApproveJudge;
     if (cfg.enabled && cfg.baseUrl) {

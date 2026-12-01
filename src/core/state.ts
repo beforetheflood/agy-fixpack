@@ -426,7 +426,7 @@ export class AgyFixpackState {
             runtime.keepalive.lastNonKeepaliveStepIndex =
               typeof saved.keepaliveLastNonKeepaliveStepIndex === "number" ? saved.keepaliveLastNonKeepaliveStepIndex : null;
             runtime.lastCompactedAtMs = typeof saved.lastCompactedAtMs === "number" ? saved.lastCompactedAtMs : null;
-            // Persisted agy working directory survives daemon restarts (otherwise compaction falls back to the pane's launch dir, N3).
+            // Persisted agy working directory survives daemon restarts (otherwise compaction falls back to the pane's launch dir).
             runtime.cwd = typeof saved.cwd === "string" && saved.cwd ? saved.cwd : null;
             const lastSeg = runtime.segments.at(-1);
             if (lastSeg) {

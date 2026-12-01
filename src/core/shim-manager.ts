@@ -271,7 +271,7 @@ export function getAgyShimStatus(opts: ShimOptions = {}): AgyShimStatus {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Windows user PATH management (#3). The shim only works when it precedes the real agy on PATH, and a printed
+// Windows user PATH management. The shim only works when it precedes the real agy on PATH, and a printed
 // hint is not enough in practice. We edit HKCU\Environment\Path with reg.exe (preserving REG_EXPAND_SZ so
 // %USERPROFILE%-style entries keep expanding), then broadcast WM_SETTINGCHANGE so new terminals see it.
 // ---------------------------------------------------------------------------------------------

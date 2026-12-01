@@ -146,7 +146,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
           statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showTps: true, showDailyStats: true, showQuota: true, showTier2Status: true },
         }),
       );
-      // Produce state.json through the real daemon-side store (never a hand-written fixture: that is how N1 hid).
+      // Produce state.json through the real daemon-side store (never a hand-written fixture: that is how a schema mismatch once went unnoticed).
       const store = new AgyFixpackState(tmp);
       store.observePaneSession("pane-1", "conv-hud", join(tmp, "t1.jsonl"), tmp);
       store.observePaneSession("pane-1", "conv-hud-gen2", join(tmp, "t2.jsonl"), tmp);
@@ -369,7 +369,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
     }
   });
 
-  it("Tier-2 badge reflects real daemon liveness and pane ownership (N1/#4)", () => {
+  it("Tier-2 badge reflects real daemon liveness and pane ownership", () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-t2-"));
     try {
       mkdirSync(join(tmp, "agy-fixpack"), { recursive: true });

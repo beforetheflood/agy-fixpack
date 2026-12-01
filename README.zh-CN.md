@@ -109,7 +109,7 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-支持配置 `preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota` 与 `showTier2Status`。
+支持配置 `preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota` 与 `showTier2Status`。Tier-2 徽标反映 daemon 的真实状态：没有新鲜心跳时显示 `Tier2: offline`；daemon 在运行但没有接管当前 pane 时显示 `not managing this pane`；接管时显示 `Gen #N` 与保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不保活的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 与 Claude）。
 
 ---
 
@@ -123,7 +123,7 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 - **7.9 KB 透明输出精简**：前置 Hook 只对 L1 判定安全的高噪命令改走有界过滤器执行（命令保持明文——编码后的命令会被 agy 自己的安全监控判为混淆），去除 ANSI / 进度条刷屏，保留报错行与原始退出码，在日志超过 10 KB 落盘之前直接内联返回，且首轮 **0 额外工具 Schema 占用**。由于 agy 会在终端沙箱外执行被 hook 改写的命令，setup 会在 `settings.json` 中为过滤器加入一条受管的 `permissions.allow` 规则（卸载时移除）；灰区命令永远不会被改写。
 - **L0–L3 权限门禁（+ 可选两阶段 L2 灰区 LLM 裁判）**：按 agy 真实的 `PreToolUse` 语义实现（已用真机探针验证：`allow` 是**中立值**，把决定交回 agy 自己的 Agent Mode / 工具权限策略；`auto_approve` 才是真正放行；多个 hook 取最严格的结果）。Shell 命令按方言解析——Linux/macOS 上是 bash/zsh，Windows 上是 PowerShell 5.1 / 7 与 `cmd /c`——规则只看真正执行的命令，不看引号内文本或搜索关键词。**L0**（`deny`）只拦截无条件红线：删除根目录/home/系统目录、格式化与关机、提权（`sudo`、`runas`、`Start-Process -Verb RunAs`，拒绝原因会把完整命令交给你自己执行）、下载即执行（`curl | sh`、`iwr | iex`、`Invoke-Expression`）、`-EncodedCommand`、`git push --force`/`+refspec`/`--mirror`、读取宿主机凭据（`~/.ssh`、`~/.aws`、`~/.gnupg`、云与 agent 的 OAuth 令牌，包括经 symlink/通配符逃逸的读取）、云元数据 SSRF 与 `LD_PRELOAD`。**L1**（`auto_approve`）覆盖日常软件工程：工作区内的读取/搜索/编辑，常见工具链的测试/构建/lint，按清单安装依赖，本地可逆的 git 操作，删除可再生的构建产物，以及写入 agent 自己的 artifact 目录；工作区外的非敏感读取同样放行。其余都属于**灰区**：L2 关闭时交给 agy 原生策略（`allow`）；L2 开启时，由看不到推理与工具输出的两阶段分类器（`src/hooks/agy-judge-prompt.mjs`）判定放行（`auto_approve`）、硬拦截（`deny`），或交给你选择的 **L3**（`ask` 或 `deny`）。灰区示例：读取 `.env`、修改 hook/CI/`AGENTS.md`、`git reset --hard`、运行工作区脚本、安装新包、带请求体的网络请求。可通过 `autoApproveRules` 添加自己的按 token 精确匹配的命令前缀（`allowCommandPrefixes` / `excludeCommandPrefixes`，只读取用户全局 `config.json`，绝不读取仓库内配置）。每次决定都会连同所在层与工具名记录到 `<state>/debug/events.jsonl`。注意：agy 中的 `toolPermission: "strict"` 与管理员强制审查策略优先级高于任何 hook 放行（`agy-fixpack doctor` 会提示）。
 - **自适应状态栏**：接入 `agy` 官方 `statusLine` 机制，每 ~300 ms 接收实时状态与分池配额 JSON（自动区分 `Gem-5h`、`Gem-wk`、`3P-5h`、`3P-wk` 并优先展示当前模型所属池），在本地按会话单调增量累计今日用量与 TPS（不重复计数），并随终端列宽自动折叠。
-- **护栏与工程规则**：在独立规则文件中加入极简 1 行阶段播报（保持工具默认折叠不刷屏），可选 `stop-guard` 在收尾无进展时自动打破死循环。
+- **护栏与工程规则**：在独立规则文件中加入极简 1 行阶段播报（保持工具默认折叠不刷屏）。可选的 `stop-guard` 会在 agy 带着未提交改动准备结束时运行验证命令（`verifyCmd=auto` 自动识别项目测试命令：package.json 的 `test`、cargo、go、pytest、`make test`），最多把 agy 打回 3 次，重试没有进展时提前放行，并把每次决定及原因记录到 `<state>/debug/events.jsonl`。
 
 ### 2. Tier 2 — 4 层无损压缩（`30k–450k` 自定义上限）
 相比等到原生 ~506k 才触发单层摘要，Tier 2 持续读取会话 Token 遥测，在撞到你设定的上限前提前后台预计算（默认提前 `60k`），并用 **4 层结构化交接**平滑换代：
@@ -148,7 +148,7 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 1. **元命令 / 协议子命令**（`acp`、`models`、`mcp`、`--help`、`--version` 或 `AGY_FIXPACK_BYPASS=1`）→ 原样直通真实 `agy` 二进制。
 2. **已在 `herdr` 中的交互式终端** → 识别当前 `herdr` 环境并**直接复用（绝不嵌套第二层）**，确保后台 daemon 在线后原位启动真实 `agy`。
 3. **普通终端中的交互式会话** → 自动拉起 `herdr`（`hc`）与后台 daemon，在 `hc` 内启动真实 `agy` 并立刻透明附着回当前终端，交互手感与原生完全一致。
-4. **无头模式（`agy -p`）** → 无需 `herdr`；到达自定义上下文上限时通过 `PreInvocation` 干净刹停，自动完成 4 层压缩并新开下一代会话接力续跑（同时透明维护 `--conversation` 跨代映射）。
+4. **无头模式（`agy -p`）** → 无需 `herdr`；到达自定义上下文上限时，`PreInvocation` 先让仍处于热缓存的会话自己写交接摘要（复用前缀缓存），然后在下一次模型调用前刹停，并在新的一代中继续；模型不理会摘要请求时，由外部摘要器接手。交接文件末尾附完整的原始任务，`--conversation` / `-r` / `--resume` 会跨代映射。注意：`-p` 模式下 agy 无法询问用户，灰区调用除非被 L2 裁判（或 L1）放行，否则会被拒绝。
 
 ### 4. 闭环前缀缓存保活与严格隔离
 - **自适应闭环保活**：仅在上下文达到 `120k` 以上时按模型家族保活（Gemini 4 默认 `195s`，Claude 默认 `270s`）。若实测保活命中失败，自动收紧至 `120s`；若 `120s` 仍未命中则自动中止当次空闲保活，避免无效消耗。
@@ -182,7 +182,7 @@ agy-fixpack setup
 agy-fixpack setup --preset unattended --yes
 
 # 体检工具链、状态栏、agy-shim PATH 优先级、#1890 4倍扣费陷阱、缓存留存率与持久化安全告警
-agy-fixpack doctor
+agy-fixpack doctor   # 还会报告受管 hook 缺失、Tier-2 daemon 未运行、L2 裁判不可达以及 toolPermission=strict
 ```
 
 ### 3. Tier 2 — 使用 100% 兼容原生 `agy` 的运行时
@@ -221,7 +221,7 @@ agy-fixpack feature uninstall <功能ID>
 | `output-filter` | T1 | 开启 | `enabled=true\|false`、`capBytes=7900`（`512–65536`） |
 | `auto-approve` | T1 | 开启 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`，可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec`、`judgeStage2ReasoningEffort`；用户前缀规则 `allowCommandPrefixes` / `excludeCommandPrefixes`（用 `;` 分隔） |
 | `rules` | T1 | 开启 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`narrateProgress` |
-| `stop-guard` | T1 | 可选 | `enabled=true\|false`（最多 3 次重试 + 无代码进展自动放行） |
+| `stop-guard` | T1 | 可选 | `enabled=true\|false`、`verifyCmd=auto\|<命令>\|""`（最多 3 次重试 + 无代码进展自动放行） |
 | `session-binding` | T1 | 开启 | `enabled=true\|false`（同时兼容 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`） |
 | `agy-shim` | T2 | 可选 | `enabled=true\|false`（跨平台无损 PATH 包装器，绝不改动原生二进制） |
 | `compaction` | T2 | 开启 | `contextCap=400000`（`30000–450000`）、`precomputeLead=60000`、`rawUserTailTokens=20000`、`summarizerMode=in-session-cached\|agy-cli\|openai-compatible`、`strategy=clear-splice\|native-compact` |

@@ -601,7 +601,7 @@ export async function executeCompactionForPane(
       }
     }
 
-    // CP-07: a message the user sent after the summary snapshot runs in the OLD generation; never wipe it with
+    // a message the user sent after the summary snapshot runs in the OLD generation; never wipe it with
     // /clear while that turn is running, and copy every late user message into the handoff so nothing is lost.
     if (getPaneStatus) {
       const liveNow = await getPaneStatus(pane.pane_id).catch(() => null);
@@ -665,7 +665,7 @@ export async function executeCompactionForPane(
 
     if (!rotatedSessionId && oldTranscriptPath) {
       // Real agy creates the new conversation directory on /clear but only fires SessionStart with the first
-      // prompt of the new session, so the binding cannot confirm the rotation yet (V2 CP-02). Accept a brain
+      // prompt of the new session, so the binding cannot confirm the rotation yet. Accept a brain
       // directory created after /clear as the new session; the bootstrap line below is its first prompt and
       // the SessionStart binding then confirms it on the next tick.
       const fresh = findNewConversationDirs(oldTranscriptPath, dirsBeforeClear, oldSessionId);

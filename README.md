@@ -109,7 +109,7 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-Configurable options include `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, and `showTier2Status`.
+Configurable options include `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, and `showTier2Status`. The Tier-2 badge reflects the real daemon: `Tier2: offline` when no daemon heartbeat is fresh, `not managing this pane` when the daemon runs but does not own this pane, otherwise `Gen #N` plus the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is idle: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude).
 
 ---
 
@@ -123,7 +123,7 @@ Configurable options include `preset=compact|balanced|full`, `stackWithDefault`,
 - **Inline Output Compression (`<= 7.9 KB`)**: A lightweight pre-command hook re-runs L1-safe noisy shell commands through a bounded filter (the command stays in plain text — encoded payloads are flagged by agy's own safety monitor as obfuscation), strips progress-bar/ANSI clutter, keeps failure lines and the exact exit code, and returns the trimmed result inline before it can spill to disk — adding **0** extra tool definitions at Turn 0. Because agy runs hook-rewritten commands outside its terminal sandbox, setup adds one managed `permissions.allow` rule for the filter wrapper to `settings.json` (removed again on uninstall); grey-zone commands are never wrapped.
 - **L0–L3 Permission Gate (+ Optional Two-Stage L2 LLM Judge)**: Built on agy's real `PreToolUse` semantics (verified with a live probe: `allow` is *neutral* and hands the decision back to agy's own Agent Mode / tool-permission policy, `auto_approve` really approves, several hooks merge most-restrictive-wins). Shell commands are parsed per dialect — bash/zsh on Linux & macOS, PowerShell 5.1 / 7 and `cmd /c` on Windows — so rules look at what actually executes, never at text inside quotes or search patterns. **L0** (`deny`) blocks only unconditional red lines: catastrophic deletes of root/home/system dirs, disk formatting and power control, privilege escalation (`sudo`, `runas`, `Start-Process -Verb RunAs` — the reason hands the exact command to you to run yourself), download-and-execute (`curl | sh`, `iwr | iex`, `Invoke-Expression`), `-EncodedCommand`, `git push --force`/`+refspec`/`--mirror`, reads of host credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud & agent OAuth tokens, incl. symlink/glob escapes), cloud-metadata SSRF and `LD_PRELOAD`. **L1** (`auto_approve`) covers ordinary software engineering: workspace reads/searches/edits, tests/builds/linters through the common toolchains, declared-dependency installs, local reversible git operations, deleting regenerable build output and writes to the agent's own artifact directory; reads outside the workspace are fine unless sensitive. Everything else is the **grey zone**: with L2 off it defers to agy's native policy (`allow`); with L2 on, a reasoning-blind, output-blind two-stage classifier (`src/hooks/agy-judge-prompt.mjs`) approves (`auto_approve`), hard-blocks (`deny`) or escalates to your **L3** choice (`ask` or `deny`). Grey-zone examples: reading `.env`, editing hooks/CI/`AGENTS.md`, `git reset --hard`, running workspace scripts, installing new packages, network requests with bodies. Add your own token-exact command prefixes with `autoApproveRules` (`allowCommandPrefixes` / `excludeCommandPrefixes`, user-global `config.json` only — never read from repositories). Every decision is logged with its layer and tool in `<state>/debug/events.jsonl`. Note: `toolPermission: "strict"` and admin-enforced review policies in agy take precedence over any hook approval (`agy-fixpack doctor` warns about this).
 - **Responsive Status Bar**: Plugs into Antigravity's native `statusLine` hook, reads live token and per-pool quota JSON (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`, prioritizing the active model's pool) every ~300 ms, tracks monotonic per-session deltas locally (no double-counting) for daily totals and TPS, and folds automatically to fit your terminal width.
-- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs), while the optional `stop-guard` breaks infinite completion retries.
+- **Guardrails & Rules**: Isolated rule files add concise 1-line progress narration (without expanding collapsed tool logs). The optional `stop-guard` runs a verification command when agy tries to stop with uncommitted changes (`verifyCmd=auto` detects the project test command — package.json `test`, cargo, go, pytest, `make test`), sends agy back at most 3 times, releases early when a retry makes no progress, and logs every decision with its reason to `<state>/debug/events.jsonl`.
 
 ### 2. Tier 2 — 4-Layer Compaction (`30k–450k` Custom Cap)
 Instead of waiting for native auto-compaction (~506k) or relying on a single lossy summary, Tier 2 watches session token telemetry passively, prepares a handoff early (default `60k` tokens before your cap), and resets cleanly with a **4-layer handoff**:
@@ -149,7 +149,7 @@ When you run `agy-fixpack agy` (or enable the optional `agy-shim` on `PATH`), a 
 1. **Utility / protocol commands** (`acp`, `models`, `mcp`, `--help`, `--version`, or `AGY_FIXPACK_BYPASS=1`) → forwarded directly to the real `agy` binary.
 2. **Interactive TUI already inside `herdr`** → detects the active `herdr` terminal environment, reuses it directly (**never** nests a second multiplexer), ensures the background daemon is running, and launches real `agy` in place.
 3. **Interactive TUI in a plain terminal** → starts `herdr` (`hc`) + the background daemon, spawns real `agy` inside `hc`, and attaches straight back into your current terminal so the TUI feels 100% native.
-4. **Headless print mode (`agy -p`)** → needs no `herdr`; halts cleanly via `PreInvocation` when your custom token cap is reached, builds the 4-layer handoff, and resumes automatically in a fresh generation (transparently mapping `--conversation` IDs across resets).
+4. **Headless print mode (`agy -p`)** → needs no `herdr`; when your custom token cap is reached, `PreInvocation` first asks the still-warm session to write its own handoff summary (reusing the prompt cache), then stops before the next model call and resumes in a fresh generation; if the model ignores the request, an external summarizer takes over. The handoff ends with the original task verbatim, and `--conversation` / `-r` / `--resume` IDs are mapped across generations. Note: in `-p` mode agy cannot prompt, so grey-zone calls are denied unless the L2 judge (or L1) approves them.
 
 ### 4. Closed-Loop Cache Keepalive & Strict Isolation
 - **Adaptive Keepalive**: Above `120k` tokens, idle sessions receive lightweight warm pings at a model-aware cadence (`195s` for Gemini 4, `270s` for Claude). If a ping still misses the cache, the interval tightens to `120s` for that idle stretch; if a `120s` ping also misses, warming aborts automatically so no tokens are wasted.
@@ -183,7 +183,7 @@ agy-fixpack setup
 agy-fixpack setup --preset unattended --yes
 
 # Audit toolchain, statusline, agy-shim PATH order, #1890 4x trap, cache TTL & persisted safety alerts
-agy-fixpack doctor
+agy-fixpack doctor   # also reports missing managed hooks, a stopped Tier-2 daemon, an unreachable L2 judge and toolPermission=strict
 ```
 
 ### 3. Tier 2 — Using the `agy`-Compatible Runtime
@@ -222,7 +222,7 @@ agy-fixpack feature uninstall <featureId>
 | `output-filter` | T1 | Enabled | `enabled=true\|false`, `capBytes=7900` (`512–65536`) |
 | `auto-approve` | T1 | Enabled | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`, optional L2 judge & L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec`, `judgeStage2ReasoningEffort`; user prefix rules `allowCommandPrefixes` / `excludeCommandPrefixes` (`;`-separated) |
 | `rules` | T1 | Enabled | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `narrateProgress` |
-| `stop-guard` | T1 | Optional | `enabled=true\|false` (bounded 3-retry + no-progress stall release) |
+| `stop-guard` | T1 | Optional | `enabled=true\|false`, `verifyCmd=auto\|<command>\|""` (bounded 3-retry + no-progress stall release) |
 | `session-binding` | T1 | Enabled | `enabled=true\|false` (supports `HC_TERMINAL_ID` & `HERDR_PANE_ID`) |
 | `agy-shim` | T2 | Optional | `enabled=true\|false` (cross-platform non-destructive PATH wrapper) |
 | `compaction` | T2 | Enabled | `contextCap=400000` (`30000–450000`), `precomputeLead=60000`, `rawUserTailTokens=20000`, `summarizerMode=in-session-cached\|agy-cli\|openai-compatible`, `strategy=clear-splice\|native-compact` |

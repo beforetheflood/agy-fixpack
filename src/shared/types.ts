@@ -57,7 +57,7 @@ export interface AgyFixpackKeepaliveConfig {
   /** Random jitter +/- seconds; default 12. */
   jitterSec: number;
   /**
-   * Idle-to-Compact (F3): once maxPingsPerIdle warm pings were spent and the user is still away for one more
+   * Idle-to-Compact: once maxPingsPerIdle warm pings were spent and the user is still away for one more
    * interval, compact once so the next return / cold resume does not re-prefill the whole context. Default false.
    */
   compactOnMaxPings: boolean;

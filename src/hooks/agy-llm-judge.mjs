@@ -1185,7 +1185,7 @@ export async function evaluateGreyZoneWithLlm(payload, judgeConfig, opts = {}) {
     home: opts.home,
     transcriptPath: opts.transcriptPath,
   });
-  // agy adds cosmetic per-call fields (toolSummary, WaitMsBeforeAsync); they must not defeat the cache (V1 AA-09: 0% hits).
+  // agy adds cosmetic per-call fields (toolSummary, WaitMsBeforeAsync); they must not defeat the cache.
   const stableArgs = {};
   for (const [k, v] of Object.entries(args || {})) {
     if (/^(?:toolSummary|WaitMsBeforeAsync|Blocking|SafeToAutoRun|IsBackground)$/i.test(k)) continue;

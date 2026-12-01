@@ -1062,7 +1062,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       const bound = resolveAgyStoreFromHook(pane, { stateDir });
       expect(bound).not.toBeNull();
       expect(bound!.session).toBe("sess-old");
-      // N3: the herdr pane's launch directory must never override agy's own working directory from SessionStart
+      // the herdr pane's launch directory must never override agy's own working directory from SessionStart
       const { getAgyFixpackState } = await import("../src/core/state.ts");
       const elsewhere = { ...pane, cwd: join(root, "unrelated-repo"), foreground_cwd: join(root, "unrelated-repo") };
       resolveAgyStoreFromHook(elsewhere, { stateDir });

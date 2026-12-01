@@ -551,7 +551,7 @@ export function defaultEnsureBackgroundDaemon(
       stdout: logFd !== null ? logFd : "ignore",
       stderr: logFd !== null ? logFd : "ignore",
       // The daemon is a global background service: never inherit the launching pane's identity, otherwise
-      // herdr attributes every daemon `hc send` (incl. `/clear`) to that pane and agy treats it as chat (V2 BD-02).
+      // herdr attributes every daemon `hc send` (incl. `/clear`) to that pane and agy treats it as chat.
       env: daemonEnv(env),
       detached: true,
     } as Parameters<typeof Bun.spawn>[1]);
@@ -766,7 +766,7 @@ export async function runAgyWrapper(
     }
 
     const attachRes = await spawnInherit([hcBin, "attach", address], { cwd, env: bypassEnv });
-    // Propagate agy's own exit code (SH-05). A detached-but-live terminal keeps running and returns 0.
+    // Propagate agy's own exit code. A detached-but-live terminal keeps running and returns 0.
     const info = await spawnCapture([hcBin, "get", address, "--json"], { cwd, env: bypassEnv, timeoutMs: 5_000 }).catch(() => null);
     try {
       const parsed = info && info.exitCode === 0 ? JSON.parse(info.stdout) : null;

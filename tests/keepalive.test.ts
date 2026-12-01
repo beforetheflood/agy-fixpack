@@ -398,7 +398,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
     }
   });
 
-  it("Idle-to-Compact (F3): compacts once after max pings plus one interval, only when enabled", async () => {
+  it("Idle-to-Compact: compacts once after max pings plus one interval, only when enabled", async () => {
     for (const enabled of [false, true]) {
       const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-idlecompact-"));
       try {
