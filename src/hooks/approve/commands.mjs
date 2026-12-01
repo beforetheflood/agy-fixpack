@@ -82,7 +82,7 @@ const JS_DEV_TOOL_UNSAFE_SUB = {
 const PY_MODULE_TOOLS = new Set([
   "pytest", "unittest", "mypy", "ruff", "black", "isort", "flake8", "pylint", "pyright", "coverage", "tox", "nox", "doctest",
   "compileall", "py_compile", "pydoc", "build", "pip", "venv", "pyflakes", "bandit", "pycodestyle", "pydocstyle", "json.tool",
-  "timeit", "site", "sphinx", "mkdocs", "hatch", "pdm", "poetry", "uv", "pre_commit", "pre-commit", "ty", "basedpyright",
+  "site", "sphinx", "mkdocs", "hatch", "pdm", "poetry", "uv", "pre_commit", "pre-commit", "ty", "basedpyright",
 ]);
 const PY_TOOLS = new Set([
   "pytest", "py.test", "mypy", "ruff", "black", "isort", "flake8", "pylint", "pyright", "basedpyright", "coverage", "tox",
@@ -174,39 +174,113 @@ function wordIsDynamic(w) {
 
 const RESOLVABLE_VARS = new Set(["home", "env:userprofile", "env:home", "userprofile", "homepath", "env:temp", "env:tmp", "temp", "tmp", "tmpdir", "env:appdata", "appdata", "env:localappdata", "localappdata"]);
 
-function homeOnlyExpansion(w) {
+function homeOnlyExpansion(w, ctx) {
   // `$HOME/x`, `${HOME}/x`, `$env:USERPROFILE\x`, `%USERPROFILE%\x` are resolvable; anything else is dynamic.
   if (w.hasSub) return false;
   if (w.expansions.length === 0) return true;
   if (w.expansions.length > 1) return false;
   if (!RESOLVABLE_VARS.has(w.expansions[0].toLowerCase())) return false;
-  return /^(?:\$\{?[A-Za-z_:]+\}?|%[A-Za-z_]+%)/.test(w.raw);
+  if (!/^(?:\$\{?[A-Za-z_:]+\}?|%[A-Za-z_]+%)/.test(w.raw)) return false;
+  // Only resolvable when the path layer really expands this spelling (e.g. `${env:USERPROFILE}`); otherwise the
+  // literal text would be treated as a harmless relative path.
+  if (!ctx) return true;
+  const expanded = expandHomeAndEnv(w.text, ctx);
+  return expanded !== w.text && !/^(?:\$|%[A-Za-z_]+%)/.test(expanded);
 }
 
 const CRED_HINT_RE = /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.docker|\.netrc|_netrc|\.git-credentials|gcloud|keychains?|id_(?:rsa|dsa|ecdsa|ed25519))(?:[\\/]|$)|oauth|credential|token/i;
 
 const SENSITIVE_SAMPLES = [".env", ".env.local", ".env.production", "credentials.json", "secrets.json", "secret.yaml", "server.pem", "server.key", "cert.p12", "id_rsa", "id_ed25519"];
 
-function globToRegex(glob, caseInsensitive) {
-  let re = "^";
-  for (let i = 0; i < glob.length; i += 1) {
-    const c = glob[i];
-    if (c === "*") re += "[^/\\\\]*";
-    else if (c === "?") re += "[^/\\\\]";
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+/** Regex source for one path segment of a glob (no separators). `dotSafe`: a leading wildcard never matches a dot. */
+function globSegSource(seg, dotSafe) {
+  if (seg === "**") return null;
+  let re = dotSafe && /^[*?[]/.test(seg) ? "(?!\\.)" : "";
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg[i];
+    if (c === "*") re += "[^/]*";
+    else if (c === "?") re += "[^/]";
     else if (c === "[") {
-      const j = glob.indexOf("]", i + 1);
+      const j = seg.indexOf("]", i + 2);
       if (j < 0) { re += "\\["; continue; }
-      re += "[" + glob.slice(i + 1, j).replace(/^!/, "^").replace(/\\/g, "\\\\") + "]";
+      let body = seg.slice(i + 1, j);
+      const neg = /^[!^]/.test(body);
+      if (neg) body = body.slice(1);
+      re += "[" + (neg ? "^/" : "") + body.replace(/[\\\]^]/g, "\\$&") + "]";
       i = j;
-    } else if (c === "{") {
-      const j = glob.indexOf("}", i + 1);
-      if (j < 0) { re += "\\{"; continue; }
-      re += "(?:" + glob.slice(i + 1, j).split(",").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")";
-      i = j;
-    } else re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    } else re += escapeRe(c);
   }
-  re += "$";
-  try { return new RegExp(re, caseInsensitive ? "i" : ""); } catch { return null; }
+  return re;
+}
+
+function globToRegex(glob, caseInsensitive, dotSafe = false) {
+  const src = globSegSource(glob, dotSafe);
+  try { return new RegExp(`^${src === null ? ".*" : src}$`, caseInsensitive ? "i" : ""); } catch { return null; }
+}
+
+/** Regex for a whole glob path: `absDir` (no wildcards) followed by wildcard segments (`**` spans directories). */
+function globPathRegex(absDir, restSegs, ctx, dotSafe) {
+  let src = escapeRe(toSlashPath(absDir).replace(/\/+$/, ""));
+  for (const seg of restSegs) {
+    if (seg === "") continue;
+    const part = globSegSource(seg, dotSafe);
+    src += part === null ? "(?:/[^/]+)*" : `/${part}`;
+  }
+  try { return new RegExp(`^${src}$`, ctx.caseInsensitive ? "i" : ""); } catch { return null; }
+}
+
+function toSlashPath(p) {
+  return String(p).split("\\").join("/");
+}
+
+/** Bash brace expansion (`a/{b,c}/d` -> a/b/d, a/c/d); null when the expansion would be too large. */
+function expandBraces(text, limit = 64) {
+  let out = [text];
+  for (let guard = 0; guard < 16; guard += 1) {
+    let changed = false;
+    const next = [];
+    for (const s of out) {
+      let open = -1;
+      let depth = 0;
+      let close = -1;
+      const commas = [];
+      for (let i = 0; i < s.length; i += 1) {
+        if (s[i] === "{") { if (depth === 0) { open = i; commas.length = 0; } depth += 1; }
+        else if (s[i] === "}" && depth > 0) { depth -= 1; if (depth === 0) { if (commas.length > 0) { close = i; break; } open = -1; } }
+        else if (s[i] === "," && depth === 1) commas.push(i);
+      }
+      if (close < 0) { next.push(s); continue; }
+      changed = true;
+      const cuts = [open, ...commas, close];
+      for (let k = 0; k + 1 < cuts.length; k += 1) next.push(s.slice(0, open) + s.slice(cuts[k] + 1, cuts[k + 1]) + s.slice(close + 1));
+      if (next.length > limit) return null;
+    }
+    out = next;
+    if (!changed) return out;
+  }
+  return null;
+}
+
+// Credential material under $HOME (POSIX separators). `roots` are stores whose listing is already sensitive; `files`
+// are individual secrets; `containers` are generic parents a recursive reader would walk into.
+const GLOB_CRED_ROOTS = [".ssh", ".aws", ".gnupg", ".azure", ".kube", ".config/gcloud", "AppData/Roaming/gcloud", "Library/Keychains"];
+const GLOB_CRED_FILES = [
+  ".ssh/id_rsa", ".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_dsa", ".aws/credentials", ".aws/config", ".kube/config",
+  ".config/gcloud/credentials.db", ".config/gh/hosts.yml", ".docker/config.json", ".netrc", "_netrc", ".git-credentials",
+  ".pypirc", ".pgpass", ".my.cnf", ".gemini/antigravity-cli/antigravity-oauth-token", ".gemini/oauth_creds.json",
+  ".claude/.credentials.json", ".codex/auth.json", "Library/Keychains/login.keychain-db",
+];
+const GLOB_CRED_CONTAINERS = [".config", ".config/gh", ".docker", ".gemini", ".gemini/antigravity-cli", ".claude", ".codex"];
+
+function globCredentialHit(re, ctx) {
+  const homes = [...new Set([ctx.home, realpathMaybe(ctx, ctx.home)].filter(Boolean).map((h) => toSlashPath(h).replace(/\/+$/, "")))];
+  const hit = (list) => homes.some((h) => list.some((rel) => re.test(`${h}/${rel}`)));
+  if (hit(GLOB_CRED_ROOTS)) return "root";
+  if (hit(GLOB_CRED_FILES)) return "file";
+  if (hit(GLOB_CRED_CONTAINERS)) return "container";
+  return null;
 }
 
 /**
@@ -221,39 +295,52 @@ function checkPathWord(word, access, st, ctx) {
   }
   if (/^\/dev\//.test(lower) && access !== "read" && access !== "meta") return grey(`device path ${text}`);
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) && !/^file:\/\//i.test(text)) return approve("url literal");
-  const dynamic = wordIsDynamic(word) && !homeOnlyExpansion(word);
+  const dynamic = wordIsDynamic(word) && !homeOnlyExpansion(word, ctx);
   if (dynamic || (st.baseUnknown && !isAbsoluteLike(text, ctx))) {
     if (CRED_HINT_RE.test(text) && (access === "read")) return deny(`dynamic path pointing at credential material (${text})`);
     if (access === "meta") return approve("dynamic metadata path");
     return grey(`dynamic or unresolved path (${word.raw || text})`);
   }
   const expanded = expandHomeAndEnv(text, ctx);
+  if (word.glob && opts_dialect(st) === "posix" && /\{[^}]*,/.test(text)) {
+    // Brace expansion happens before globbing: check every alternative on its own.
+    const alts = expandBraces(text);
+    if (!alts) return grey(`brace expansion too large to analyze (${text})`);
+    if (alts.length > 1) {
+      let r = null;
+      for (const alt of alts) {
+        const pr = checkPathWord({ ...word, text: alt, raw: alt, glob: /[*?[]/.test(alt) }, access, st, ctx);
+        if (pr.verdict === "deny") return pr;
+        r = worst(r, pr);
+      }
+      return r;
+    }
+  }
   if (word.glob && /[*?[{]/.test(expanded)) {
     const P = ctx.P;
     const norm = ctx.platform === "win32" ? expanded.replace(/\//g, "\\") : expanded;
     const segs = norm.split(/[\\/]/);
     const firstGlob = segs.findIndex((s) => /[*?[{]/.test(s));
-    const dirPart = segs.slice(0, firstGlob).join(ctx.platform === "win32" ? "\\" : "/") || (norm.startsWith("/") ? "/" : ".");
+    const dirPart = segs.slice(0, firstGlob).join(ctx.platform === "win32" ? "\\" : "/") || (norm.startsWith("/") || norm.startsWith("\\") ? (ctx.platform === "win32" ? "\\" : "/") : ".");
     const dirRes = classifyPathAccess(dirPart, access === "meta" ? "meta" : access, ctx, st.base);
     if (dirRes.verdict === "deny") return deny(dirRes.reason);
     const absDir = resolvePath(dirPart, ctx, st.base);
     if (isHostCredential(ctx, absDir)) return access === "meta" ? grey("glob over credential store") : deny("glob over credential store");
     const restSegs = segs.slice(firstGlob);
-    // Any glob segment that could match a credential directory name under $HOME is unsafe for reads.
+    // POSIX shells never let a leading `*`/`?`/`[` match a dot; PowerShell/cmd wildcards do.
+    const dotSafe = opts_dialect(st) === "posix";
     for (const seg of restSegs) {
-      const re = globToRegex(seg, ctx.caseInsensitive);
+      const re = globToRegex(seg, ctx.caseInsensitive, dotSafe);
       if (!re) return grey(`unparseable glob (${text})`);
     }
-    {
-      const seg = restSegs[0];
-      const re = globToRegex(seg, ctx.caseInsensitive);
-      // POSIX shells never let `*`/`?` match a leading dot; PowerShell/cmd wildcards do.
-      const dotSafe = opts_dialect(st) === "posix" && !seg.startsWith(".") && !seg.startsWith("[");
-      const homeLevel = isAncestorOrSame(ctx, absDir, ctx.home);
-      if (!dotSafe && homeLevel && [".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".netrc", ".git-credentials", "_netrc"].some((n) => re.test(n))) {
-        return access === "meta" ? grey(`glob may cover credential store (${text})`) : deny(`glob may cover credential store (${text})`);
-      }
+    // Match the whole pattern (wildcards in any segment, parent levels included) against known credential paths.
+    const pathRe = globPathRegex(absDir, restSegs, ctx, dotSafe);
+    if (!pathRe) return grey(`unparseable glob (${text})`);
+    const hit = globCredentialHit(pathRe, ctx);
+    if (hit === "root" || (hit === "file" && access !== "meta")) {
+      return access === "meta" ? grey(`glob may cover credential store (${text})`) : deny(`glob may cover credential store (${text})`);
     }
+    if (hit && access !== "meta") return grey(`glob may cover a directory holding credentials (${text})`);
     const lastRe = globToRegex(restSegs[restSegs.length - 1], ctx.caseInsensitive);
     const mayHitSecret = lastRe && SENSITIVE_SAMPLES.some((s) => lastRe.test(s));
     if (access === "read" && mayHitSecret) return grey(`glob may match secret files (${text})`);
@@ -296,7 +383,36 @@ function isFlag(text, dialect) {
   return false;
 }
 
-/** Split argv into flags and positionals, honouring `--` and flags that take a value. */
+// PowerShell switch parameters that commonly appear next to path parameters; used to tell whether an abbreviated
+// parameter name (`-pa`, `-r`, `-f`) is unambiguously a value-taking one.
+const PS_COMMON_SWITCHES = [
+  "-recurse", "-force", "-raw", "-wait", "-confirm", "-whatif", "-nonewline", "-passthru", "-append", "-noclobber",
+  "-asbytestream", "-verbose", "-debug", "-container", "-file", "-directory", "-hidden", "-readonly", "-system",
+  "-followsymlink", "-simplematch", "-casesensitive", "-list", "-notmatch", "-allmatches", "-quiet", "-descending",
+  "-unique",
+];
+
+/**
+ * Resolve a (possibly abbreviated) PowerShell parameter name against the value-taking names a handler knows.
+ * Returns {name, takesValue}: name is canonical when the abbreviation is unique, takesValue only when every
+ * candidate takes a value (an ambiguous switch/value abbreviation never swallows the following word).
+ */
+function resolvePwshParam(name, valueFlags) {
+  if (valueFlags.has(name)) return { name, takesValue: true };
+  const known = new Set([...valueFlags, ...PS_COMMON_SWITCHES]);
+  if (known.has(name)) return { name, takesValue: false };
+  if (name.length < 2 || name.startsWith("--")) return { name, takesValue: false };
+  const cands = [...known].filter((k) => k.startsWith(name));
+  if (cands.length === 0) return { name, takesValue: false };
+  const takesValue = cands.every((c) => valueFlags.has(c));
+  return { name: cands.length === 1 ? cands[0] : name, takesValue, candidates: cands };
+}
+
+/**
+ * Split argv into flags and positionals, honouring `--` and flags that take a value. Quoted flags are still flags:
+ * the shell strips the quotes before the program parses its argv (PowerShell cmdlets bind a quoted "-Path" as a
+ * plain string, which only makes this stricter).
+ */
 function splitArgs(words, { valueFlags = new Set(), dialect = "posix", attachedValue = true } = {}) {
   const flags = [];
   const positionals = [];
@@ -305,7 +421,21 @@ function splitArgs(words, { valueFlags = new Set(), dialect = "posix", attachedV
     const w = words[i];
     const t = w.text;
     if (!endOfFlags && t === "--") { endOfFlags = true; continue; }
-    if (!endOfFlags && isFlag(t, dialect) && !w.quoted) {
+    if (!endOfFlags && isFlag(t, dialect)) {
+      if (dialect === "pwsh" && t.startsWith("-") && !t.startsWith("--")) {
+        // -Name, -Name:Value, -Na (unique prefix)
+        const colon = t.indexOf(":");
+        const raw = (colon > 0 ? t.slice(0, colon) : t).toLowerCase();
+        const res = resolvePwshParam(raw, valueFlags);
+        let value = null;
+        if (colon > 0) {
+          const v = t.slice(colon + 1);
+          if (v) value = { ...w, text: v, raw: v };
+          else if (res.takesValue && i + 1 < words.length) { value = words[i + 1]; i += 1; }
+        } else if (res.takesValue && i + 1 < words.length) { value = words[i + 1]; i += 1; }
+        flags.push({ name: res.name, value, word: w, candidates: res.candidates });
+        continue;
+      }
       const eq = t.indexOf("=");
       const name = (eq > 0 ? t.slice(0, eq) : t).toLowerCase();
       let value = null;
@@ -340,7 +470,7 @@ function shortLetters(flags) {
 function isCatastrophicTarget(word, st, ctx) {
   const t = word.text;
   if (/--no-preserve-root/.test(t)) return true;
-  if (wordIsDynamic(word) && !homeOnlyExpansion(word)) return false;
+  if (wordIsDynamic(word) && !homeOnlyExpansion(word, ctx)) return false;
   const expanded = expandHomeAndEnv(t, ctx);
   // Strip trailing glob such as `/*`, `~/*`, `C:\*`
   const base = expanded.replace(/\*(?:\.\*)?$/, "") || (expanded.startsWith("/") ? "/" : expanded);
@@ -409,7 +539,8 @@ export function classifyCommand(command, opts) {
         }
       }
     }
-    const r = classifyStatement(s, st, { ...opts, dialect, depth });
+    const upstream = statements.filter((o) => o.pipeline === s.pipeline && o.pipeIndex < s.pipeIndex);
+    const r = classifyStatement(s, st, { ...opts, dialect, depth, upstream });
     result = worst(result, r);
     if (result.verdict === "deny") return result;
   }
@@ -423,7 +554,7 @@ function rawCatastrophicScan(command) {
     [/--no-preserve-root/, "rm --no-preserve-root"],
     [/\b(?:mkfs(?:\.\w+)?|diskpart|wipefs)\b/, "disk formatting"],
     [/\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|iex|invoke-expression|pwsh|powershell|python3?)\b/i, "download piped into an interpreter"],
-    [/(?:^|\s)-(?:encodedcommand|enc|ec)\s/i, "PowerShell -EncodedCommand"],
+    [/(?:^|\s)[-/](?:encodedcommand|enc|ec)(?:\s|:)/i, "PowerShell -EncodedCommand"],
   ];
   for (const [re, why] of pats) if (re.test(command)) return deny(`${why} (L0)`);
   return null;
@@ -444,6 +575,9 @@ function stripPrefixes(words, dialect) {
   let i = 0;
   let wrappers = [];
   let changed = true;
+  let invoked = false; // PowerShell `&` / `.` invocation operator: what follows is always a command, never an expression
+  let envSplit = false; // env -S re-splits a string into a new command line
+  let chdir = null; // env -C <dir>: the command runs in another directory
   while (changed && i < words.length) {
     changed = false;
     const w = words[i];
@@ -461,11 +595,16 @@ function stripPrefixes(words, dialect) {
       let j = i + 1;
       while (j < words.length) {
         const tj = words[j].text;
-        if (tj === "-i" || tj === "--ignore-environment" || tj === "-0") { j += 1; continue; }
-        if (tj === "-u" || tj === "--unset" || tj === "-C" || tj === "--chdir" || tj === "-S") { j += 2; continue; }
+        if (tj === "-i" || tj === "--ignore-environment" || tj === "-0" || tj === "--null" || tj === "-") { j += 1; continue; }
+        if (tj === "-u" || tj === "--unset") { j += 2; continue; }
+        if (/^-u./.test(tj) || tj.startsWith("--unset=")) { j += 1; continue; }
+        if (tj === "-S" || tj === "--split-string" || /^-S./.test(tj) || tj.startsWith("--split-string=") || /^-[i0]+S/.test(tj)) { envSplit = true; j = words.length; break; }
+        if (tj === "-C" || tj === "--chdir") { chdir = words[j + 1] || null; j += 2; continue; }
+        if (/^-C./.test(tj) || tj.startsWith("--chdir=")) { const v = tj.startsWith("--") ? tj.slice(8) : tj.slice(2); chdir = { ...words[j], text: v, raw: v }; j += 1; continue; }
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tj)) { const eq = tj.indexOf("="); assigns.push({ name: tj.slice(0, eq), value: tj.slice(eq + 1), word: words[j] }); j += 1; continue; }
         break;
       }
+      if (envSplit) { wrappers.push("env"); i = words.length; break; }
       if (j < words.length) { wrappers.push("env"); i = j; changed = true; continue; }
       break;
     }
@@ -503,9 +642,9 @@ function stripPrefixes(words, dialect) {
       changed = true;
       continue;
     }
-    if (dialect === "pwsh" && t === "&" ) { i += 1; changed = true; continue; }
+    if (dialect === "pwsh" && !invoked && (t === "&" || (t === "." && !w.quoted && i + 1 < words.length))) { invoked = true; i += 1; changed = true; continue; }
   }
-  return { words: words.slice(i), assigns, wrappers };
+  return { words: words.slice(i), assigns, wrappers, invoked, envSplit, chdir };
 }
 
 function checkAssignments(assigns) {
@@ -560,21 +699,36 @@ function classifyStatement(s, st, opts) {
     r = worst(r, pr);
   }
 
-  const { words, assigns, wrappers } = stripPrefixes(s.words, dialect);
+  const { words, assigns, wrappers, invoked, envSplit, chdir } = stripPrefixes(s.words, dialect);
   const ar = checkAssignments(assigns);
   if (ar && ar.verdict === "deny") return ar;
   r = worst(r, ar);
+  if (envSplit) return worst(r, grey("env -S splits a string into a new command line"));
+  if (chdir) {
+    // env -C <dir> cmd: the command's relative paths resolve against <dir>, not the current directory.
+    st = { ...st };
+    const cr = changeDirectory(chdir, st, ctx);
+    if (cr.verdict !== "approve") r = worst(r, cr);
+  }
 
   if (words.length === 0) {
     return r || approve("assignment only");
   }
 
-  // PowerShell expression / assignment statements: `$x = ...`, `$env:X = ...`, `$_.Name`, `"text"`, `1 + 2`
-  if (dialect === "pwsh") {
+  // PowerShell expression / assignment statements: `$x = ...`, `$env:X = ...`, `$_.Name`, `"text"`, `1 + 2`.
+  // After the `&` / `.` invocation operators the first word is always a command name, even when quoted.
+  if (dialect === "pwsh" && !invoked) {
     const first = words[0];
-    const isExpr = (first.expansions.length > 0 && first.text.startsWith("$")) || /^\d/.test(first.text) || first.quoted || (first.hasSub && first.text.startsWith(SUB_PLACEHOLDER));
+    const isExpr = (first.expansions.length > 0 && first.text.startsWith("$")) || /^\d/.test(first.text) || first.strLit || (first.hasSub && first.text.startsWith(SUB_PLACEHOLDER));
     if (isExpr) {
-      return worst(r, classifyPwshExpression(words, st, opts));
+      r = worst(r, classifyPwshExpression(words, st, opts, s));
+      if (r.verdict === "deny") return r;
+      // A string literal in command position is never run without `&`, but stay on the safe side for L0 names.
+      if (first.strLit && !wordIsDynamic(first)) {
+        const l0s = l0Statement(lowerHead(first.text), first, words.slice(1), words, st, opts);
+        if (l0s) r = worst(r, l0s);
+      }
+      return r;
     }
   }
 
@@ -591,10 +745,14 @@ function classifyStatement(s, st, opts) {
   argvLower[0] = name;
   const excluded = (opts.rules?.exclude || []).some((p) => matchesPrefix(argvLower, p));
 
-  const l0 = l0Statement(name, head, args, words, st, opts);
-  if (l0) {
-    if (l0.verdict === "deny") return l0;
-    r = worst(r, l0);
+  // L0 runs on the literal name and, in PowerShell, on the alias target too (`saps`/`start` -> Start-Process).
+  const aliasName = dialect === "pwsh" && PS_ALIASES[name] && !/\.(?:exe|com)$/i.test(head.text) ? PS_ALIASES[name] : null;
+  for (const n0 of aliasName && aliasName !== name ? [name, aliasName] : [name]) {
+    const l0 = l0Statement(n0, head, args, words, st, opts);
+    if (l0) {
+      if (l0.verdict === "deny") return l0;
+      r = worst(r, l0);
+    }
   }
   if (excluded) return worst(r, grey(`matches user excludeCommandPrefixes`));
   const allowed = (opts.rules?.allow || []).some((p) => matchesPrefix(argvLower, p));
@@ -623,13 +781,36 @@ function quoteForUser(words) {
   return words.map((w) => w.raw || w.text).join(" ");
 }
 
+/** powershell.exe / pwsh host parameter name: `/x` and `-x` are equivalent, `-x:value` binds a value. */
+function pwshHostParam(t) {
+  const m = /^[-/]([a-z?]+)(?::.*)?$/i.exec(t);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function isPwshEncodedParam(t) {
+  const p = pwshHostParam(t);
+  if (!p) return false;
+  return p === "ec" || p === "ea" || "encodedcommand".startsWith(p) || (p.length >= 2 && "encodedarguments".startsWith(p));
+}
+
+/** Start-Process -Verb RunAs in any spelling: `-Verb RunAs`, `-Verb:RunAs`, `-ve runas`, quoted values. */
+function startProcessElevates(lowerTexts) {
+  for (let i = 0; i < lowerTexts.length; i += 1) {
+    const m = /^-(ve|ver|verb)(?::(.*))?$/.exec(lowerTexts[i]);
+    if (!m) continue;
+    const value = m[2] !== undefined && m[2] !== "" ? m[2] : lowerTexts[i + 1] || "";
+    if (/^runas(?:user)?$/.test(value.replace(/^['"]|['"]$/g, ""))) return true;
+  }
+  return false;
+}
+
 function l0Statement(name, head, args, words, st, opts) {
   const ctx = opts.ctx;
   const dialect = opts.dialect;
   const texts = args.map((w) => w.text);
   const lowerTexts = texts.map((t) => t.toLowerCase());
 
-  if (PRIV_ESC.has(name) || (name === "start-process" && lowerTexts.some((t, i) => /^-verb$/i.test(t) && /^runas$/i.test(texts[i + 1] || ""))) || (name === "start-process" && lowerTexts.includes("-verb:runas"))) {
+  if (PRIV_ESC.has(name) || (name === "start-process" && startProcessElevates(lowerTexts))) {
     return deny(
       `Privilege escalation is never run by the agent (agy-fixpack L0). Ask the user to run this themselves in their own terminal: ${quoteForUser(words)}`,
     );
@@ -640,8 +821,8 @@ function l0Statement(name, head, args, words, st, opts) {
     if (NET_CAPABLE.has(name) || name === "python" || name === "python3" || name === "node") return deny("cloud metadata endpoint access (SSRF)");
   }
 
-  // Encoded PowerShell
-  if (SHELLS_PWSH.has(name) && lowerTexts.some((t) => /^-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)$/.test(t))) {
+  // Encoded PowerShell (`-enc`, `/enc`, `-EncodedCommand:<b64>`, any unambiguous prefix)
+  if (SHELLS_PWSH.has(name) && lowerTexts.some((t) => isPwshEncodedParam(t))) {
     return deny("PowerShell -EncodedCommand hides the executed code");
   }
 
@@ -679,7 +860,9 @@ function l0Statement(name, head, args, words, st, opts) {
   const isCmdDel = dialect === "cmd" && ["del", "erase", "rd", "rmdir"].includes(name);
   if (isRm || isPsDel || isCmdDel) {
     const { flags, positionals } = splitArgs(args, { dialect, valueFlags: new Set(["-path", "-literalpath", "-filter", "-include", "-exclude"]) });
-    const targets = [...positionals, ...flags.filter((f) => ["-path", "-literalpath"].includes(f.name) && f.value).map((f) => f.value)];
+    // Every flag value counts as a possible target (`-Path:C:\`, abbreviated `-pa:C:\`); only root/home/system
+    // directories are catastrophic, so values of other flags cannot cause false denies in practice.
+    const targets = [...positionals, ...flags.filter((f) => f.value).map((f) => f.value)];
     const letters = shortLetters(flags);
     const recursive = letters.has("r") || letters.has("R") || hasFlag(flags, "--recursive", "-recurse", "-rec", "/s") || name === "rd" || name === "rmdir";
     if (texts.some((t) => t === "--no-preserve-root")) return deny("rm --no-preserve-root");
@@ -743,9 +926,15 @@ function writePaths(words, st, ctx, access = "write") {
   return r;
 }
 
-function isVersionOrHelp(args) {
+function isVersionOrHelp(args, name = "") {
   if (args.length !== 1) return false;
-  return /^(?:--version|-version|-v|-V|version|--help|-help|-h|help|\/\?|-\?)$/.test(args[0].text);
+  const t = args[0].text;
+  // Shells and some interpreters treat -v / -h as "verbose" / an option and then read commands from stdin.
+  if (SHELLS_POSIX.has(name)) return t === "--version" || t === "--help";
+  if (SHELLS_PWSH.has(name)) return /^(?:--version|-version|-help|-\?|\/\?)$/i.test(t);
+  if (name === "cmd") return t === "/?";
+  if (/^python(?:\d+(?:\.\d+)?)?$/.test(name) || name === "py" || name === "ruby" || name === "irb") return /^(?:--version|-V|--help|-h)$/.test(t);
+  return /^(?:--version|-version|-v|-V|version|--help|-help|-h|help|\/\?|-\?)$/.test(t);
 }
 
 const PS_ALIASES = {
@@ -762,37 +951,79 @@ const PS_ALIASES = {
   group: "group-object", diff: "compare-object", compare: "compare-object", h: "get-history", history: "get-history",
 };
 
-function classifyPwshExpression(words, st, opts) {
+/**
+ * Find the top-level assignment operator of a PowerShell expression statement (`=`, `+=`, `-=`, `*=`, `/=`, `%=`,
+ * `??=`), skipping quoted strings and bracketed/braced/parenthesised parts. Returns {lhs, op, rhs} or null.
+ */
+function findPwshAssignment(text) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "`") { i += 1; continue; }
+    if (c === "'" || c === "‘" || c === "’") {
+      let j = i + 1;
+      for (; j < text.length; j += 1) {
+        if (text[j] === "'" && text[j + 1] === "'") { j += 1; continue; }
+        if (text[j] === "'" || text[j] === "’" || text[j] === "‘") break;
+      }
+      i = j;
+      continue;
+    }
+    if (c === '"' || c === "“" || c === "”") {
+      let j = i + 1;
+      for (; j < text.length; j += 1) {
+        if (text[j] === "`") { j += 1; continue; }
+        if (text[j] === '"' && text[j + 1] === '"') { j += 1; continue; }
+        if (text[j] === '"' || text[j] === "”" || text[j] === "“") break;
+      }
+      i = j;
+      continue;
+    }
+    if (c === "(" || c === "{" || c === "[") depth += 1;
+    else if (c === ")" || c === "}" || c === "]") depth = Math.max(0, depth - 1);
+    else if (c === "=" && depth === 0) {
+      if (text[i + 1] === "=") { i += 1; continue; }
+      if (/[!<>]/.test(text[i - 1] || "")) continue;
+      let k = i;
+      while (k > 0 && /[-+*/%?]/.test(text[k - 1])) k -= 1;
+      return { lhs: text.slice(0, k), op: text.slice(k, i + 1), rhs: text.slice(i + 1) };
+    }
+  }
+  return null;
+}
+
+function classifyPwshExpression(words, st, opts, s) {
   let r = approve("PowerShell expression");
   const sub = classifySubs(words, opts, st);
-  if (sub) r = worst(r, sub);
-  // `$env:X = value`
-  const first = words[0];
-  const envSet = /^\$env:([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|$)/i.exec(first.text);
-  if (envSet && (first.text.includes("=") || (words[1] && words[1].text.startsWith("=")))) {
-    const name = envSet[1].toUpperCase();
-    if (ENV_DENY.has(name)) return deny(`$env:${envSet[1]} library injection`);
-    if (ENV_GREY.has(name)) r = worst(r, grey(`sets $env:${envSet[1]}`));
-  }
-  if (words[1] && words[1].text === "=" ) {
-    const m = /^\$env:([A-Za-z_][A-Za-z0-9_]*)$/i.exec(first.text);
-    if (m) {
-      const name = m[1].toUpperCase();
-      if (ENV_DENY.has(name)) return deny(`$env:${m[1]} library injection`);
-      if (ENV_GREY.has(name)) r = worst(r, grey(`sets $env:${m[1]}`));
-    }
-    // RHS may be a pipeline: `$x = Get-Content a.txt`
-    const rhs = words.slice(2);
-    if (rhs.length > 0 && !wordIsDynamic(rhs[0]) && /^[a-z]/i.test(rhs[0].text) && !rhs[0].quoted) {
-      const fake = { words: rhs, redirects: [], pipeline: 0, pipeIndex: 0, background: false, connector: "" };
-      r = worst(r, classifyStatement(fake, st, opts));
-    }
-    return r;
+  if (sub) {
+    if (sub.verdict === "deny") return sub;
+    r = worst(r, sub);
   }
   for (const w of words) {
     if (w.scriptblock !== null && !w.hashtable) r = worst(r, grey("script block in expression"));
     if (/^\[[^\]]+\]::/.test(w.text)) r = worst(r, grey(".NET static member access"));
     if (w.methodCall) r = worst(r, grey("method call"));
+  }
+  const first = words[0];
+  const last = words[words.length - 1];
+  // Re-read the statement verbatim so `$x=iex "a"`, `${env:X} = ...`, `$a += & "cmd"` are all seen the same way.
+  const text = s && typeof s.source === "string" && Number.isInteger(first.begin) && Number.isInteger(last.end)
+    ? s.source.slice(first.begin, last.end)
+    : words.map((w) => w.raw || w.text).join(" ");
+  const asg = findPwshAssignment(text);
+  if (!asg) return r;
+  for (const m of asg.lhs.matchAll(/\$\{?env:([A-Za-z_][A-Za-z0-9_]*)/gi)) {
+    const name = m[1].toUpperCase();
+    if (ENV_DENY.has(name)) return deny(`$env:${m[1]} library injection`);
+    if (ENV_GREY.has(name)) r = worst(r, grey(`sets $env:${m[1]}`));
+  }
+  if (/^\s*\[/.test(asg.lhs) || /\$\{(?!env:)/i.test(asg.lhs)) r = worst(r, grey("typed or provider-qualified assignment"));
+  // The right-hand side is a full statement (pipeline, `& cmd`, `iex ...`, another expression): classify it as one.
+  const rhs = asg.rhs.trim();
+  if (rhs) {
+    const inner = classifyCommand(rhs, { ...opts, dialect: "pwsh", depth: (opts.depth || 0) + 1, base: st.base, baseUnknown: st.baseUnknown });
+    if (inner.verdict === "deny") return inner;
+    r = worst(r, inner);
   }
   return r;
 }
@@ -806,8 +1037,12 @@ function scriptblockIsPure(src, opts, st) {
     const words = s.words;
     if (words.length === 0) continue;
     const first = words[0];
-    const isExpr = first.text.startsWith("$") || first.quoted || /^[-\d"'(]/.test(first.raw) || first.hasSub;
-    if (!isExpr) {
+    // A backtick-escaped bareword (i`ex) is a command name, not an expression; only real string literals are.
+    const isExpr = first.text.startsWith("$") || first.strLit || /^[-\d]/.test(first.text) || (first.hasSub && first.text.startsWith(SUB_PLACEHOLDER));
+    if (isExpr) {
+      // Assignments inside the block (`$x = iex ...`) are classified like top-level expression statements.
+      if (classifyPwshExpression(words, st, opts, s).verdict !== "approve") return false;
+    } else {
       // allow nested pure cmdlets like `Write-Output $_.Name` or `"{0}" -f $_`
       const name = lowerHead(first.text);
       if (!["write-output", "write-host", "echo"].includes(name)) return false;
@@ -820,7 +1055,6 @@ function scriptblockIsPure(src, opts, st) {
         if (inner.verdict !== "approve") return false;
       }
     }
-    if (words.some((w) => w.text === "=" ) && !/^\$(?:_|psitem)?[A-Za-z_]*$/i.test(first.text)) return false;
   }
   return true;
 }
@@ -831,7 +1065,7 @@ function changeDirectory(target, st, ctx) {
     return approve("cd home");
   }
   if (target.text === "-") { st.baseUnknown = true; return approve("cd -"); }
-  if (wordIsDynamic(target) && !homeOnlyExpansion(target)) {
+  if (wordIsDynamic(target) && !homeOnlyExpansion(target, ctx)) {
     st.baseUnknown = true;
     return approve("cd to dynamic directory");
   }
@@ -860,11 +1094,11 @@ function l1Statement(name, head, args, st, opts, wrappers) {
       const tool = bin.startsWith("gradle") ? "gradle" : "mvn";
       return l1Statement(tool, { ...head, text: tool }, args, st, opts, wrappers);
     }
-    if (isVersionOrHelp(args) && isInWorkspace(ctx, resolvePath(head.text, ctx, st.base))) return approve("workspace binary --version/--help");
+    if (isVersionOrHelp(args, bin) && isInWorkspace(ctx, resolvePath(head.text, ctx, st.base))) return approve("workspace binary --version/--help");
     return grey(`executes a file by path (${head.text})`);
   }
 
-  if (isVersionOrHelp(args)) return approve(`${name} ${args[0].text}`);
+  if (isVersionOrHelp(args, name)) return approve(`${name} ${args[0].text}`);
 
   // PowerShell alias normalisation (only when the dialect is pwsh)
   let n = name;
@@ -884,23 +1118,42 @@ function l1Statement(name, head, args, st, opts, wrappers) {
     if (idx >= 0 && args[idx + 1]) {
       return classifyCommand(args[idx + 1].text, { ...opts, dialect: "posix", depth: (opts.depth || 0) + 1, base: st.base, baseUnknown: st.baseUnknown });
     }
-    if (isVersionOrHelp(args)) return approve(`${n} --version`);
+    if (isVersionOrHelp(args, n)) return approve(`${n} --version`);
     if (args.some((w) => w.text === "-n") && args.length >= 2) return readPaths(args.filter((w) => !w.text.startsWith("-")), st, ctx);
     return grey(`runs a shell script (${n})`);
   }
   if (SHELLS_PWSH.has(n)) {
-    const { flags, positionals } = splitArgs(args, { dialect: "pwsh", valueFlags: new Set(["-executionpolicy", "-ep", "-ex", "-file", "-f", "-workingdirectory", "-wd", "-outputformat", "-of", "-inputformat", "-if", "-configurationname", "-settingsfile", "-windowstyle", "-w", "-version"]), attachedValue: false });
-    if (flags.some((f) => /^-(?:file|f)$/.test(f.name))) return grey("runs a PowerShell script file");
-    const ci = args.findIndex((w) => /^-(?:c|command|co|com|comm|comma|comman)$/i.test(w.text));
-    if (ci >= 0) {
-      const inner = args.slice(ci + 1).map((w) => (w.quoted ? w.text : w.raw || w.text)).join(" ");
-      if (inner.trim() === "-") return grey("PowerShell reading commands from stdin");
-      return classifyCommand(inner, { ...opts, dialect: "pwsh", depth: (opts.depth || 0) + 1, base: st.base, baseUnknown: st.baseUnknown });
-    }
-    if (positionals.length > 0) {
-      const inner = positionals.map((w) => (w.quoted ? w.text : w.raw || w.text)).join(" ");
-      if (/\.ps1$/i.test(positionals[0].text)) return grey("runs a PowerShell script file");
-      return classifyCommand(inner, { ...opts, dialect: "pwsh", depth: (opts.depth || 0) + 1, base: st.base, baseUnknown: st.baseUnknown });
+    // Host parameters accept `-x`, `/x` and any unambiguous prefix; anything not understood is grey, and a host
+    // without an inline command reads commands from stdin.
+    const HOST_VALUE = ["executionpolicy", "workingdirectory", "outputformat", "inputformat", "configurationname", "settingsfile", "windowstyle", "version", "psconsolefile", "custompipename"];
+    const HOST_VALUE_ALIASES = new Set(["ep", "ex", "wd", "of", "if", "w", "v", "ver"]);
+    const HOST_SWITCH = ["noprofile", "nologo", "noninteractive", "sta", "mta", "login", "nop", "noprofileloadtime"];
+    const inlineCode = (from) => args.slice(from).map((w) => (w.quoted ? w.text : w.raw || w.text)).join(" ");
+    for (let k = 0; k < args.length; k += 1) {
+      const w = args[k];
+      const p = pwshHostParam(w.text);
+      if (p === null || w.text === "-") {
+        if (w.text === "-") return grey("PowerShell reading commands from stdin");
+        // First positional: implicit -Command (Windows PowerShell) / -File (PowerShell 7).
+        if (/\.ps1$/i.test(w.text)) return grey("runs a PowerShell script file");
+        return classifyCommand(inlineCode(k), { ...opts, dialect: "pwsh", depth: (opts.depth || 0) + 1, base: st.base, baseUnknown: st.baseUnknown });
+      }
+      const hasColonValue = /:./.test(w.text.slice(1));
+      if (p === "c" || (p.length >= 2 && "command".startsWith(p))) {
+        const inner = hasColonValue ? [w.text.slice(w.text.indexOf(":") + 1), inlineCode(k + 1)].join(" ") : inlineCode(k + 1);
+        if (inner.trim() === "-" || inner.trim() === "") return grey("PowerShell reading commands from stdin");
+        return classifyCommand(inner, { ...opts, dialect: "pwsh", depth: (opts.depth || 0) + 1, base: st.base, baseUnknown: st.baseUnknown });
+      }
+      if ("file".startsWith(p)) return grey("runs a PowerShell script file");
+      if (isPwshEncodedParam(w.text)) return grey("PowerShell encoded command");
+      if (p.length >= 3 && "noexit".startsWith(p)) return grey("PowerShell -NoExit keeps an interactive session");
+      if (p.length >= 2 && "interactive".startsWith(p)) return grey("interactive PowerShell");
+      if (HOST_VALUE_ALIASES.has(p) || HOST_VALUE.some((v) => v.startsWith(p) && p.length >= 2)) {
+        if (!hasColonValue) k += 1;
+        continue;
+      }
+      if (HOST_SWITCH.some((v) => v.startsWith(p)) || (p.length >= 2 && "noninteractive".startsWith(p))) continue;
+      return grey(`unknown PowerShell host parameter (${w.text})`);
     }
     return grey("interactive PowerShell");
   }
@@ -921,8 +1174,16 @@ function l1Statement(name, head, args, st, opts, wrappers) {
     const inner = args.slice(j);
     if (inner.length === 0) return approve("xargs echo");
     const innerName = lowerHead(inner[0].text);
-    if (READ_COMMANDS.has(innerName) || META_COMMANDS.has(innerName) || ["grep", "rg", "egrep", "fgrep", "echo", "printf", "basename", "dirname"].includes(innerName)) {
-      return worst(approve("xargs read"), readPaths(inner.slice(1).filter((w) => !w.text.startsWith("-")), st, ctx, "meta"));
+    const nameOnly = ["echo", "printf", "basename", "dirname"].includes(innerName) || META_COMMANDS.has(innerName);
+    if (nameOnly || READ_COMMANDS.has(innerName) || ["grep", "rg", "egrep", "fgrep"].includes(innerName)) {
+      // The subcommand's own arguments (rg --pre, sort -o, ...) are vetted like a statement of their own.
+      const fake = { words: inner, redirects: [], pipeline: 0, pipeIndex: 0, background: false, connector: "" };
+      const ir = classifyStatement(fake, { ...st }, { ...opts, upstream: [] });
+      if (ir.verdict !== "approve") return ir;
+      // File names arrive on stdin: reading their content is L1 only when the producer lists workspace files.
+      const fromFile = args.slice(0, j).some((w) => /^(?:-a|--arg-file)/.test(w.text));
+      if (!nameOnly && (fromFile || !upstreamListsSafeFiles(opts.upstream, st, opts))) return grey(`xargs ${innerName} reads files named on stdin`);
+      return approve("xargs read");
     }
     return grey(`xargs runs ${innerName}`);
   }
@@ -964,6 +1225,8 @@ function l1Statement(name, head, args, st, opts, wrappers) {
   if (READ_COMMANDS.has(n)) {
     const skip = READ_COMMANDS.get(n);
     const valueFlags = new Set(["-n", "-c", "--lines", "--bytes", "-s", "-w", "--width", "-f", "--from-file", "-t", "-k", "--key", "-o", "--output", "-d", "--delimiter", "-i", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile", "-L", "--tabsize", "-e", "-b", "-g"]);
+    // yq -i is the boolean in-place switch (jq's -i does not exist), so it must not swallow the expression.
+    if (n === "yq") valueFlags.delete("-i");
     const { flags, positionals } = splitArgs(args, { dialect, valueFlags });
     if (n === "sort" && flags.some((f) => f.name === "-o" || f.name === "--output")) {
       const out = flags.find((f) => f.name === "-o" || f.name === "--output").value;
@@ -1028,7 +1291,8 @@ function classifyPure(n, args, st, opts) {
           if (ENV_DENY.has(up)) return deny(`${m[1]}= library injection`);
           if (ENV_GREY.has(up)) r = worst(r, grey(`sets ${m[1]}`));
         } else if (n === "set" && opts.dialect === "cmd" && !/^\/[ap]$/i.test(x.text)) {
-          if (SECRETISH_NAME_RE.test(x.text)) r = worst(r, grey("prints secret-looking variables"));
+          // `set A` prints every variable whose name starts with A (AWS_SECRET_ACCESS_KEY, API_KEY, ...).
+          r = worst(r, grey(`set ${x.text} prints all variables starting with that prefix`));
         }
       }
       return r;
@@ -1077,6 +1341,9 @@ function parseGit(args) {
       continue;
     }
     if (t.startsWith("--git-dir=") || t.startsWith("--work-tree=") || t.startsWith("--exec-path=") || t.startsWith("--config-env=")) { globals.push({ flag: t.split("=")[0], value: { ...args[i], text: t.split("=").slice(1).join("=") } }); continue; }
+    // Glued forms (`-ccore.fsmonitor=x`, `-C../repo`) are treated like their separate spelling.
+    if (/^-c./.test(t)) { globals.push({ flag: "-c", value: { ...args[i], text: t.slice(2) } }); continue; }
+    if (/^-C./.test(t)) { globals.push({ flag: "-C", value: { ...args[i], text: t.slice(2), raw: t.slice(2) } }); continue; }
     if (t.startsWith("-")) { globals.push({ flag: t }); continue; }
     break;
   }
@@ -1130,6 +1397,16 @@ function classifyGit(args, st, opts) {
     if (out) { const r = checkPathWord({ text: out, raw: out, quoted: false, glob: false, expansions: [], subs: [], scriptblock: null, hasSub: false }, "write", local, ctx); if (r.verdict !== "approve") return r; }
   }
   if (hasAny("--ext-diff", "--textconv") && ["diff", "log", "show"].includes(sub)) return grey("git external diff/textconv runs configured programs");
+  // Options that name a program to run on the remote side or locally, and ext:: transports.
+  if (t.some((x) => /^--(?:upload-pack|receive-pack|exec)(?:=|$)/.test(x)) || ((sub === "ls-remote" || sub === "clone" || sub === "archive") && t.some((x) => /^-u/.test(x)))) {
+    return grey(`git ${sub} with a custom remote program`);
+  }
+  if (t.some((x) => /^ext::/i.test(x))) return grey("git ext:: transport runs a command");
+  if (sub === "diff" && hasAny("--no-index")) {
+    // Plain file comparison: both files' contents are printed.
+    const files = rest.filter((w) => !w.text.startsWith("-") || w.text === "-");
+    return worst(approve("git diff --no-index"), readPaths(files, local, ctx, "read"));
+  }
 
   if (GIT_READ.has(sub)) {
     if (sub === "fsck" && hasAny("--lost-found")) return grey("git fsck --lost-found writes");
@@ -1211,6 +1488,7 @@ function classifyGit(args, st, opts) {
   }
   if (["merge", "rebase", "cherry-pick", "revert", "filter-branch", "filter-repo", "replace", "update-ref", "symbolic-ref", "archive", "send-email", "request-pull", "daemon", "http-backend", "credential", "clone", "lfs"].includes(sub)) {
     if (sub === "clone") {
+      if (t.some((x) => /^(?:-c|--config|--template)(?:=|$)|^-c./.test(x))) return grey("git clone with injected configuration/template");
       const target = rest.filter((w) => !w.text.startsWith("-"))[1];
       if (target) { const r = checkPathWord(target, "write", local, ctx); return r.verdict === "approve" ? approve("git clone into workspace") : r; }
       return approve("git clone into cwd");
@@ -1302,9 +1580,12 @@ function classifyNodePm(pm, args, st, opts) {
       return !action || ["get", "list", "ls"].includes(action) ? approve(`${pm} config get`) : grey(`${pm} config ${action}`);
     }
     if (sub === "audit" && rest.some((w) => w.text === "fix")) return grey(`${pm} audit fix rewrites dependencies`);
+    // `pkg set scripts.test=...` rewrites what `npm test` runs; only reads are L1.
+    if (sub === "pkg") return /^get$/i.test(restPos[0]?.text || "") ? approve(`${pm} pkg get`) : grey(`${pm} pkg ${restPos[0]?.text || ""}`);
     if (sub === "cache") return restPos[0] && /^(?:verify|ls|list|dir|path)$/.test(restPos[0].text) ? approve(`${pm} cache ${restPos[0].text}`) : grey(`${pm} cache ${restPos[0]?.text || ""}`);
     if (sub === "pack" && !rest.some((w) => w.text === "--dry-run")) return approve(`${pm} pack`);
-    if (sub === "create" || sub === "init") return restPos.length > 0 && sub === "create" ? grey(`${pm} create downloads a template`) : approve(`${pm} ${sub}`);
+    // `npm init <initializer>` runs `create-<initializer>` from the registry, just like `create`.
+    if (sub === "create" || sub === "init") return restPos.length > 0 ? grey(`${pm} ${sub} downloads and runs a template`) : approve(`${pm} ${sub}`);
     if (sub === "workspace" || sub === "workspaces" || sub === "-r" || sub === "recursive") {
       // yarn workspace <name> <cmd>  /  pnpm -r <cmd>
       const inner = sub === "workspace" ? rest.slice(1) : rest;
@@ -1333,7 +1614,7 @@ function classifyNodePm(pm, args, st, opts) {
 function classifyPython(n, args, st, opts) {
   const t = args.map((w) => w.text);
   if (t.length === 0) return grey("interactive Python");
-  if (isVersionOrHelp(args) || t[0] === "-V" || t[0] === "-VV") return approve("python --version");
+  if (isVersionOrHelp(args, n) || t[0] === "-V" || t[0] === "-VV") return approve("python --version");
   let i = 0;
   while (i < t.length && (/^-[BbdEhiIOPqRsSuvWx]+$/.test(t[i]) || /^-\d+(?:\.\d+)?(?:-\d+)?$/.test(t[i]))) i += 1;
   if (t[i] === "-W" || t[i] === "-X") i += 2;
@@ -1368,9 +1649,21 @@ function classifyPip(args, st, opts) {
   if (sub === "install") {
     const rt = rest.map((w) => w.text);
     if (rt.some((x) => x === "--user" || x === "--target" || x === "-t" || x === "--prefix" || x === "--root" || x === "--break-system-packages" || x.startsWith("--index-url") || x.startsWith("-i") || x.startsWith("--extra-index-url") || x.startsWith("--trusted-host"))) return grey("pip install with registry/target override");
+    if (rt.some((x) => /^(?:-f|--find-links)/.test(x))) return grey("pip install with extra package sources");
     const pkgs = [];
     for (let k = 0; k < rt.length; k += 1) {
-      if (rt[k] === "-r" || rt[k] === "--requirement" || rt[k] === "-c" || rt[k] === "--constraint") { k += 1; continue; }
+      // Requirement/constraint files: a URL pulls an unreviewed package list; a path must be readable.
+      const req = /^(?:-[rc](.*)|--(?:requirement|constraint)(?:=(.*))?)$/.exec(rt[k]);
+      if (req) {
+        const glued = req[1] || req[2] || undefined;
+        const value = glued ?? rt[k + 1];
+        if (glued === undefined) k += 1;
+        if (!value) return grey("pip install requirement flag without file");
+        if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return grey(`pip install from a remote requirements file (${value})`);
+        const pr = checkPathWord(PLAIN_WORD(value), "read", st, opts.ctx);
+        if (pr.verdict !== "approve") return pr;
+        continue;
+      }
       if (rt[k] === "-e" || rt[k] === "--editable") { if (rt[k + 1] !== "." && !/^\.[\\/]/.test(rt[k + 1] || "")) pkgs.push(rt[k + 1]); k += 1; continue; }
       if (rt[k].startsWith("-")) continue;
       if (rt[k] === "." || /^\.[\\/]/.test(rt[k])) continue;
@@ -1485,7 +1778,20 @@ function classifyToolchain(n, args, st, opts) {
     return grey(`make ${targets.join(" ")}`);
   }
   if (["cmake", "ctest", "ninja", "meson", "bazel", "bazelisk", "buck2", "pants", "scons", "xmake", "premake5", "msbuild", "msbuild.exe", "devenv", "vcpkg", "conan"].includes(n)) {
-    if (n === "cmake") return t.includes("-P") || t.includes("-E") && /^(?:remove|remove_directory|rm)$/.test(t[t.indexOf("-E") + 1] || "") ? grey("cmake script/-E remove") : approve("cmake");
+    if (n === "cmake") {
+      if (t.includes("-P")) return grey("cmake -P runs a script");
+      const e = t.indexOf("-E");
+      if (e >= 0) {
+        // `cmake -E <tool>`: only a few side-effect-free / read / workspace-write tools are L1.
+        const tool = (t[e + 1] || "").toLowerCase();
+        const targs = args.slice(e + 2).filter((w) => !w.text.startsWith("-"));
+        if (["echo", "echo_append", "capabilities", "sleep", "true", "false", "environment"].includes(tool)) return tool === "environment" ? grey("cmake -E environment dumps the environment") : approve(`cmake -E ${tool}`);
+        if (["cat", "md5sum", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "compare_files"].includes(tool)) return worst(approve(`cmake -E ${tool}`), readPaths(targs, st, ctx, "read"));
+        if (["make_directory", "touch", "touch_nocreate"].includes(tool)) return worst(approve(`cmake -E ${tool}`), writePaths(targs, st, ctx));
+        return grey(`cmake -E ${tool}`);
+      }
+      return approve("cmake");
+    }
     if (n === "meson") return /^(?:compile|test|setup|configure|introspect|dist|init|rewrite|wrap|devenv|format|fmt)$/.test(sub) && !["devenv", "rewrite", "wrap"].includes(sub) ? approve(`meson ${sub}`) : grey(`meson ${sub}`);
     if (n === "bazel" || n === "bazelisk" || n === "buck2" || n === "pants") return /^(?:build|test|query|cquery|aquery|info|version|help|coverage|fetch|sync|lint|check|fmt|tidy|list|peek|dependencies|dependents|targets)$/.test(sub) ? approve(`${n} ${sub}`) : grey(`${n} ${sub}`);
     if (n === "vcpkg" || n === "conan") return /^(?:list|search|info|graph|inspect|profile|help|version|--version)$/.test(sub) || (sub === "install" && pos.length === 1) ? approve(`${n} ${sub}`) : grey(`${n} ${sub}`);
@@ -1550,7 +1856,7 @@ function classifyToolchain(n, args, st, opts) {
     }
     return grey(`brew ${sub}`);
   }
-  if (n === "php") return t[0] === "-l" || t[0] === "--syntax-check" || isVersionOrHelp(args) || t[0] === "-m" || t[0] === "-i" ? approve("php check/info") : grey("php runs code");
+  if (n === "php") return t[0] === "-l" || t[0] === "--syntax-check" || isVersionOrHelp(args, "php") || t[0] === "-m" || t[0] === "-i" ? approve("php check/info") : grey("php runs code");
   if (n === "swift") return /^(?:build|test|package)$/.test(sub) && !(sub === "package" && /^(?:publish|registry)$/.test(pos[1] || "")) ? approve(`swift ${sub}`) : grey(`swift ${sub}`);
   if (n === "xcodebuild") return t.some((x) => /^-(?:list|showBuildSettings|showsdks|version|showdestinations|showTestPlans)$/.test(x)) || pos.some((x) => /^(?:build|test|build-for-testing|test-without-building|clean|analyze)$/.test(x)) && !pos.some((x) => /^(?:archive|-exportArchive)$/.test(x)) ? approve("xcodebuild") : grey("xcodebuild");
   if (n === "xcrun") return /^(?:--show-sdk-path|--show-sdk-version|--find|simctl|xcodebuild|swift|clang|swiftc|llvm-cov|llvm-profdata|xctrace)$/.test(sub) && !(sub === "simctl" && /^(?:erase|delete|shutdown|boot|install|launch|uninstall|openurl)$/.test(pos[1] || "")) ? approve(`xcrun ${sub}`) : grey(`xcrun ${sub}`);
@@ -1564,7 +1870,7 @@ function classifyToolchain(n, args, st, opts) {
     return grey(`${n} ${sub}`);
   }
   if (n === "java" || n === "javac" || n === "kotlinc" || n === "kotlin" || n === "scala" || n === "groovy" || n === "jshell") {
-    return isVersionOrHelp(args) || t[0] === "-version" ? approve(`${n} -version`) : grey(`${n} runs/compiles code`);
+    return isVersionOrHelp(args, n) || t[0] === "-version" ? approve(`${n} -version`) : grey(`${n} runs/compiles code`);
   }
   if (n === "tsc" || n === "vitest" || n === "jest") return classifyJsDevTool(n, args, st, opts);
   return null;
@@ -1631,6 +1937,68 @@ function searchPathVerdict(paths, fileFlags, st, ctx) {
   return r;
 }
 
+const PLAIN_WORD = (text) => ({ text, raw: text, quoted: false, glob: false, expansions: [], subs: [], scriptblock: null, hasSub: false });
+
+/**
+ * A directory whose files may be content-read in bulk (find -exec cat, ... | xargs cat): readable without a
+ * credential/secret hit and neither $HOME nor one of its ancestors (which would sweep in ~/.ssh and friends).
+ */
+function bulkReadRootSafe(w, st, ctx) {
+  if (wordIsDynamic(w) && !homeOnlyExpansion(w, ctx)) return false;
+  if (st.baseUnknown && !isAbsoluteLike(w.text, ctx)) return false;
+  if (checkPathWord(w, "read", st, ctx).verdict !== "approve") return false;
+  const abs = resolvePath(expandHomeAndEnv(w.text, ctx), ctx, st.base);
+  const homes = [ctx.home, realpathMaybe(ctx, ctx.home)].filter(Boolean);
+  return !homes.some((h) => isAncestorOrSame(ctx, abs, h));
+}
+
+function findRoots(args) {
+  const t = args.map((w) => w.text);
+  const firstExpr = t.findIndex((x) => /^[-(!]/.test(x) && !/^-(?:H|L|P|O\d|D)$/.test(x));
+  return args.slice(0, firstExpr < 0 ? args.length : firstExpr).filter((w) => !/^-(?:H|L|P)$/.test(w.text));
+}
+
+/** True when every upstream pipeline stage only produces names of workspace files (or filters such names). */
+function upstreamListsSafeFiles(upstream, st, opts) {
+  if (!upstream || upstream.length === 0) return false;
+  const ctx = opts.ctx;
+  const dialect = opts.dialect;
+  const rootsOk = (ws) => (ws.length ? ws : [PLAIN_WORD(".")]).every((w) => bulkReadRootSafe(w, st, ctx));
+  return upstream.every((o) => {
+    if (o.redirects.some((r) => r.target && r.op.startsWith("<"))) return false;
+    const { words } = stripPrefixes(o.words, dialect);
+    if (words.length === 0 || wordIsDynamic(words[0])) return false;
+    const name = lowerHead(words[0].text);
+    const rest = words.slice(1);
+    const t = rest.map((w) => w.text);
+    if (name === "git") {
+      const g = parseGit(rest);
+      if (g.globals.length) return false;
+      const rt = g.rest.map((w) => w.text);
+      return g.sub === "ls-files" || (["diff", "show", "log"].includes(g.sub) && rt.some((x) => /^--name-(?:only|status)$/.test(x)))
+        || (g.sub === "grep" && rt.some((x) => /^(?:-l|--files-with-matches|--name-only|-L|--files-without-match)$/.test(x)))
+        || (g.sub === "ls-tree" && rt.includes("--name-only"));
+    }
+    if (name === "find") return rootsOk(findRoots(rest));
+    if (name === "fd" || name === "fdfind") return !t.some((x) => /^(?:-x|-X|--exec|--exec-batch)$/.test(x)) && rootsOk(rest.filter((w) => !w.text.startsWith("-")).slice(1));
+    if (name === "ls") return rootsOk(rest.filter((w) => !w.text.startsWith("-")));
+    if (["grep", "egrep", "fgrep", "rg"].includes(name)) {
+      const listing = t.some((x) => /^(?:--files|--files-with-matches|--files-without-match|-[a-zA-Z]*[lL][a-zA-Z]*)$/.test(x));
+      const { positionals } = splitArgs(rest, { dialect, valueFlags: new Set(["-e", "--regexp", "-f", "--file", "-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C", "--max-depth", "-d"]) });
+      const patternGiven = !t.includes("--files") && !t.some((x) => /^(?:-e|--regexp|-f|--file)(?:=|$)/.test(x));
+      const files = positionals.slice(patternGiven ? 1 : 0);
+      if (listing) return rootsOk(files);
+      // A pure line filter over the names coming from the previous stage.
+      return files.length === 0 && !t.some((x) => /^-[a-zA-Z]*[rR]/.test(x) || x === "--recursive");
+    }
+    if (["sort", "uniq", "head", "tail"].includes(name)) {
+      const { positionals } = splitArgs(rest, { dialect, valueFlags: new Set(["-n", "-c", "-k", "-t", "--lines", "--bytes", "--key", "-f", "-s", "-w"]) });
+      return positionals.length === 0 && !t.some((x) => /^(?:-o|--output)/.test(x));
+    }
+    return false;
+  });
+}
+
 function classifyFind(args, st, opts) {
   const ctx = opts.ctx;
   const t = args.map((w) => w.text);
@@ -1640,7 +2008,17 @@ function classifyFind(args, st, opts) {
       const end = t.findIndex((x, j) => j > k && (x === ";" || x === "+" || x === "\\;"));
       const inner = args.slice(k + 1, end < 0 ? undefined : end).filter((w) => w.text !== "{}");
       const innerName = lowerHead(inner[0]?.text || "");
-      if (READ_COMMANDS.has(innerName) || META_COMMANDS.has(innerName) || ["grep", "rg", "echo", "printf", "basename", "dirname"].includes(innerName)) continue;
+      const nameOnly = ["echo", "printf", "basename", "dirname"].includes(innerName) || META_COMMANDS.has(innerName);
+      if (nameOnly || READ_COMMANDS.has(innerName) || ["grep", "rg"].includes(innerName)) {
+        // The inner command's own arguments are vetted, and content reads need roots that exclude $HOME.
+        const fake = { words: inner, redirects: [], pipeline: 0, pipeIndex: 0, background: false, connector: "" };
+        const ir = classifyStatement(fake, { ...st }, { ...opts, upstream: [] });
+        if (ir.verdict !== "approve") return ir.verdict === "deny" ? ir : grey(`find -exec ${innerName}: ${ir.reason}`);
+        const roots = findRoots(args);
+        if (!nameOnly && !(roots.length ? roots : [PLAIN_WORD(".")]).every((w) => bulkReadRootSafe(w, st, ctx))) return grey(`find -exec ${innerName} reads files under a home-level or sensitive root`);
+        k = end < 0 ? t.length : end;
+        continue;
+      }
       return grey(`find -exec ${innerName}`);
     }
     if (/^-(?:fprint|fprint0|fprintf|fls)$/.test(t[k])) {
@@ -1677,14 +2055,21 @@ function classifySed(args, st, opts) {
       }
       continue;
     }
+    if (/^-[nrEsuz]+i/.test(x)) { inPlace = true; continue; } // -Ei, -ni.bak: everything after `i` is the suffix
     if (/^-[nrEsuz]+$/.test(x) || x === "--quiet" || x === "--silent" || x === "--regexp-extended" || x === "--posix" || x === "--debug" || x === "--null-data" || x === "--separate") {
       if (/i/.test(x.slice(1))) inPlace = true;
       continue;
     }
     if (x === "-e" || x === "--expression") { scripts.push(t[k + 1] || ""); scriptFromFlag = true; k += 1; continue; }
-    if (x === "-f" || x === "--file") { files.push(args[k + 1]); scriptFromFlag = true; k += 1; continue; }
+    // A sed script file can hold e/w/r commands we cannot see.
+    if (x === "-f" || x === "--file" || x.startsWith("--file=")) return grey("sed runs a script file");
     if (x.startsWith("--expression=")) { scripts.push(x.slice(13)); scriptFromFlag = true; continue; }
-    if (x.startsWith("-") && x.length > 1) continue;
+    if (/^-[nrEsuz]*e./.test(x)) { scripts.push(x.slice(x.indexOf("e") + 1)); scriptFromFlag = true; continue; } // glued -e'script'
+    if (/^-[nrEsuz]*e$/.test(x)) { scripts.push(t[k + 1] || ""); scriptFromFlag = true; k += 1; continue; } // -ne 'script'
+    if (/^-[nrEsuz]*f/.test(x)) return grey("sed runs a script file");
+    if (/^-[nrEsuz]*l/.test(x) || x === "--line-length" || x.startsWith("--line-length=")) { if (/^-[nrEsuz]*l$/.test(x) || x === "--line-length") k += 1; continue; }
+    if (x === "--sandbox" || x === "--follow-symlinks" || x === "--unbuffered" || x === "--binary" || x === "-b") continue;
+    if (x.startsWith("-") && x.length > 1) return grey(`sed option ${x} is not on the L1 list`);
     if (!scriptFromFlag && scripts.length === 0) { scripts.push(x); continue; }
     files.push(args[k]);
   }
@@ -1692,6 +2077,14 @@ function classifySed(args, st, opts) {
     if (/(?:^|[;{}\n])\s*(?:\d+|\$|\/(?:[^/\\]|\\.)*\/)?(?:\s*,\s*(?:\d+|\$|\/(?:[^/\\]|\\.)*\/))?\s*!?\s*[wWe](?:\s|$)|\/[gpiImMe0-9]*[we](?:\s|$|;)|s(.)(?:(?!\1).|\\.)*\1(?:(?!\1).|\\.)*\1[gpiImM0-9]*e/.test(s)) {
       return grey("sed script writes files or executes commands");
     }
+    // r/R read another file into the output; e/w/W after any address form (`1~2e`, `\%x%e`, `/re/Ie`). A lone
+    // e/w/W/r/R letter after an address character or separator is treated as such a command (fail closed).
+    const fileCmd = /(?:^|[;{}\n!,$/%~0-9IM\s])([rR])(?:\s+|(?=[/~.]))([^\n;]*)/.exec(s);
+    if (fileCmd && fileCmd[2].trim()) {
+      const pr = checkPathWord(PLAIN_WORD(fileCmd[2].trim()), "read", st, ctx);
+      return pr.verdict === "deny" ? pr : grey(`sed script reads another file (${fileCmd[2].trim()})`);
+    }
+    if (/(?:^|[;{}\n!,$/%~0-9IM\s])[ewW](?:\s|$)/.test(s)) return grey("sed script may write files or execute commands");
   }
   if (inPlace) return writePaths(files.filter(Boolean), st, ctx);
   return readPaths(files.filter(Boolean), st, ctx, "read");
@@ -1706,8 +2099,15 @@ function classifyAwk(args, st, opts) {
     const x = t[k];
     if (x === "-F" || x === "-v" || x === "--assign" || x === "--field-separator") { k += 1; continue; }
     if (/^-[Fv]./.test(x)) continue;
-    if (x === "-f" || x === "--file") { files.push(args[k + 1]); program = program ?? ""; k += 1; continue; }
-    if (x === "-i" || x === "--include" || x === "-l" || x === "--load" || x === "-E" || x === "--exec") return grey("awk extension/include");
+    // A program file can do anything a program string can (system(), getline, redirections).
+    if (x === "-f" || x === "--file" || /^-f./.test(x) || x.startsWith("--file=")) return grey("awk runs a program file");
+    if (x === "-e" || x === "--source" || x.startsWith("--source=")) {
+      const src = x.startsWith("--source=") ? x.slice(9) : t[k + 1] || "";
+      if (!x.startsWith("--source=")) k += 1;
+      program = (program || "") + "\n" + src;
+      continue;
+    }
+    if (x === "-i" || x === "--include" || x === "-l" || x === "--load" || x === "-E" || x === "--exec" || /^-[ilE]./.test(x)) return grey("awk extension/include");
     if (x.startsWith("-") && x.length > 1 && x !== "-") continue;
     if (program === null) { program = x; continue; }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(x)) continue;
@@ -1715,6 +2115,10 @@ function classifyAwk(args, st, opts) {
   }
   if (program && /\bsystem\s*\(|\|\s*getline|getline\s*<|\bprint[f]?\b[^;{}]*?(?:>{1,2}|\|)\s*["$a-zA-Z_(]|\bclose\s*\(|\bfflush\s*\(\s*"|"\s*\|\s*&?\s*(?:sh|bash)|\|&/.test(program)) {
     return grey("awk program runs commands or writes files");
+  }
+  // `getline var < "file"` reads arbitrary files; ENVIRON exposes secrets; @include/@load pull in code.
+  if (program && (/\bgetline\b[^;{}\n]*</.test(program) || /\bENVIRON\b|\bPROCINFO\b/.test(program) || /@(?:include|load|namespace)\b/.test(program))) {
+    return grey("awk program reads other files, the environment or extensions");
   }
   return readPaths(files.filter(Boolean), st, ctx, "read");
 }
@@ -1731,16 +2135,22 @@ function psArgs(args) {
   return splitArgs(args, { dialect: "pwsh", valueFlags: PS_PATH_PARAMS, attachedValue: false });
 }
 
+/** Value of the first flag naming one of `names` (canonical, or an ambiguous abbreviation that could mean one). */
 function psFlagValue(flags, ...names) {
   const set = new Set(names);
   for (const f of flags) {
-    const base = f.name.replace(/:.*$/, "");
-    if (set.has(base)) {
-      if (f.name.includes(":")) return { ...f.word, text: f.word.text.slice(f.word.text.indexOf(":") + 1) };
-      return f.value;
+    if (set.has(f.name) || (f.candidates || []).some((c) => set.has(c))) {
+      if (f.value) return f.value;
     }
   }
   return null;
+}
+
+/** Every value bound to one of `names` plus every positional: PowerShell binds `a, b` arrays and later positionals too. */
+function psPathArgs(flags, positionals, ...names) {
+  const set = new Set(names);
+  const vals = flags.filter((f) => f.value && (set.has(f.name) || (f.candidates || []).some((c) => set.has(c)))).map((f) => f.value);
+  return [...vals, ...positionals];
 }
 
 function classifyPwshCmdlet(n, args, st, opts) {
@@ -1750,31 +2160,44 @@ function classifyPwshCmdlet(n, args, st, opts) {
   if (opts.dialect !== "pwsh") return null;
   if (!/^[a-z]+-[a-z]+$/i.test(n) && !(opts.dialect === "pwsh" && ["mkdir", "md"].includes(n))) return null;
   const { flags, positionals } = psArgs(args);
-  const pathOf = () => psFlagValue(flags, "-path", "-literalpath", "-lp", "-pspath") || positionals[0];
+  const PATH_PARAMS = ["-path", "-literalpath", "-lp", "-pspath"];
+  const pathOf = () => psFlagValue(flags, ...PATH_PARAMS) || positionals[0];
+  // Every path-ish argument: `Get-Content a.txt, b.txt`, abbreviated parameters whose value stayed positional, ...
+  const allPaths = (...names) => psPathArgs(flags, positionals, ...(names.length ? names : PATH_PARAMS));
+  const envItems = (ws) => {
+    const env = ws.filter((w) => /^env:/i.test(w.text));
+    if (env.length === 0) return null;
+    if (env.length < ws.length) return grey("mixes env: items and paths");
+    return env.some((w) => SECRETISH_NAME_RE.test(w.text)) ? grey("reads a secret-looking env var") : approve("env read");
+  };
   switch (n) {
     case "get-content": {
-      const p = pathOf();
-      if (p && /^env:/i.test(p.text)) return SECRETISH_NAME_RE.test(p.text) ? grey("reads a secret-looking env var") : approve("env read");
-      return p ? readPaths([p], st, ctx, "read") : approve("Get-Content (pipeline)");
+      const ps = allPaths();
+      const env = envItems(ps);
+      if (env) return env;
+      return ps.length ? readPaths(ps, st, ctx, "read") : approve("Get-Content (pipeline)");
     }
     case "get-childitem": {
-      const p = pathOf();
-      if (p && /^env:\\?$/i.test(p.text)) return grey("environment dump");
-      if (p && /^env:/i.test(p.text)) return approve("env item");
-      if (p && /^(?:hk(?:lm|cu|cr|u|cc):|registry::|cert:|variable:|function:|alias:|wsman:)/i.test(p.text)) return /^cert:/i.test(p.text) ? grey("certificate store") : approve("provider listing");
-      return p ? readPaths([p], st, ctx, "meta") : approve("Get-ChildItem");
+      const ps = allPaths();
+      const p = ps[0];
+      if (ps.length === 1 && /^env:\\?$/i.test(p.text)) return grey("environment dump");
+      if (ps.length === 1 && /^env:/i.test(p.text)) return approve("env item");
+      if (ps.length === 1 && /^(?:hk(?:lm|cu|cr|u|cc):|registry::|cert:|variable:|function:|alias:|wsman:)/i.test(p.text)) return /^cert:/i.test(p.text) ? grey("certificate store") : approve("provider listing");
+      if (ps.some((w) => /^(?:env|cert):/i.test(w.text))) return grey("provider listing mixed with paths");
+      return ps.length ? readPaths(ps, st, ctx, "meta") : approve("Get-ChildItem");
     }
     case "get-item": case "get-itemproperty": case "get-itempropertyvalue": case "test-path": case "resolve-path": case "split-path": case "join-path": case "get-acl": case "get-filehash": case "format-hex": {
-      const p = pathOf();
-      if (p && /^env:/i.test(p.text)) return SECRETISH_NAME_RE.test(p.text) ? grey("reads a secret-looking env var") : approve("env read");
+      const ps = allPaths();
+      const env = envItems(ps);
+      if (env) return env;
       if (n === "join-path" || n === "split-path") return approve(n);
-      return p ? readPaths([p], st, ctx, n === "get-filehash" || n === "format-hex" ? "read" : "meta") : approve(n);
+      return ps.length ? readPaths(ps, st, ctx, n === "get-filehash" || n === "format-hex" ? "read" : "meta") : approve(n);
     }
     case "select-string": return classifySearch("select-string", args, st, opts);
     case "set-content": case "add-content": case "out-file": case "clear-content": case "export-csv": case "export-clixml": case "set-itemproperty": case "new-itemproperty": case "remove-itemproperty": {
-      const p = psFlagValue(flags, "-path", "-literalpath", "-lp", "-filepath") || positionals[0];
-      if (n.endsWith("itemproperty") && p && /^(?:hk(?:lm|cu|cr|u|cc):|registry::)/i.test(p.text)) return grey("registry write");
-      return p ? writePaths([p], st, ctx) : grey(`${n} without target path`);
+      const ps = allPaths("-path", "-literalpath", "-lp", "-pspath", "-filepath");
+      if (n.endsWith("itemproperty") && ps.some((p) => /^(?:hk(?:lm|cu|cr|u|cc):|registry::)/i.test(p.text))) return grey("registry write");
+      return ps.length ? writePaths(ps, st, ctx) : grey(`${n} without target path`);
     }
     case "new-item": case "mkdir": case "md": {
       const p = psFlagValue(flags, "-path", "-literalpath", "-lp") || positionals[0];
@@ -1790,19 +2213,29 @@ function classifyPwshCmdlet(n, args, st, opts) {
       return target ? writePaths([target], st, ctx) : approve("New-Item in cwd");
     }
     case "copy-item": case "move-item": case "rename-item": {
-      const src = pathOf();
-      const dst = psFlagValue(flags, "-destination", "-newname") || positionals[1];
+      // Positional binding: Path (0, may be an array), Destination/NewName (1).
+      const pathFlag = psFlagValue(flags, ...PATH_PARAMS);
+      const dstFlag = psFlagValue(flags, "-destination", "-newname");
+      let srcs;
+      let dsts;
+      if (pathFlag) { srcs = [pathFlag]; dsts = dstFlag ? [dstFlag, ...positionals] : positionals; }
+      else if (dstFlag) { srcs = positionals; dsts = [dstFlag]; }
+      else { srcs = positionals.length > 1 ? positionals.slice(0, -1) : positionals; dsts = positionals.length > 1 ? positionals.slice(-1) : []; }
       let r = approve(n);
-      if (src) r = worst(r, checkPathWord(src, n === "copy-item" ? "read" : "delete", st, ctx));
-      if (r.verdict === "deny") return r;
-      if (n === "move-item" || n === "rename-item") {
-        if (src) { const w = checkPathWord(src, "write", st, ctx); r = worst(approve(n), w); }
+      for (const src of srcs) {
+        r = worst(r, checkPathWord(src, n === "copy-item" ? "read" : "delete", st, ctx));
+        if (r.verdict === "deny") return r;
       }
-      if (dst) r = worst(r, n === "rename-item" && src ? checkPathWord({ ...dst, text: ctx.P.join(ctx.P.dirname(src.text), dst.text) }, "write", st, ctx) : checkPathWord(dst, "write", st, ctx));
+      if (n === "move-item" || n === "rename-item") {
+        r = approve(n);
+        for (const src of srcs) r = worst(r, checkPathWord(src, "write", st, ctx));
+      }
+      const src0 = srcs[0];
+      for (const dst of dsts) r = worst(r, n === "rename-item" && src0 ? checkPathWord({ ...dst, text: ctx.P.join(ctx.P.dirname(src0.text), dst.text) }, "write", st, ctx) : checkPathWord(dst, "write", st, ctx));
       return r;
     }
     case "remove-item": {
-      const targets = [psFlagValue(flags, "-path", "-literalpath", "-lp"), ...positionals].filter(Boolean);
+      const targets = allPaths("-path", "-literalpath", "-lp", "-pspath");
       const recursive = flags.some((f) => /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$/.test(f.name));
       let r = approve("Remove-Item");
       for (const w of targets) {
@@ -2020,6 +2453,87 @@ function isLocalUrl(u) {
   return /^(?:https?:\/\/)?(?:localhost|127\.\d+\.\d+\.\d+|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:[/?#]|$)/i.test(u);
 }
 
+function decodeURIComponentSafe(s) {
+  try { return decodeURIComponent(s); } catch { return null; }
+}
+
+// curl options that are harmless for a local GET: boolean short letters, and value options (output ones are checked).
+const CURL_BOOL_SHORT = new Set(["s", "S", "f", "L", "i", "I", "v", "k", "g", "N", "4", "6", "#", "q", "R", "Z"]);
+const CURL_VALUE_SHORT = new Set(["o", "m", "w", "A", "r", "X", "Y", "y", "z", "C"]);
+const CURL_BOOL_LONG = new Set([
+  "--silent", "--show-error", "--fail", "--fail-with-body", "--location", "--include", "--head", "--verbose", "--insecure",
+  "--compressed", "--globoff", "--no-buffer", "--http1.0", "--http1.1", "--http2", "--http2-prior-knowledge", "--http3",
+  "--ipv4", "--ipv6", "--no-progress-meter", "--progress-bar", "--remote-name", "--remote-name-all", "--remote-time",
+  "--create-dirs", "--no-keepalive", "--tcp-nodelay", "--raw", "--get", "--location-trusted", "--fail-early", "--parallel",
+]);
+const CURL_VALUE_LONG = new Set([
+  "--output", "--max-time", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time", "--write-out", "--user-agent",
+  "--range", "--request", "--speed-limit", "--speed-time", "--limit-rate", "--max-filesize", "--max-redirs", "--output-dir",
+  "--time-cond", "--continue-at", "--keepalive-time", "--expect100-timeout", "--parallel-max",
+]);
+
+/**
+ * curl: a strict option allowlist (short-option clusters like `-sSL`, glued values like `-o.git/x` or `-XPOST`) so that
+ * uploads, config files, proxies, cookie jars, unix sockets and arbitrary hosts never ride along a "localhost GET".
+ */
+function classifyCurl(args, st, opts) {
+  const ctx = opts.ctx;
+  const outputs = [];
+  const urls = [];
+  let method = "GET";
+  let remoteName = false;
+  const reads = [];
+  const onValue = (opt, value) => {
+    if (opt === "o" || opt === "--output") outputs.push(value);
+    else if ((opt === "w" || opt === "--write-out") && String(value?.text || "").startsWith("@")) reads.push({ ...value, text: value.text.slice(1), raw: value.text.slice(1) });
+    else if (opt === "--output-dir") outputs.push({ ...value, text: ctx.P.join(value.text, "__curl_out__") });
+    else if (opt === "X" || opt === "--request") method = String(value?.text || "").toUpperCase();
+  };
+  for (let k = 0; k < args.length; k += 1) {
+    const w = args[k];
+    const x = w.text;
+    if (x === "--") { for (const u of args.slice(k + 1)) urls.push(u.text); break; }
+    if (x.startsWith("--")) {
+      const eq = x.indexOf("=");
+      const name = eq > 0 ? x.slice(0, eq) : x;
+      if (CURL_BOOL_LONG.has(name) && eq < 0) { if (name.startsWith("--remote-name")) remoteName = true; continue; }
+      if (CURL_VALUE_LONG.has(name)) {
+        const value = eq > 0 ? { ...w, text: x.slice(eq + 1), raw: x.slice(eq + 1) } : args[k + 1];
+        if (!value) return grey(`curl ${name} without value`);
+        if (eq < 0) k += 1;
+        onValue(name, value);
+        continue;
+      }
+      return grey(`curl ${name} is not on the L1 option list`);
+    }
+    if (x.startsWith("-") && x.length > 1) {
+      for (let c = 1; c < x.length; c += 1) {
+        const letter = x[c];
+        if (CURL_BOOL_SHORT.has(letter)) { if (letter === "O") remoteName = true; continue; }
+        if (letter === "O") { remoteName = true; continue; }
+        if (CURL_VALUE_SHORT.has(letter)) {
+          const glued = x.slice(c + 1);
+          const value = glued ? { ...w, text: glued, raw: glued } : args[k + 1];
+          if (!value) return grey(`curl -${letter} without value`);
+          if (!glued) k += 1;
+          onValue(letter, value);
+          break;
+        }
+        return grey(`curl -${letter} is not on the L1 option list (data, headers, config, proxy or credentials)`);
+      }
+      continue;
+    }
+    urls.push(x);
+  }
+  if (!["GET", "HEAD"].includes(method)) return grey(`curl ${method} request`);
+  // Every URL (curl accepts host names without a scheme) must point at the local machine.
+  let r = urls.length > 0 && urls.every(isLocalUrl) ? approve("curl GET to localhost") : grey("curl network request");
+  for (const o of outputs) r = worst(r, o.text === "-" ? approve("stdout") : checkPathWord(o, "write", st, ctx));
+  for (const f of reads) { const pr = checkPathWord(f, "read", st, ctx); if (pr.verdict === "deny") return pr; r = worst(r, pr); }
+  if (remoteName && !baseWritable(st, ctx)) r = worst(r, grey("curl -O writes outside workspace"));
+  return r;
+}
+
 function classifyNetwork(n, args, st, opts) {
   const ctx = opts.ctx;
   const t = args.map((w) => w.text);
@@ -2038,6 +2552,18 @@ function classifyNetwork(n, args, st, opts) {
     return grey(`${n} connects to a remote host`);
   }
   // HTTP clients: only plain GETs to localhost are L1; everything else is grey (possible exfiltration/download).
+  // Non-HTTP URL schemes (file://, ftp://, dict://, ...) read local files or talk other protocols.
+  for (const w of args) {
+    if (/^file:/i.test(w.text)) {
+      const p = w.text.replace(/^file:(?:\/\/(?:localhost)?)?/i, "");
+      const pr = checkPathWord({ ...w, text: decodeURIComponentSafe(p) || p, raw: p }, "read", st, ctx);
+      return pr.verdict === "deny" ? pr : grey(`${n} reads a local file URL (${w.text})`);
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(w.text) && !/^https?:\/\//i.test(w.text)) return grey(`${n} non-HTTP URL (${w.text})`);
+  }
+  if (n === "curl") return classifyCurl(args, st, opts);
+  // wget short-option clusters with a glued value (`-qO/path`, `-P.git/hooks`) write files the loop below cannot see.
+  if (n === "wget" && args.some((w) => /^-[a-zA-Z]*[oOPai]./.test(w.text) && !w.text.startsWith("--") && !/^-[a-zA-Z]*O-$/.test(w.text))) return grey("wget option with a glued file value");
   const uploadFlags = /^(?:-d|--data(?:-\w+)?|-F|--form(?:-string)?|-T|--upload-file|-X|--request|--json|-u|--user|--post-data|--post-file|--body-data|--body-file|--method|-Method|-Body|-InFile|-Form|--header|-H|-Headers|-b|--cookie|-K|--config)$/i;
   if (t.some((x) => uploadFlags.test(x.split("=")[0]))) return grey(`${n} sends data or headers`);
   const urls = t.filter((x) => /^(?:https?:\/\/|localhost|127\.|\[::1\])/i.test(x));

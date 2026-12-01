@@ -31,6 +31,12 @@ export function findMatching(src, start, open, close, dialect) {
     const ch = src[i];
     if (dialect === "posix") {
       if (ch === "\\") { i += 1; continue; }
+      if (ch === "$" && src[i + 1] === "'") {
+        const d = decodeAnsiC(src, i);
+        if (!d) return -1;
+        i = d.end;
+        continue;
+      }
       if (ch === "'") { const j = src.indexOf("'", i + 1); if (j < 0) return -1; i = j; continue; }
       if (ch === '"') {
         let j = i + 1;
@@ -86,6 +92,46 @@ export function findMatching(src, start, open, close, dialect) {
 
 const GLOB_RE = /[*?[]/;
 
+const ANSI_C_SIMPLE = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
+
+/**
+ * Decode a bash ANSI-C quoted string `$'...'` starting at src[i] === "$".
+ * Returns {text, end} (end = index of the closing quote) or null when the string is unterminated or uses an
+ * escape that cannot be decoded safely (control-character escapes, NUL), so callers fail closed.
+ */
+export function decodeAnsiC(src, i) {
+  let text = "";
+  for (let j = i + 2; j < src.length; j += 1) {
+    const c = src[j];
+    if (c === "'") return { text, end: j };
+    if (c !== "\\") { text += c; continue; }
+    const e = src[j + 1];
+    if (e === undefined) return null;
+    const rest = src.slice(j + 1);
+    let m;
+    if (Object.prototype.hasOwnProperty.call(ANSI_C_SIMPLE, e)) {
+      text += ANSI_C_SIMPLE[e];
+      j += 1;
+    } else if ((m = /^x([0-9A-Fa-f]{1,2})/.exec(rest))) {
+      text += String.fromCharCode(parseInt(m[1], 16));
+      j += m[0].length;
+    } else if ((m = /^u([0-9A-Fa-f]{1,4})/.exec(rest)) || (m = /^U([0-9A-Fa-f]{1,8})/.exec(rest))) {
+      const cp = parseInt(m[1], 16);
+      if (cp > 0x10ffff) return null;
+      text += String.fromCodePoint(cp);
+      j += m[0].length;
+    } else if ((m = /^[0-7]{1,3}/.exec(rest))) {
+      text += String.fromCharCode(parseInt(m[0], 8) & 0xff);
+      j += m[0].length;
+    } else {
+      // `\cX` control characters and unknown escapes: refuse instead of guessing.
+      return null;
+    }
+    if (text.includes("\0")) return null;
+  }
+  return null;
+}
+
 /**
  * @param {string} src
  * @param {"posix"|"pwsh"|"cmd"} dialect
@@ -104,7 +150,12 @@ export function parseShell(src, dialect) {
 }
 
 class Builder {
-  constructor() {
+  constructor(src = null) {
+    // When `src` is given (PowerShell), words record their source span and statements keep the source so that
+    // expression statements can be re-read verbatim.
+    this.src = src;
+    this.at = 0;
+    this.wordBegin = 0;
     this.statements = [];
     this.pipeline = 0;
     this.pipeIndex = 0;
@@ -114,11 +165,17 @@ class Builder {
     this.pendingRedirect = null;
   }
   newStatement() {
-    return { words: [], redirects: [], pipeline: this.pipeline, pipeIndex: this.pipeIndex, background: false, connector: this.connector };
+    const s = { words: [], redirects: [], pipeline: this.pipeline, pipeIndex: this.pipeIndex, background: false, connector: this.connector };
+    if (this.src !== null) s.source = this.src;
+    return s;
   }
   pushWord() {
     if (!this.word.started) return;
     const w = finalizeWord(this.word);
+    if (this.src !== null) {
+      w.begin = this.wordBegin;
+      w.end = this.at;
+    }
     if (this.pendingRedirect) {
       this.pendingRedirect.target = w;
       this.cur.redirects.push(this.pendingRedirect);
@@ -285,11 +342,12 @@ function parsePosix(src) {
         continue;
       }
       if (src[i + 1] === "'") {
-        // ANSI-C quoting $'...'
-        const j = src.indexOf("'", i + 2);
-        if (j < 0) return { ok: false, reason: "unbalanced $'" };
-        b.add(src.slice(i + 2, j), { quoted: true, raw: src.slice(i, j + 1) });
-        i = j;
+        // ANSI-C quoting $'...': backslash escapes (\' \xNN \NNN \uNNNN ...) are decoded the way bash does.
+        const d = decodeAnsiC(src, i);
+        if (!d) return { ok: false, reason: "undecodable or unbalanced $'...' string" };
+        b.add(d.text, { quoted: true, raw: src.slice(i, d.end + 1) });
+        b.word.started = true;
+        i = d.end;
         continue;
       }
       const v = readPosixVar(src, i);
@@ -402,10 +460,12 @@ function readPwshVar(src, i) {
 }
 
 function parsePwsh(src) {
-  const b = new Builder();
+  const b = new Builder(src);
   const n = src.length;
   for (let i = 0; i < n; i += 1) {
     const ch = src[i];
+    b.at = i;
+    if (!b.word.started) b.wordBegin = i;
     if (ch === "`" && (src[i + 1] === "\n" || (src[i + 1] === "\r" && src[i + 2] === "\n"))) {
       i += src[i + 1] === "\r" ? 2 : 1;
       continue;
@@ -425,6 +485,8 @@ function parsePwsh(src) {
       continue;
     }
     if (ch === "'" || ch === "‘" || ch === "’") {
+      // A word that begins with a quote is a string literal; a backtick-escaped bareword (i`ex) is still a command name.
+      if (!b.word.started) b.word.strLit = true;
       let j = i + 1;
       let text = "";
       for (; j < n; j += 1) {
@@ -439,6 +501,7 @@ function parsePwsh(src) {
       continue;
     }
     if (ch === '"' || ch === "“" || ch === "”") {
+      if (!b.word.started) b.word.strLit = true;
       b.word.started = true;
       b.word.quoted = true;
       let j = i + 1;
@@ -545,8 +608,11 @@ function parsePwsh(src) {
       b.add("~");
       continue;
     }
+    // Unquoted commas build arrays (`Get-Content a.txt, b.txt`): every element is its own argument.
+    if (ch === ",") { b.pushWord(); continue; }
     b.add(ch);
   }
+  b.at = n;
   return b.finish();
 }
 
