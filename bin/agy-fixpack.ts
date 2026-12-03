@@ -31,6 +31,7 @@ Commands:
   feature     Install, uninstall, list, or configure any of the 10 features
   agy         Drop-in agy CLI wrapper (smart herdr reuse + headless -p compaction)
   daemon      Start Tier-2 headless daemon (30k-450k compaction, Keepalive, Safety)
+  history     List a pane's conversations across compactions and print an earlier one
   doctor      Audit toolchain, statusline, agy-shim, #1890 quota trap & cache TTL
   uninstall   Cleanly remove agy-fixpack hooks, rules, statusline & shim (or --feature)
   help        Show this help message
@@ -48,6 +49,7 @@ Global options (for agy-fixpack commands; 'agy' forwards all flags verbatim):
   feature     独立安装、卸载、查看或配置全部 10 项功能模块
   agy         100% 兼容原生 agy 的增强启动包装器 (智能复用 herdr + 无头 -p 压缩接力)
   daemon      启动 Tier-2 无头守护进程 (30k-450k 可调压缩、闭环保活、安全哨兵)
+  history     列出窗格在多次压缩中的各段会话，并可打印之前的某一段
   doctor      诊断工具链、状态栏、agy-shim、#1890 4倍配额陷阱与缓存存活率
   uninstall   干净还原全部插件配置与状态栏 (或配合 --feature <id> 卸载单项)
   help        显示本帮助信息
@@ -69,6 +71,7 @@ const LEADING_VALUE_FLAGS = new Set([
   "--preset",
   "--feature",
   "--set",
+  "--show",
 ]);
 
 function findSubcommand(args: readonly string[]): { cmd: string | null; idx: number } {
@@ -126,6 +129,11 @@ switch (first) {
   case "doctor":
     exitCode = await runDoctorCli(rest);
     break;
+  case "history": {
+    const { runHistoryCli } = await import("../src/cli/history.ts");
+    exitCode = await runHistoryCli(rest);
+    break;
+  }
   case "daemon": {
     const daemonMod = (await import("../src/cli/daemon.ts")) as {
       runDaemonCli?: (argv?: readonly string[]) => Promise<number>;

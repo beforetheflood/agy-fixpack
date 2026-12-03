@@ -148,6 +148,8 @@ The daemon reads session token counts from the transcript. When a session reache
 
 If the session does not write the summary, nothing is cleared: the session simply continues, and agy's own compaction (around ~506k tokens) remains the fallback. Compaction is postponed while you have unsent text in the input box or a turn is running.
 
+`/clear` also clears agy's screen, so the conversation before a compaction is no longer visible there. `agy-fixpack history` lists the conversations a pane went through, and `agy-fixpack history <pane> --show <generation>` prints an earlier one (inside a herdr pane, `<pane>` defaults to the current one).
+
 ### Headless `-p` runs
 
 `agy -p` runs need no `herdr`. When the run reaches your cap, a `PreInvocation` hook asks the session to write its handoff summary before the next model call. If it does, the run continues in a fresh generation that starts from the handoff and ends with your original task verbatim; `--conversation` / `-r` / `--resume` IDs are mapped across generations. If it does not, the run simply continues under agy's own compaction. In `-p` mode agy cannot ask you anything, so calls that would need confirmation are refused unless L1 or the L2 judge approves them.
@@ -156,6 +158,8 @@ If the session does not write the summary, nothing is cleared: the session simpl
 
 - Above `120k` tokens, idle sessions get light warm-up pings at a model-aware interval (`195s` Gemini 4, `270s` Claude), anchored to the last real model request. A ping that misses the cache tightens the interval to `120s` for that idle stretch; a miss at `120s` stops warming until your next turn. At most `maxPingsPerIdle` (default 5) pings per idle stretch.
 - **Idle-to-Compact** (optional, off by default; `compactOnMaxPings`): after keepalive has used its last ping and you are still away one more interval, the daemon compacts the session once, so your return does not re-read the whole context.
+- Pings are ordinary turns: agy shows `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` and the `OK` reply on screen and stores them in the transcript, because agy has no hidden input. Handoffs and session summaries leave them out.
+- Keepalive runs as long as agy runs. Closing the terminal window only detaches from herdr and agy keeps running there; quit agy (`/quit`) when you are done.
 - Keepalive, hooks and the daemon only act on `agy` sessions.
 
 ---
@@ -208,7 +212,12 @@ agy-fixpack feature config keepalive --set compactOnMaxPings=true
 # Run the daemon yourself (`agy-fixpack agy` normally starts it)
 agy-fixpack daemon
 agy-fixpack daemon --once --json
+
+# Conversations a pane went through across compactions
+agy-fixpack history
 ```
+
+Restarting herdr (`hc server restart`) disconnects every attached pane. agy keeps running in each one; reconnect with `hc attach <pane>`. Restart it from a normal terminal, not from inside an agy pane or an agent's command: the herdr server hands its own environment (for example `TERM=dumb` from agy's tool shell) to every pane it starts later.
 
 ---
 
@@ -230,7 +239,7 @@ agy-fixpack feature uninstall <featureId>
 | `auto-approve` | T1 | On | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`; optional L2 judge and L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec`, `judgeStage2ReasoningEffort`; prefix rules `allowCommandPrefixes` / `excludeCommandPrefixes` (`;`-separated) |
 | `rules` | T1 | On | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `narrateProgress` |
 | `stop-guard` | T1 | Off | `enabled=true\|false`, `verifyCmd=auto\|<command>\|""` |
-| `session-binding` | T1 | On | `enabled=true\|false` (reads `HC_TERMINAL_ID` and `HERDR_PANE_ID`) |
+| `session-binding` | T1 | On | `enabled=true\|false` (reads `HC_TERMINAL_ID` and `HERDR_PANE_ID`; runs on `SessionStart` and before each model call, so resumed sessions are bound too; subagents are ignored) |
 | `agy-shim` | T2 | Off | `enabled=true\|false` (wrapper named `agy` placed first on your PATH) |
 | `compaction` | T2 | On | `contextCap=400000` (`30000–450000`), `rawUserTailTokens=20000`, `summaryTimeoutMs=60000` (how long the session may take to write its summary), `strategy=clear-splice\|native-compact` |
 | `keepalive` | T2 | On | `enabled=true\|false`, `intervalsSec=195`, `maxPingsPerIdle=5`, `minTokensRoi=120000`, `compactOnMaxPings=false` (Idle-to-Compact) |

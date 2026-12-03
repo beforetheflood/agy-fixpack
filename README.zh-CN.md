@@ -147,6 +147,8 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 
 如果会话没有写出摘要，就什么都不清除：会话照常继续，agy 自己的压缩（约 ~506k token）仍然兜底。输入框里有你没发出的文字、或者正在跑一轮对话时，压缩会推迟。
 
+`/clear` 也会清空 agy 的界面，压缩前的对话在界面上就看不到了。`agy-fixpack history` 会列出一个窗格经历过的各段会话，`agy-fixpack history <窗格> --show <代数>` 可以打印之前的某一段（在 herdr 窗格里运行时，`<窗格>` 默认是当前窗格）。
+
 ### 无头 `-p` 运行
 
 `agy -p` 不需要 `herdr`。运行达到上限时，`PreInvocation` Hook 会在下一次模型调用前请会话写交接摘要。写出来了，就在新的一代里从交接继续，交接末尾逐字附上你的原始任务；`--conversation` / `-r` / `--resume` 的 ID 会跨代映射。没写出来，运行就在 agy 自己的压缩机制下照常继续。`-p` 模式下 agy 无法询问你，所以需要确认的调用除非被 L1 或 L2 裁判放行，否则会被拒绝。
@@ -155,6 +157,8 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 
 - 上下文超过 `120k` 时，按模型选择间隔（Gemini 4 `195s`，Claude `270s`）向空闲会话发轻量保活请求，计时以最近一次真实模型请求为起点。某次保活没命中缓存，这段空闲期内间隔缩短到 `120s`；在 `120s` 下仍未命中，就停止保活，直到你下一次发消息。每段空闲期最多 `maxPingsPerIdle`（默认 5）次。
 - **Idle-to-Compact**（可选，默认关闭；`compactOnMaxPings`）：保活用完最后一次后，如果你再过一个间隔仍未回来，守护进程会压缩一次，这样你回来时不用重新读入整段上下文。
+- 保活请求就是普通的一轮对话：agy 会在界面上显示 `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` 和模型回复的 `OK`，也会写进会话记录，因为 agy 没有隐藏输入的通道。交接内容和会话摘要会把它们排除掉。
+- 只要 agy 还在运行，保活就会继续。关掉终端窗口只是和 herdr 断开连接，agy 仍在 herdr 里运行；用完请退出 agy（`/quit`）。
 - 保活、Hook 和守护进程只作用于 `agy` 会话。
 
 ---
@@ -207,7 +211,12 @@ agy-fixpack feature config keepalive --set compactOnMaxPings=true
 # 手动运行守护进程（通常由 `agy-fixpack agy` 自动启动）
 agy-fixpack daemon
 agy-fixpack daemon --once --json
+
+# 查看窗格在多次压缩中的各段会话
+agy-fixpack history
 ```
+
+重启 herdr（`hc server restart`）会断开所有已连接的窗格。各窗格里的 agy 仍在运行，用 `hc attach <窗格>` 重新连回去。请在普通终端里重启，不要在 agy 窗格里或让 agent 用命令去重启：herdr server 会把它自己的环境（例如 agy 工具命令里的 `TERM=dumb`）传给之后启动的每个窗格。
 
 ---
 
@@ -229,7 +238,7 @@ agy-fixpack feature uninstall <功能ID>
 | `auto-approve` | T1 | 开 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`；可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec`、`judgeStage2ReasoningEffort`；前缀规则 `allowCommandPrefixes` / `excludeCommandPrefixes`（用 `;` 分隔） |
 | `rules` | T1 | 开 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`narrateProgress` |
 | `stop-guard` | T1 | 关 | `enabled=true\|false`、`verifyCmd=auto\|<命令>\|""` |
-| `session-binding` | T1 | 开 | `enabled=true\|false`（读取 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`） |
+| `session-binding` | T1 | 开 | `enabled=true\|false`（读取 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`；在 `SessionStart` 和每次模型调用前运行，恢复的会话也能绑定；忽略子 agent） |
 | `agy-shim` | T2 | 关 | `enabled=true\|false`（在 PATH 最前面放一个名为 `agy` 的包装器） |
 | `compaction` | T2 | 开 | `contextCap=400000`（`30000–450000`）、`rawUserTailTokens=20000`、`summaryTimeoutMs=60000`（会话写摘要的最长等待时间）、`strategy=clear-splice\|native-compact` |
 | `keepalive` | T2 | 开 | `enabled=true\|false`、`intervalsSec=195`、`maxPingsPerIdle=5`、`minTokensRoi=120000`、`compactOnMaxPings=false`（Idle-to-Compact） |

@@ -43,5 +43,8 @@ macOS has not been tested on a real machine. Command parsing (bash/zsh) and path
 - Commands rewritten by a hook `overwrite` run outside agy's terminal sandbox; a managed `permissions.allow` rule in `settings.json` is needed for the output filter.
 - agy's own cloud monitor flags encoded (e.g. base64) command payloads as obfuscation, so wrappers stay plain text.
 - `/clear` creates the new conversation immediately, but `SessionStart` fires only with the next prompt.
+- Resuming a conversation (`--conversation <id>`, `-c`) fires no `SessionStart`; `PreInvocation` still fires before every model call.
+- A subagent fires `SessionStart` / `PreInvocation` / `Stop` from the parent's process (same pane environment) with its own `conversationId` and `lastUserInput: ""`; the main conversation always carries the prompt there. The `statusLine` payload keeps the main conversation's `conversation_id` while subagents run.
+- agy runs its tool commands with `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`.
 - Out-of-workspace reads/edits can still prompt in the default mode even after `auto_approve`; `toolPermission: "strict"` overrides every hook approval.
 - On Windows, agy runs hook and `statusLine` commands through `cmd.exe /c`, where double-quoted paths break.
