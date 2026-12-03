@@ -89,7 +89,8 @@ export function resolveKeepaliveIntervalSec(
  * Never downgrades model or reasoning effort on ping (doing so busts prefix cache 100%).
  */
 export function buildKeepalivePingText(tagId: string): string {
-  return `${KEEPALIVE_MARKER_PREFIX}${tagId}] Silent cache keep-warm heartbeat. Reply with exactly: OK`;
+  // Kept to one short line: agy shows the ping and its reply like any other turn, and there is no hidden input channel.
+  return `${KEEPALIVE_MARKER_PREFIX}${tagId}] Reply exactly: OK`;
 }
 
 export function isKeepaliveEnabledForPane(config: AgyFixpackConfig, enabledOverride: boolean | null): boolean {

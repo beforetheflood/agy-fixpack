@@ -503,6 +503,20 @@ export function buildNextHeadlessArgs(
 // on to every pane it hosts and silently disable the wrapper there.
 const PANE_IDENTITY_ENV = ["AGY_FIXPACK_BYPASS", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_PANE_ID", "HERDR_PANE_ID", "HERDR_TERMINAL_ID", "HC_SESSION", "AGY_FIXPACK_HEADLESS_CAP", "AGY_FIXPACK_HEADLESS_SENTINEL", "AGY_FIXPACK_SESSION_FILE"];
 
+// Settings that only describe the terminal the wrapper was started from. The herdr server outlives that terminal and
+// hands its environment to every pane it hosts later, so one `NO_COLOR=1` shell would strip colours from all of them.
+const TERMINAL_LOCAL_ENV = ["NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE"];
+
+/** Environment for `hc server start` / `hc run` / `hc attach`: no bypass marker and no terminal-local settings. */
+export function herdrHostEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...env };
+  delete out["AGY_FIXPACK_BYPASS"];
+  for (const k of TERMINAL_LOCAL_ENV) delete out[k];
+  // agy runs its tool commands with TERM=dumb; a server started from there would give every pane a dumb terminal.
+  if (out["TERM"] === "dumb") delete out["TERM"];
+  return out;
+}
+
 export function daemonEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out = cleanEnv(env);
   for (const k of PANE_IDENTITY_ENV) delete out[k];
@@ -827,8 +841,7 @@ export async function runAgyWrapper(
     ...env,
     AGY_FIXPACK_BYPASS: "1",
   };
-  const hostEnv: Record<string, string | undefined> = { ...env };
-  delete hostEnv["AGY_FIXPACK_BYPASS"];
+  const hostEnv = herdrHostEnv(env);
 
   // Path 1: Meta / subcommands / explicit bypass -> direct real `agy`
   if (classification.route === "meta-bypass") {

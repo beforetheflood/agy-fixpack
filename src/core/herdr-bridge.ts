@@ -110,8 +110,9 @@ function normalizeKnownAgent(raw: unknown): string | null {
 
 function detectHcTerminalAgent(term: RawHcTerminal): string | null {
   // Real `hc ls --json` emits top-level `agent` (e.g. "antigravity", "claude", "sh", "powershell.exe")
-  const fromTopLevelAgent = normalizeKnownAgent(term.agent);
-  if (fromTopLevelAgent) return fromTopLevelAgent;
+  // When hc reports what runs now, trust only that: a kept terminal whose agy exited and got a replacement shell still
+  // carries the original `agy` argv and labels, and treating it as agy would type keepalive pings into that shell.
+  if (typeof term.agent === "string" && term.agent.trim()) return normalizeKnownAgent(term.agent);
 
   if (term.status && typeof term.status === "object") {
     const fromStatus = normalizeKnownAgent(term.status.app);

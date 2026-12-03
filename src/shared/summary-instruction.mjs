@@ -24,6 +24,7 @@ export function buildInSessionSummaryInstruction({ mode, markerPrefix, tag, summ
     `Write a dense, lossless 7-section handoff summary (${SUMMARY_SECTIONS})`,
     `preserving exact file paths, symbols, commands, error strings, and git state`,
     `to "${summaryFile}" using write_file (Overwrite=true).`,
+    `Leave out cache keep-warm turns ([AGY_FIXPACK_KEEPALIVE:...] messages and their OK replies).`,
     `Do not modify any project files. After writing the file, reply with exactly: SUMMARY_WRITTEN`,
   ].join(" ");
 }
