@@ -201,6 +201,12 @@ function sanitizeUserIntentText(raw) {
 }
 
 function extractUserTextFromStep(entry) {
+  const text = extractUserTextFromStepRaw(entry);
+  // `/compact` is a TUI command, not something the user asked the agent to do.
+  return text && /^\s*\/compact\b/.test(text) ? null : text;
+}
+
+function extractUserTextFromStepRaw(entry) {
   if (!entry || typeof entry !== "object") return null;
   const entryType = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
   const stepType = typeof entry.step_type === "string" ? entry.step_type.toLowerCase() : "";
@@ -296,13 +302,22 @@ function readTranscriptSlices(transcriptPath) {
 }
 
 /**
+ * The user's latest input from the hook payload. `/compact` is no intent: a turn that a background task starts after
+ * `/compact` still carries it as lastUserInput, so the transcript's user messages are used instead.
+ */
+function payloadUserInput(payload) {
+  const text = sanitizeUserIntentText(payload?.lastUserInput || payload?.last_user_input || "");
+  return /^\s*\/compact\b/.test(text) ? "" : text;
+}
+
+/**
  * Reasoning-blind & output-blind user intent extractor:
  * Reads ONLY genuine user prompts (first task goal + latest 4 user messages) from transcript_full.jsonl.
  * Strictly excludes assistant thoughts, assistant prose, tool outputs, and repo rule blocks.
  */
 export function extractTrustedUserIntent(payload, opts = {}) {
   const messages = [];
-  const directInput = sanitizeUserIntentText(payload?.lastUserInput || payload?.last_user_input || "");
+  const directInput = payloadUserInput(payload);
 
   const transcriptPath = opts.transcriptPath ?? resolveTranscriptPath(payload, opts.home);
   if (transcriptPath && existsSync(transcriptPath)) {
@@ -503,7 +518,7 @@ export function extractRecentToolHistory(payload, opts = {}) {
  */
 export function extractChronologicalTranscript(payload, opts = {}) {
   const transcriptPath = opts.transcriptPath ?? resolveTranscriptPath(payload, opts.home);
-  const directInput = sanitizeUserIntentText(payload?.lastUserInput || payload?.last_user_input || "");
+  const directInput = payloadUserInput(payload);
   const rawEntries = [];
 
   if (transcriptPath && existsSync(transcriptPath)) {

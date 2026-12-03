@@ -211,7 +211,9 @@ export function isSubagentPayload(payload, transcriptPath = resolveTranscriptPat
 
 function getLatestUserTurn(payload, transcriptPath) {
   const fromTranscript = readLatestUserTurnFromTranscript(transcriptPath);
-  const fromPayload = unwrapUserRequestText(payload?.lastUserInput || payload?.last_user_input || "");
+  // After `/compact`, a turn started by a background task finishing still carries lastUserInput "/compact".
+  const rawPayload = unwrapUserRequestText(payload?.lastUserInput || payload?.last_user_input || "");
+  const fromPayload = /^\s*\/compact\b/.test(rawPayload) ? "" : rawPayload;
   const text = fromPayload || fromTranscript?.text || "";
   let key = fromTranscript?.key ?? null;
   if (!key && fromPayload && !fromPayload.startsWith(CONTINUATION_PREFIX)) {

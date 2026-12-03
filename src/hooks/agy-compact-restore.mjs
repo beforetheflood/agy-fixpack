@@ -121,6 +121,10 @@ function userText(content) {
     .trim();
 }
 
+function isCompactCommand(text) {
+  return /^\s*\/compact\b/.test(userText(text));
+}
+
 function isFixpackMarker(text) {
   return /^\[AGY_(?:FIXPACK|NEXT)_[A-Z_]+:/.test(text) || text.startsWith("[AGY-FIXPACK");
 }
@@ -235,13 +239,24 @@ export function evaluateCompactRestore(payload, options = {}) {
   const last = payload.lastUserInput ?? payload.last_user_input;
   // Subagents carry an empty lastUserInput (measured); they have no workspace state of their own to restore.
   if (typeof last === "string" && last.trim() === "") return {};
-  // The `/compact` input itself also fires PreInvocation, before its CHECKPOINT exists.
-  if (typeof last === "string" && /^\s*\/compact\b/.test(userText(last))) return {};
   const transcript = resolveTranscript(payload);
   if (!transcript || !existsSync(transcript)) return {};
   const steps = parseSteps(readTail(transcript, options.tailBytes ?? TAIL_BYTES));
   const cpIdx = pendingCheckpoint(steps);
   if (cpIdx === null) return {};
+  // The `/compact` input itself also fires PreInvocation, before its CHECKPOINT exists: skip while the newest
+  // `/compact` has no CHECKPOINT after it. `lastUserInput` alone cannot tell: it stays "/compact" when the next turn is
+  // started by a background task finishing (a SYSTEM_MESSAGE, not a user message), and that turn needs the restore.
+  if (typeof last === "string" && isCompactCommand(last)) {
+    let compactIdx = -1;
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i].type === "USER_INPUT" && isCompactCommand(steps[i].content)) {
+        compactIdx = i;
+        break;
+      }
+    }
+    if (compactIdx < 0 || compactIdx > cpIdx) return {};
+  }
 
   // The injected step reaches the transcript asynchronously; never inject twice for the same checkpoint.
   const convId = payload.conversationId || payload.conversation_id || null;

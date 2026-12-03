@@ -83,9 +83,30 @@ describe("compact-restore hook: hard state once after each CHECKPOINT", () => {
       const base = { conversationId: "c", transcriptPath: tx, cwd: dir };
       const opts = { stateDir: join(dir, "s"), gitRunner: fakeGit };
       expect(evaluateCompactRestore({ ...base, lastUserInput: "" }, opts)).toEqual({});
+      // `/compact` in progress: an earlier CHECKPOINT was never restored, the newest `/compact` has none after it yet.
+      writeFileSync(tx, transcriptWithCheckpoint() + step({ step_index: 8, type: "USER_INPUT", content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>" }) + "\n");
       expect(evaluateCompactRestore({ ...base, lastUserInput: "/compact" }, opts)).toEqual({});
       writeFileSync(tx, step({ step_index: 0, type: "USER_INPUT", content: "hi" }) + "\n");
       expect(evaluateCompactRestore({ ...base, lastUserInput: "hi" }, opts)).toEqual({});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("restores when a background task wakes the agent after /compact (lastUserInput is still \"/compact\")", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agyfx-restore-"));
+    try {
+      const tx = join(dir, "transcript_full.jsonl");
+      writeFileSync(
+        tx,
+        transcriptWithCheckpoint() +
+          step({ step_index: 8, type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>Background task task-3 finished with exit code 0</SYSTEM_MESSAGE>" }) + "\n",
+      );
+      const out = evaluateCompactRestore(
+        { conversationId: "bg-wake", transcriptPath: tx, cwd: dir, lastUserInput: "/compact" },
+        { stateDir: join(dir, "state"), gitRunner: fakeGit },
+      );
+      expect(out.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(RESTORE_MARKER);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
