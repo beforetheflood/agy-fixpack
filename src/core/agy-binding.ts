@@ -485,14 +485,16 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
 
   if (opts.sessionStart !== false) {
     const script = join(hooksDir, "agy-session-start.mjs");
+    const bindingHook = {
+      type: "command" as const,
+      command: nodeCmd("session-start", script, ["--binding-dir", { path: bindingDir }]),
+      timeout: 5,
+    };
+    // agy resumes a conversation (`-r`, `-c`, `--conversation`) without SessionStart; PreInvocation runs before every
+    // model call, so the binding is filled in on the first turn of a resumed session too.
     config["agy-fixpack-session-start"] = {
-      SessionStart: [
-        {
-          type: "command",
-          command: nodeCmd("session-start", script, ["--binding-dir", { path: bindingDir }]),
-          timeout: 5,
-        },
-      ],
+      SessionStart: [bindingHook],
+      PreInvocation: [{ ...bindingHook }],
     };
   }
 

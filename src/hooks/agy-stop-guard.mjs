@@ -203,6 +203,9 @@ export function isSubagentPayload(payload, transcriptPath = resolveTranscriptPat
   if (typeof payload.agentRole === "string" && /subagent/i.test(payload.agentRole)) return true;
   if (typeof payload.agent_role === "string" && /subagent/i.test(payload.agent_role)) return true;
   if (process.env.AGY_IS_SUBAGENT === "1" || Boolean(process.env.AGY_PARENT_CONVERSATION_ID)) return true;
+  // agy 1.5.20 hands a subagent's hooks `lastUserInput: ""`; the main conversation always carries the prompt.
+  const last = payload.lastUserInput ?? payload.last_user_input;
+  if (typeof last === "string" && last.trim() === "") return true;
   return transcriptIndicatesSubagent(transcriptPath);
 }
 

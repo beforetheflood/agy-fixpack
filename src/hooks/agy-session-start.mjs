@@ -1,11 +1,17 @@
 #!/usr/bin/env node
-// Zero-dependency SessionStart hook for agy-fixpack.
-// Follows Antigravity official camelCase protojson SessionStart contract:
-// - Stdin: { conversationId, workspacePaths, transcriptPath, artifactDirectoryPath, modelName, cwd, hookEventName }
-// - Stdout: {}
+// Zero-dependency SessionStart + PreInvocation hook for agy-fixpack: records which agy conversation a herdr pane runs.
+// Stdin (camelCase protojson): { conversationId, workspacePaths, transcriptPath, artifactDirectoryPath, modelName, cwd,
+// hookEventName, lastUserInput, ... }. Stdout: {}.
+//
+// Measured on agy 1.5.20:
+// - `agy --conversation <id>` / `agy -c` resume a conversation without any SessionStart, so PreInvocation (fired before
+//   every model call) also runs this hook and fills in or corrects the binding.
+// - A subagent fires SessionStart and PreInvocation from the same process (same pane env) with its own conversationId
+//   and `lastUserInput: ""`; the main conversation always carries the user's prompt there. Subagent events never touch
+//   the pane binding.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -150,6 +156,60 @@ export function buildBindingRecord(payload, env = process.env) {
   };
 }
 
+/**
+ * True for events that belong to a subagent rather than the pane's main conversation. agy passes the main
+ * conversation's prompt in `lastUserInput` and an empty string for a subagent; older agy builds omit the field, and
+ * those payloads count as the main conversation.
+ */
+export function isSubagentPayload(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  if (payload.isSubagent === true || payload.is_subagent === true) return true;
+  for (const key of ["parentConversationId", "parent_conversation_id"]) {
+    if (typeof payload[key] === "string" && payload[key].trim()) return true;
+  }
+  const last = payload.lastUserInput ?? payload.last_user_input;
+  return typeof last === "string" && last.trim() === "";
+}
+
+// PreInvocation fires before every model call; rewriting an unchanged binding that often is pointless. Refresh it at
+// least this often so `updatedAt` stays inside the daemon's freshness window during a long session.
+const REFRESH_UNCHANGED_MS = 10 * 60_000;
+
+function readJson(file) {
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+}
+
+function writeJsonAtomic(target, value) {
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(tmp, typeof value === "string" ? value : JSON.stringify(value, null, 2) + "\n", "utf8");
+    renameSync(tmp, target);
+    return true;
+  } catch {
+    try { rmSync(tmp, { force: true }); } catch {}
+    return false;
+  }
+}
+
+/** Writes `pane-<id>.json` unless it already names this conversation and was written recently. */
+export function writePaneBinding(record, dir, nowMs = Date.now()) {
+  if (!record || !record.paneId) return false;
+  const target = join(dir, `pane-${record.paneId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`);
+  const prev = readJson(target);
+  if (
+    prev &&
+    prev.sessionId === record.sessionId &&
+    prev.transcriptPath === record.transcriptPath &&
+    prev.cwd === record.cwd &&
+    typeof prev.updatedAt === "number" &&
+    nowMs - prev.updatedAt < REFRESH_UNCHANGED_MS
+  ) {
+    return false;
+  }
+  return writeJsonAtomic(target, record);
+}
+
 function isMainModule() {
   if (!process.argv[1]) return false;
   const target = pathToFileURL(resolve(process.argv[1])).href;
@@ -168,37 +228,21 @@ async function main() {
     // Non-JSON stdin: fall back to environment variables only.
   }
 
-  const record = buildBindingRecord(payload);
+  // A subagent shares the pane env with its parent; recording it would point the daemon at the wrong transcript.
+  const record = isSubagentPayload(payload) ? null : buildBindingRecord(payload);
   // If launched by Tier-2 headless relay with AGY_FIXPACK_SESSION_FILE, record the active physical sessionId
   const sessionOut = process.env.AGY_FIXPACK_SESSION_FILE;
   if (record && sessionOut && sessionOut.trim()) {
     const target = sessionOut.trim();
-    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    try {
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(
-        tmp,
+    const prev = readJson(target);
+    if (!prev || prev.conversationId !== record.sessionId || prev.transcriptPath !== record.transcriptPath) {
+      writeJsonAtomic(
+        target,
         JSON.stringify({ conversationId: record.sessionId, transcriptPath: record.transcriptPath, updatedAt: record.updatedAt }) + "\n",
-        "utf8",
       );
-      renameSync(tmp, target);
-    } catch {
-      try { rmSync(tmp, { force: true }); } catch {}
     }
   }
-  if (record && record.paneId) {
-    const dir = defaultBindingDir();
-    const file = `pane-${record.paneId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
-    const target = join(dir, file);
-    const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    try {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", "utf8");
-      renameSync(tmp, target);
-    } catch {
-      try { rmSync(tmp, { force: true }); } catch {}
-    }
-  }
+  if (record && record.paneId) writePaneBinding(record, defaultBindingDir());
 
   process.stdout.write("{}\n");
 }
