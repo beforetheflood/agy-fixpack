@@ -170,7 +170,7 @@ describe("statusline: width source, wide characters, enabled flag, concurrent da
   };
   const runtimeCtx = {
     contextCap: 200_000,
-    statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showTps: true, showDailyStats: true, showQuota: true, showTier2Status: false },
+    statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showDailyStats: true, showQuota: true, showTier2Status: false },
     keepaliveEnabled: false,
     paneRuntime: null,
     daemonAlive: false,
@@ -241,9 +241,10 @@ describe("statusline: width source, wide characters, enabled flag, concurrent da
         },
       });
       expect(injected).toBe(true);
-      expect(res.todayTotalTokens).toBe(3030 + 505);
+      // Three requests: conv-a's two (1010 + 3030) and conv-b's one (505), none lost to the collision.
+      expect(res.todayTotalTokens).toBe(1010 + 3030 + 505);
       const onDisk = JSON.parse(readFileSync(join(tmp, "agy-fixpack", "statusline-daily.json"), "utf8"));
-      expect(onDisk.totalInput + onDisk.totalOutput).toBe(3535);
+      expect(onDisk.totalInput + onDisk.totalOutput).toBe(4545);
     });
   });
 
@@ -264,7 +265,7 @@ describe("statusline: width source, wide characters, enabled flag, concurrent da
     });
   });
 
-  it("carries over totals from a daily file written by the previous format", () => {
+  it("drops a daily file from the previous format (it summed total_input_tokens, which is not the requests' input)", () => {
     withTmp("agy-fp-misc-daily-", (tmp) => {
       const nowMs = Date.parse("2026-12-01T10:00:00Z");
       const d = new Date(nowMs);
@@ -275,7 +276,8 @@ describe("statusline: width source, wide characters, enabled flag, concurrent da
         JSON.stringify({ date: today, totalInput: 900, totalOutput: 100, totalCacheRead: 0, totalCacheCreate: 0, conversations: { "conv-a": { lastInput: 900, lastOutput: 100, lastCacheRead: 0, lastCacheCreate: 0 } } }),
       );
       expect(updateDailyStats(payloadFor("conv-a", 900, 100), { stateDir: tmp, nowMs }).todayTotalTokens).toBe(1000);
-      expect(updateDailyStats(payloadFor("conv-a", 1000, 100), { stateDir: tmp, nowMs: nowMs + 1 }).todayTotalTokens).toBe(1100);
+      expect(updateDailyStats(payloadFor("conv-a", 1000, 100), { stateDir: tmp, nowMs: nowMs + 1 }).todayTotalTokens).toBe(2100);
+      expect(JSON.parse(readFileSync(join(tmp, "agy-fixpack", "statusline-daily.json"), "utf8")).version).toBe(3);
     });
   });
 });

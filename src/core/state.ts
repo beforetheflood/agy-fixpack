@@ -224,7 +224,6 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
       preset: statuslinePreset,
       stackWithDefault:
         typeof sl?.stackWithDefault === "boolean" ? sl.stackWithDefault : DEFAULT_STATUSLINE_CONFIG.stackWithDefault,
-      showTps: typeof sl?.showTps === "boolean" ? sl.showTps : DEFAULT_STATUSLINE_CONFIG.showTps,
       showDailyStats: typeof sl?.showDailyStats === "boolean" ? sl.showDailyStats : DEFAULT_STATUSLINE_CONFIG.showDailyStats,
       showQuota: typeof sl?.showQuota === "boolean" ? sl.showQuota : DEFAULT_STATUSLINE_CONFIG.showQuota,
       showTier2Status: typeof sl?.showTier2Status === "boolean" ? sl.showTier2Status : DEFAULT_STATUSLINE_CONFIG.showTier2Status,

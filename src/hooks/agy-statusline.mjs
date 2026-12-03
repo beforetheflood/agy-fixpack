@@ -242,17 +242,9 @@ function extractContextMetrics(payload) {
     }
   }
 
-  // Session cache hit rate: prefer current turn breakdown, fall back to session totals
-  const curCacheDenom = curInput + curCacheRead + curCacheCreate;
-  let sessionCacheHitRate = null;
-  if (curCacheDenom > 0 && curCacheRead >= 0) {
-    sessionCacheHitRate = curCacheRead / curCacheDenom;
-  } else {
-    const totDenom = totalInput + totalCacheRead + totalCacheCreate;
-    if (totDenom > 0 && totalCacheRead > 0) {
-      sessionCacheHitRate = totalCacheRead / totDenom;
-    }
-  }
+  // The last finished request's usage (agy sends `current_usage: null` before the first one).
+  const hasCurrent = Object.keys(cur).length > 0 && curInput + curCacheRead + curCacheCreate > 0;
+  const current = hasCurrent ? { input: curInput, cacheRead: curCacheRead, cacheCreate: curCacheCreate, output: curOutput } : null;
 
   return {
     usedTokens: Math.max(0, Math.round(usedTokens ?? 0)),
@@ -261,7 +253,7 @@ function extractContextMetrics(payload) {
     totalOutput: Math.max(0, Math.round(totalOutput)),
     totalCacheRead: Math.max(0, Math.round(totalCacheRead)),
     totalCacheCreate: Math.max(0, Math.round(totalCacheCreate)),
-    sessionCacheHitRate,
+    current,
   };
 }
 
@@ -402,17 +394,6 @@ export function formatQuotaSummary(quota, opts = {}) {
   return items.slice(0, maxBuckets).map((it) => it.text).join(sep);
 }
 
-function isActiveAgentState(agentState) {
-  const s = String(agentState || "").toLowerCase();
-  return s === "working" || s === "tool_use" || s === "streaming" || s === "thinking" || s === "running";
-}
-
-const DAILY_FIELDS = [
-  ["totalInput", "contribInput"],
-  ["totalOutput", "contribOutput"],
-  ["totalCacheRead", "contribCacheRead"],
-  ["totalCacheCreate", "contribCacheCreate"],
-];
 const DAILY_MAX_CONVERSATIONS = 200;
 const DAILY_PRUNE_TO = 150;
 
@@ -422,25 +403,41 @@ function nonNegNum(v) {
 }
 
 /**
- * Normalises a daily file into the per-conversation layout: each conversation entry owns its watermarks
- * (`last*`) and the tokens it added today (`contrib*`) together, and day totals are `base + sum(contrib)`.
- * A lost concurrent write therefore reverts one conversation's watermark and contribution as a pair, and
- * that pane's next refresh re-adds exactly the missing delta: no lost and no double-counted tokens.
+ * Daily file layout (version 3). Each conversation entry owns the key of the last request it counted
+ * (`lastReqKey`), the tokens it added today (`contrib*`) and its whole-session sums (`sess*`); day totals are
+ * `base + sum(contrib)`. A lost concurrent write reverts one conversation's key and sums as a unit, and that
+ * pane's next refresh counts the same request again exactly once: no lost and no double-counted tokens.
+ *
+ * Only version 3 is read: older files summed `total_input_tokens`, which is not the sum of the requests' input
+ * (measured on agy 1.5.23: 19,948 after four requests whose prompts were 57,998 tokens, 22,216 of them uncached).
  */
 function normalizeDailyState(raw, today) {
-  const base = { totalInput: 0, totalOutput: 0, totalCacheRead: 0, totalCacheCreate: 0 };
-  if (!raw || raw.date !== today || !raw.conversations || typeof raw.conversations !== "object") {
-    return { version: 2, date: today, base, conversations: {} };
+  const base = { totalInput: 0, totalOutput: 0, totalCacheRead: 0, totalCacheCreate: 0, requests: 0 };
+  if (!raw || raw.version !== 3 || !raw.conversations || typeof raw.conversations !== "object") {
+    return { version: 3, date: today, base, conversations: {} };
   }
-  // Older files kept only running totals; carry them over as an unattributed base.
-  const src = raw.version === 2 && raw.base && typeof raw.base === "object" ? raw.base : raw;
-  for (const [totalKey] of DAILY_FIELDS) base[totalKey] = nonNegNum(src[totalKey]);
+  const sameDay = raw.date === today;
+  if (sameDay && raw.base && typeof raw.base === "object") {
+    for (const k of Object.keys(base)) base[k] = nonNegNum(raw.base[k]);
+  }
   const conversations = {};
   for (const [id, entry] of Object.entries(raw.conversations)) {
-    if (entry && typeof entry === "object") conversations[id] = raw.version === 2 ? { ...entry } : { ...entry, contribInput: 0, contribOutput: 0, contribCacheRead: 0, contribCacheCreate: 0 };
+    if (!entry || typeof entry !== "object") continue;
+    // A new day keeps each session's sums and its last counted request, and starts today's contributions at 0.
+    conversations[id] = sameDay
+      ? { ...entry }
+      : { ...entry, contribInput: 0, contribOutput: 0, contribCacheRead: 0, contribCacheCreate: 0, contribRequests: 0 };
   }
-  return { version: 2, date: today, base, conversations };
+  return { version: 3, date: today, base, conversations };
 }
+
+const DAILY_FIELDS = [
+  ["totalInput", "contribInput"],
+  ["totalOutput", "contribOutput"],
+  ["totalCacheRead", "contribCacheRead"],
+  ["totalCacheCreate", "contribCacheCreate"],
+  ["requests", "contribRequests"],
+];
 
 function contribSum(entry) {
   return DAILY_FIELDS.reduce((acc, [, k]) => acc + nonNegNum(entry?.[k]), 0);
@@ -467,15 +464,22 @@ function finalizeDailyState(state, keepId) {
 function mergeDailyEntry(dailyFile, today, convId, entry) {
   const fresh = normalizeDailyState(readJsonSafe(dailyFile), today);
   const existing = fresh.conversations[convId];
-  if (!existing || contribSum(entry) >= contribSum(existing)) fresh.conversations[convId] = entry;
+  if (!existing || nonNegNum(entry.sessRequests) >= nonNegNum(existing.sessRequests)) fresh.conversations[convId] = entry;
   return finalizeDailyState(fresh, convId);
 }
 
+/** Cache hit rate of a set of requests: cached prompt tokens over all prompt tokens. */
+function hitRate(input, cacheRead, cacheCreate) {
+  const denom = input + cacheRead + cacheCreate;
+  return denom > 0 ? cacheRead / denom : null;
+}
+
 /**
- * Updates `<stateDir>/agy-fixpack/statusline-daily.json` monotonically per conversation_id
- * so 300ms TUI refreshes never double-count daily tokens or cache hits, while tracking live/last-turn TPS.
- * Several panes may refresh concurrently: each writes only its own conversation entry merged into a fresh
- * read, and transient Windows rename errors are retried.
+ * Counts each model request once into `<stateDir>/agy-fixpack/statusline-daily.json` (per conversation and per day).
+ * agy sends a request's usage once it is done, as `context_window.current_usage`, and repeats the same values on
+ * every later redraw; `total_output_tokens` is the running sum of the requests' output, so (total output, current
+ * usage) identifies a request. Several panes may refresh concurrently: each writes only its own conversation entry
+ * merged into a fresh read, and transient Windows rename errors are retried.
  */
 export function updateDailyStats(payload, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
@@ -483,93 +487,37 @@ export function updateDailyStats(payload, opts = {}) {
   const today = localDateKey(nowMs);
   const metrics = opts.metrics ?? extractContextMetrics(payload);
   const convId = String(payload?.conversation_id || payload?.conversationId || payload?.session_id || payload?.sessionId || "default");
-  const agentState = String(payload?.agent_state || payload?.agentState || "idle").toLowerCase();
 
   const pluginDir = resolvePluginDir(stateDir);
   const dailyFile = pluginDir ? join(pluginDir, "statusline-daily.json") : "";
   const raw = opts.dailyState ?? (dailyFile ? readJsonSafe(dailyFile) : null);
-
   const state = normalizeDailyState(raw, today);
 
   const prev = state.conversations[convId] && typeof state.conversations[convId] === "object"
     ? { ...state.conversations[convId] }
-    : {
-        lastInput: 0,
-        lastOutput: 0,
-        lastCacheRead: 0,
-        lastCacheCreate: 0,
-        turnStartMs: null,
-        turnStartOutput: 0,
-        lastTps: null,
-        lastAgentState: "idle",
-      };
-  for (const [key] of [["lastInput"], ["lastOutput"], ["lastCacheRead"], ["lastCacheCreate"]]) prev[key] = nonNegNum(prev[key]);
-
-  // Monotonic deltas: if current < last (e.g., /clear or new counter), treat current as fresh delta only when > 0
-  const dInput = metrics.totalInput >= prev.lastInput ? metrics.totalInput - prev.lastInput : metrics.totalInput;
-  const dOutput = metrics.totalOutput >= prev.lastOutput ? metrics.totalOutput - prev.lastOutput : metrics.totalOutput;
-  const dCacheRead = metrics.totalCacheRead >= prev.lastCacheRead ? metrics.totalCacheRead - prev.lastCacheRead : metrics.totalCacheRead;
-  const dCacheCreate = metrics.totalCacheCreate >= prev.lastCacheCreate ? metrics.totalCacheCreate - prev.lastCacheCreate : metrics.totalCacheCreate;
-
-  prev.contribInput = nonNegNum(prev.contribInput) + Math.max(0, dInput);
-  prev.contribOutput = nonNegNum(prev.contribOutput) + Math.max(0, dOutput);
-  prev.contribCacheRead = nonNegNum(prev.contribCacheRead) + Math.max(0, dCacheRead);
-  prev.contribCacheCreate = nonNegNum(prev.contribCacheCreate) + Math.max(0, dCacheCreate);
-  // TPS computation across agent_state transitions and output_tokens deltas
-  const wasActive = isActiveAgentState(prev.lastAgentState);
-  const nowActive = isActiveAgentState(agentState);
-  let tps = typeof prev.lastTps === "number" && Number.isFinite(prev.lastTps) ? prev.lastTps : null;
-
-  if (nowActive && !wasActive) {
-    prev.turnStartMs = nowMs;
-    prev.turnStartOutput = metrics.totalOutput;
-  } else if (nowActive && prev.turnStartMs === null) {
-    prev.turnStartMs = nowMs;
-    prev.turnStartOutput = metrics.totalOutput;
+    : {};
+  const cur = metrics.current;
+  const reqKey = cur ? `${metrics.totalOutput}|${cur.input}|${cur.cacheRead}|${cur.cacheCreate}|${cur.output}` : null;
+  const isNewRequest = reqKey !== null && reqKey !== prev.lastReqKey;
+  if (isNewRequest) {
+    prev.lastReqKey = reqKey;
+    prev.contribInput = nonNegNum(prev.contribInput) + cur.input;
+    prev.contribOutput = nonNegNum(prev.contribOutput) + cur.output;
+    prev.contribCacheRead = nonNegNum(prev.contribCacheRead) + cur.cacheRead;
+    prev.contribCacheCreate = nonNegNum(prev.contribCacheCreate) + cur.cacheCreate;
+    prev.contribRequests = nonNegNum(prev.contribRequests) + 1;
+    prev.sessInput = nonNegNum(prev.sessInput) + cur.input;
+    prev.sessCacheRead = nonNegNum(prev.sessCacheRead) + cur.cacheRead;
+    prev.sessCacheCreate = nonNegNum(prev.sessCacheCreate) + cur.cacheCreate;
+    prev.sessRequests = nonNegNum(prev.sessRequests) + 1;
+    state.conversations[convId] = prev;
   }
-
-  if (prev.turnStartMs !== null && dOutput > 0 && metrics.totalOutput > prev.turnStartOutput) {
-    const elapsedSec = (nowMs - prev.turnStartMs) / 1000;
-    if (elapsedSec >= 0.2) {
-      tps = Math.round(((metrics.totalOutput - prev.turnStartOutput) / elapsedSec) * 10) / 10;
-      prev.lastTps = tps;
-    }
-  } else if (tps === null && metrics.totalOutput > 0) {
-    const apiMs = numField(payload?.cost, ["total_api_duration_ms", "totalApiDurationMs"]);
-    if (apiMs && apiMs >= 200) {
-      tps = Math.round((metrics.totalOutput / (apiMs / 1000)) * 10) / 10;
-      prev.lastTps = tps;
-    }
-  }
-
-  if (!nowActive && wasActive) {
-    // Freeze turn timer; keep prev.lastTps visible while idle
-    prev.turnStartMs = null;
-    prev.turnStartOutput = metrics.totalOutput;
-  }
-
-  prev.lastInput = metrics.totalInput;
-  prev.lastOutput = metrics.totalOutput;
-  prev.lastCacheRead = metrics.totalCacheRead;
-  prev.lastCacheCreate = metrics.totalCacheCreate;
-  prev.lastAgentState = agentState;
-  state.conversations[convId] = prev;
-
-  const changed =
-    !raw ||
-    raw.date !== today ||
-    dInput > 0 ||
-    dOutput > 0 ||
-    dCacheRead > 0 ||
-    dCacheCreate > 0 ||
-    wasActive !== nowActive ||
-    prev.lastTps !== (raw?.conversations?.[convId]?.lastTps ?? null);
 
   let finalState = finalizeDailyState(state, convId);
-  if (dailyFile && changed && opts.persist !== false) {
+  if (dailyFile && (isNewRequest || !raw || raw.date !== today || raw.version !== 3) && opts.persist !== false) {
     // Merge into a fresh read right before writing (and again before each retry) so a concurrent pane's
     // entry is never overwritten with the stale copy read at the start of this refresh.
-    const merge = () => mergeDailyEntry(dailyFile, today, convId, prev);
+    const merge = () => (isNewRequest ? mergeDailyEntry(dailyFile, today, convId, prev) : finalizeDailyState(normalizeDailyState(readJsonSafe(dailyFile), today), convId));
     const written = writeJsonAtomicSafe(dailyFile, opts.dailyState ? finalState : merge(), {
       beforeRetry: merge,
       rename: opts.renameImpl,
@@ -577,15 +525,13 @@ export function updateDailyStats(payload, opts = {}) {
     if (written) finalState = written;
   }
 
-  const todayTotalTokens = finalState.totalInput + finalState.totalOutput + finalState.totalCacheRead + finalState.totalCacheCreate;
-  const cacheDenom = finalState.totalInput + finalState.totalCacheRead + finalState.totalCacheCreate;
-  const todayCacheHitRate = cacheDenom > 0 && finalState.totalCacheRead > 0 ? finalState.totalCacheRead / cacheDenom : null;
-
+  const entry = finalState.conversations?.[convId] ?? prev;
   return {
     date: today,
-    todayTotalTokens,
-    todayCacheHitRate,
-    tps,
+    todayTotalTokens: finalState.totalInput + finalState.totalOutput + finalState.totalCacheRead + finalState.totalCacheCreate,
+    todayCacheHitRate: hitRate(finalState.totalInput, finalState.totalCacheRead, finalState.totalCacheCreate),
+    sessionCacheHitRate: hitRate(nonNegNum(entry.sessInput), nonNegNum(entry.sessCacheRead), nonNegNum(entry.sessCacheCreate)),
+    sessionRequests: nonNegNum(entry.sessRequests),
     state: finalState,
   };
 }
@@ -642,7 +588,6 @@ function loadFixpackRuntimeContext(stateDir, payload) {
       enabled: slCfg.enabled !== false,
       preset,
       stackWithDefault: Boolean(slCfg.stackWithDefault),
-      showTps: slCfg.showTps !== false,
       showDailyStats: slCfg.showDailyStats !== false,
       showQuota: slCfg.showQuota !== false,
       showTier2Status: slCfg.showTier2Status !== false,
@@ -864,7 +809,7 @@ export function formatStatusLine(payload, opts = {}) {
   const barWidth = isNarrow ? 6 : isMid ? 8 : 10;
   const barText = renderProgressBar(metrics.usedTokens, contextCap, barWidth, colorize);
 
-  const sessionCacheVal = metrics.sessionCacheHitRate !== null ? Math.round(metrics.sessionCacheHitRate * 100) : null;
+  const sessionCacheVal = daily.sessionCacheHitRate !== null ? Math.round(daily.sessionCacheHitRate * 100) : null;
   const todayCacheVal = daily.todayCacheHitRate !== null ? Math.round(daily.todayCacheHitRate * 100) : null;
   const sessionCachePct = sessionCacheVal !== null ? `${sessionCacheVal}%` : null;
   const todayCachePct = todayCacheVal !== null ? `${todayCacheVal}%` : null;
@@ -873,7 +818,6 @@ export function formatStatusLine(payload, opts = {}) {
     const c = val >= 75 ? ANSI.green : val >= 40 ? ANSI.yellow : ANSI.red;
     return `${c}${text}${ANSI.reset}`;
   };
-  const tpsText = sl.showTps && daily.tps !== null && daily.tps > 0 ? `${daily.tps.toFixed(daily.tps >= 100 ? 0 : 1)} tok/s` : "";
 
   const agentState = String(safePayload.agent_state || safePayload.agentState || "").trim();
   const stateBadge =
@@ -897,17 +841,15 @@ export function formatStatusLine(payload, opts = {}) {
     if (sessionCachePct) {
       segs.push(colorize ? `${stylePct(sessionCacheVal, sessionCachePct)} ${ANSI.white}cache${ANSI.reset}` : `${sessionCachePct} cache`);
     }
-    if (tpsText && width >= 65) segs.push(colorize ? `${ANSI.brightCyan}${tpsText}${ANSI.reset}` : tpsText);
     if (quotaCompact) segs.push(quotaCompact);
     if (tier2Text && width >= 72) segs.push(tier2Text);
     return truncateVisible(segs.join(sep), width);
   }
 
-  // Row 1 (primary high-contrast): Model · Context Bar · State/Subagents · TPS
+  // Row 1 (primary high-contrast): Model · Context Bar · State/Subagents
   const row1Segs = [styledModel, barText];
   if (stateBadge) row1Segs.push(stateBadge);
   if (extraBadge) row1Segs.push(colorize ? `${ANSI.white}${extraBadge}${ANSI.reset}` : extraBadge);
-  if (tpsText) row1Segs.push(colorize ? `${ANSI.brightCyan}${tpsText}${ANSI.reset}` : tpsText);
   const row1 = truncateVisible(row1Segs.join(sep), width);
 
   // Row 2 (crisp semantic colors — no washed-out dim+gray!): Cache + Daily stats · Quota · Tier-2 · Cost

@@ -94,13 +94,13 @@ flowchart TB
 
 **Wide (`>= 110` columns, 2 lines):**
 ```text
-Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
+Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%)
 Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: KA 195s
 ```
 
 **Medium (`80–109` columns, 2 shorter lines):**
 ```text
-G4 Neon·H · ████░░░░ 184k/400k (46%) · 62.4 tok/s
+G4 Neon·H · ████░░░░ 184k/400k (46%)
 Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 ```
 
@@ -109,7 +109,9 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-Options: `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status`. The Tier-2 badge comes from the daemon itself: `Tier2: offline` when there is no recent daemon heartbeat, `syncing…` in a herdr pane the daemon has not picked up yet (it takes every agy pane in herdr over on its next tick), `not managing this pane` when the daemon runs but agy is not in a herdr pane, otherwise the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is not pinging: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude —, `KA done(compacted)` after a compaction until the next model reply, or `KA paused(busy)` when agy has shown its model-turn spinner for over two minutes).
+`Cache` is the session's cache hit rate and `day` today's, both over every model request: cached prompt tokens divided by all prompt tokens, from the usage agy reports once each request is done (`context_window.current_usage`). On Gemini 4 roughly the last 2k tokens of every request are never cached, so a small session reads lower than a large one with the same caching. There is no tokens-per-second figure: agy reports usage only after a request has finished, gives no request timing, and its output tokens include hidden thinking.
+
+Options: `preset=compact|balanced|full`, `stackWithDefault`, `showDailyStats`, `showQuota`, `showTier2Status`. The Tier-2 badge comes from the daemon itself: `Tier2: offline` when there is no recent daemon heartbeat, `syncing…` in a herdr pane the daemon has not picked up yet (it takes every agy pane in herdr over on its next tick), `not managing this pane` when the daemon runs but agy is not in a herdr pane, otherwise the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is not pinging: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude —, `KA done(compacted)` after a compaction until the next model reply, or `KA paused(busy)` when agy has shown its model-turn spinner for over two minutes).
 
 ---
 
@@ -225,7 +227,7 @@ agy-fixpack feature uninstall <featureId>
 
 | Feature ID | Tier | Default (`unattended`) | Main options (`--set`) |
 | :--- | :---: | :---: | :--- |
-| `statusline` | T1 | On | `preset=compact\|balanced\|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status` |
+| `statusline` | T1 | On | `preset=compact\|balanced\|full`, `stackWithDefault`, `showDailyStats`, `showQuota`, `showTier2Status` |
 | `output-filter` | T1 | On | `enabled=true\|false`, `capBytes=7900` (`512–65536`), `wrapBuildCommands=false` (opt-in; build/test commands then run outside agy's sandbox) |
 | `auto-approve` | T1 | On | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`; optional L2 judge and L3 fallback: `llmJudge`, `judgeBaseUrl`, `judgeModel`, `judgeApiKeyEnv`, `judgeReasoningEffort`, `judgeFallback=ask\|deny`, `judgeTimeoutMs`, `judgeCacheTtlSec`, `judgeStage2ReasoningEffort`; prefix rules `allowCommandPrefixes` / `excludeCommandPrefixes` (`;`-separated) |
 | `rules` | T1 | On | `target=global-rule\|project-rule\|fenced-agents-md`, `fastIo`, `unattendedDiscipline`, `narrateProgress` |

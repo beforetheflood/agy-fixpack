@@ -24,7 +24,7 @@ function runStatusLineSubprocess(args: string[], stdinText: string, envOverrides
   });
 }
 
-describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json backup/restore", () => {
+describe("statusline: responsive HUD, daily stats, quota & settings.json backup/restore", () => {
   it("formats dynamic quota buckets cleanly (5h, weekly, 24h, ISO reset_time, skipping disabled buckets)", () => {
     const nowMs = Date.parse("2026-11-29T12:00:00Z");
     const summary = formatQuotaSummary(
@@ -70,70 +70,63 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
     expect(multiPoolClaude).toBe("3P-5h 74%");
   });
 
-  it("tracks daily tokens and aggregate cache hit rate monotonically without double-counting on 300ms refreshes, and computes TPS", () => {
+  // The payload sequence agy 1.5.23 sent for 4 requests in 3 turns (captured from a real session): usage arrives once
+  // per finished request and repeats on later redraws; `total_input_tokens` is NOT the sum of the requests' input.
+  it("counts each request once: session and day cache rates are token-weighted over the requests", () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-daily-"));
     try {
-      const baseMs = Date.parse("2026-11-29T10:00:00Z");
+      const baseMs = Date.parse("2026-12-03T13:45:50Z");
+      const cw = (totIn: number, totOut: number, cur: [number, number, number] | null) => ({
+        total_input_tokens: totIn,
+        total_output_tokens: totOut,
+        context_window_size: 1_048_576,
+        current_usage: cur ? { input_tokens: cur[0], output_tokens: cur[2], cache_creation_input_tokens: 0, cache_read_input_tokens: cur[1] } : null,
+      });
+      const seq: Array<[string, ReturnType<typeof cw>]> = [
+        ["working", cw(0, 0, null)],
+        ["working", cw(15_827, 494, [10_956, 0, 494])],
+        ["idle", cw(15_827, 494, [10_956, 0, 494])],
+        ["working", cw(15_827, 494, [10_956, 0, 494])],
+        ["working", cw(16_397, 545, [2_638, 8_907, 51])],
+        ["idle", cw(19_416, 1_020, [6_022, 11_451, 475])],
+        ["working", cw(19_416, 1_020, [6_022, 11_451, 475])],
+        ["idle", cw(19_948, 1_034, [2_600, 15_424, 14])],
+      ];
+      let last: ReturnType<typeof updateDailyStats> | null = null;
+      seq.forEach(([state, context_window], i) => {
+        // Every payload is redrawn several times (300 ms refreshes): never double-counted.
+        for (let r = 0; r < 3; r += 1) {
+          last = updateDailyStats({ conversation_id: "conv-1", agent_state: state, context_window }, { stateDir: tmp, nowMs: baseMs + i * 1_000 + r * 300 });
+        }
+      });
+      const uncached = 10_956 + 2_638 + 6_022 + 2_600;
+      const cached = 0 + 8_907 + 11_451 + 15_424;
+      expect(last!.sessionRequests).toBe(4);
+      expect(last!.sessionCacheHitRate).toBeCloseTo(cached / (cached + uncached), 6);
+      expect(last!.todayCacheHitRate).toBeCloseTo(cached / (cached + uncached), 6);
+      expect(last!.todayTotalTokens).toBe(uncached + cached + 494 + 51 + 475 + 14);
 
-      // Turn starts working with initial token snapshot
-      const p1 = {
-        conversation_id: "conv-1",
-        agent_state: "working",
-        context_window: {
-          total_input_tokens: 10_000,
-          total_output_tokens: 100,
-          current_usage: { input_tokens: 10_000, output_tokens: 100, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 },
-        },
-      };
-      const s1 = updateDailyStats(p1, { stateDir: tmp, nowMs: baseMs });
-      expect(s1.todayTotalTokens).toBe(100_100);
-      expect(s1.todayCacheHitRate).toBeCloseTo(0.9, 2);
-
-      // 5 repeated 300ms refreshes with identical token totals MUST NOT double-count!
-      for (let i = 1; i <= 5; i += 1) {
-        const sr = updateDailyStats(p1, { stateDir: tmp, nowMs: baseMs + i * 300 });
-        expect(sr.todayTotalTokens).toBe(100_100);
-      }
-
-      // Output grows by 250 tokens over 2.5s -> 100.0 tok/s
-      const p2 = {
-        conversation_id: "conv-1",
-        agent_state: "working",
-        context_window: {
-          total_input_tokens: 10_000,
-          total_output_tokens: 350,
-          current_usage: { input_tokens: 10_000, output_tokens: 350, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 },
-        },
-      };
-      const s2 = updateDailyStats(p2, { stateDir: tmp, nowMs: baseMs + 2_500 });
-      expect(s2.todayTotalTokens).toBe(100_350);
-      expect(s2.tps).toBe(100);
-
-      // Transition to idle preserves last-turn TPS without double-counting tokens
-      const s3 = updateDailyStats({ ...p2, agent_state: "idle" }, { stateDir: tmp, nowMs: baseMs + 3_000 });
-      expect(s3.todayTotalTokens).toBe(100_350);
-      expect(s3.tps).toBe(100);
-
-      // Second conversation adds cleanly on same day
-      const s4 = updateDailyStats(
-        {
-          conversation_id: "conv-2",
-          agent_state: "idle",
-          context_window: {
-            total_input_tokens: 5_000,
-            total_output_tokens: 500,
-            current_usage: { input_tokens: 5_000, output_tokens: 500, cache_read_input_tokens: 45_000, cache_creation_input_tokens: 0 },
-          },
-        },
-        { stateDir: tmp, nowMs: baseMs + 4_000 },
+      // A second conversation the same day: the day rate covers both, each session rate only its own requests.
+      const other = updateDailyStats(
+        { conversation_id: "conv-2", agent_state: "idle", context_window: cw(1_000, 100, [1_000, 9_000, 100]) },
+        { stateDir: tmp, nowMs: baseMs + 20_000 },
       );
-      expect(s4.todayTotalTokens).toBe(150_850);
-      expect(existsSync(join(tmp, "agy-fixpack", "statusline-daily.json"))).toBe(true);
+      expect(other.sessionCacheHitRate).toBeCloseTo(0.9, 6);
+      expect(other.todayCacheHitRate).toBeCloseTo((cached + 9_000) / (cached + uncached + 10_000), 6);
+
+      // The next day: today's figures start over, a resumed session keeps its own rate and its counted request.
+      const nextDay = updateDailyStats(
+        { conversation_id: "conv-1", agent_state: "idle", context_window: cw(19_948, 1_034, [2_600, 15_424, 14]) },
+        { stateDir: tmp, nowMs: baseMs + 86_400_000 },
+      );
+      expect(nextDay.todayTotalTokens).toBe(0);
+      expect(nextDay.todayCacheHitRate).toBeNull();
+      expect(nextDay.sessionRequests).toBe(4);
+      expect(nextDay.sessionCacheHitRate).toBeCloseTo(cached / (cached + uncached), 6);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
-
   it("adapts cleanly across 3 terminal width breakpoints (>=110, 80-109, <80), 3 presets, custom 100k-450k cap, NO_COLOR, and Tier-2 state", () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-sl-layout-"));
     try {
@@ -143,7 +136,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
         JSON.stringify({
           contextCap: 200_000,
           keepalive: { enabled: true },
-          statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showTps: true, showDailyStats: true, showQuota: true, showTier2Status: true },
+          statusline: { enabled: true, preset: "balanced", stackWithDefault: false, showDailyStats: true, showQuota: true, showTier2Status: true },
         }),
       );
       // Produce state.json through the real daemon-side store (never a hand-written fixture: that is how a schema mismatch once went unnoticed).
@@ -182,7 +175,10 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       const widePlain = stripAnsi(wide);
       expect(widePlain).toContain("Gemini 4 Neon (high)");
       expect(widePlain).toContain("150k/200k (75%)");
-      expect(widePlain).toContain("100 tok/s");
+      // No TPS: agy sends usage once per finished request with no timing, and output_tokens include hidden thinking.
+      expect(widePlain).not.toContain("tok/s");
+      // One request so far: the session cache rate is that request's (130k of 150k prompt tokens cached).
+      expect(widePlain).toContain("Cache 87%");
       expect(widePlain).toContain("5h 82% (2h14m)");
       expect(widePlain).not.toContain("Gen #");
       expect(widePlain).toContain("KA 195s");
@@ -241,7 +237,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
         JSON.stringify({
           contextCap: 400_000,
           keepalive: { enabled: true },
-          statusline: { enabled: true, preset: "full", showTps: true, showDailyStats: true, showQuota: true, showTier2Status: true },
+          statusline: { enabled: true, preset: "full", showDailyStats: true, showQuota: true, showTier2Status: true },
         }),
       );
 

@@ -31,13 +31,13 @@ describe("state: 30k-450k contextCap clamping & statusline config", () => {
           ...store.getConfig().statusline,
           preset: "full",
           stackWithDefault: true,
-          showTps: false,
+          showQuota: false,
         },
       });
       expect(mid.contextCap).toBe(250_000);
       expect(mid.statusline.preset).toBe("full");
       expect(mid.statusline.stackWithDefault).toBe(true);
-      expect(mid.statusline.showTps).toBe(false);
+      expect(mid.statusline.showQuota).toBe(false);
 
       // Reload from disk and verify config.json mirror
       const reloaded = new AgyFixpackState(dir);

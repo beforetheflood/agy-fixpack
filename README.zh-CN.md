@@ -94,13 +94,13 @@ flowchart TB
 
 **宽屏（`>= 110` 列，2 行）：**
 ```text
-Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
+Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%)
 Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: KA 195s
 ```
 
 **中等宽度（`80–109` 列，2 行精简）：**
 ```text
-G4 Neon·H · ████░░░░ 184k/400k (46%) · 62.4 tok/s
+G4 Neon·H · ████░░░░ 184k/400k (46%)
 Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 ```
 
@@ -109,7 +109,9 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-可配置项：`preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status`。Tier-2 徽标来自守护进程本身：没有近期心跳时显示 `Tier2: offline`；在 herdr 窗格里、守护进程还没来得及接管时显示 `syncing…`（守护进程会在下一轮巡检接管 herdr 里所有的 agy 窗格）；守护进程在运行但 agy 不在 herdr 窗格里时显示 `not managing this pane`；否则显示保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不发心跳的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 和 Claude——、压缩后到下一次模型回复之前的 `KA done(compacted)`，以及 agy 显示模型转圈提示超过两分钟时的 `KA paused(busy)`）。
+`Cache` 是本会话的缓存命中率，`day` 是当天的，都按每次模型请求累计：命中缓存的输入 token 除以全部输入 token，数据来自 agy 在每次请求结束后给出的用量（`context_window.current_usage`）。Gemini 4 每次请求末尾大约 2k token 不进缓存，所以缓存情况相同时，小会话的命中率会比大会话低。状态栏不显示每秒 token 数：agy 只在请求结束后才给用量，不提供请求耗时，而且输出 token 里包含看不见的思考部分。
+
+可配置项：`preset=compact|balanced|full`、`stackWithDefault`、`showDailyStats`、`showQuota`、`showTier2Status`。Tier-2 徽标来自守护进程本身：没有近期心跳时显示 `Tier2: offline`；在 herdr 窗格里、守护进程还没来得及接管时显示 `syncing…`（守护进程会在下一轮巡检接管 herdr 里所有的 agy 窗格）；守护进程在运行但 agy 不在 herdr 窗格里时显示 `not managing this pane`；否则显示保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不发心跳的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 和 Claude——、压缩后到下一次模型回复之前的 `KA done(compacted)`，以及 agy 显示模型转圈提示超过两分钟时的 `KA paused(busy)`）。
 
 ---
 
@@ -223,7 +225,7 @@ agy-fixpack feature uninstall <功能ID>
 
 | 功能 ID | 层级 | 默认（`unattended`） | 主要参数（`--set`） |
 | :--- | :---: | :---: | :--- |
-| `statusline` | T1 | 开 | `preset=compact\|balanced\|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status` |
+| `statusline` | T1 | 开 | `preset=compact\|balanced\|full`、`stackWithDefault`、`showDailyStats`、`showQuota`、`showTier2Status` |
 | `output-filter` | T1 | 开 | `enabled=true\|false`、`capBytes=7900`（`512–65536`）、`wrapBuildCommands=false`（需手动开启；开启后构建/测试命令在 agy 沙箱之外运行） |
 | `auto-approve` | T1 | 开 | `mode=smart-pretooluse-gate\|herdr-skip-perms-blacklist\|unchanged`；可选 L2 裁判与 L3 兜底：`llmJudge`、`judgeBaseUrl`、`judgeModel`、`judgeApiKeyEnv`、`judgeReasoningEffort`、`judgeFallback=ask\|deny`、`judgeTimeoutMs`、`judgeCacheTtlSec`、`judgeStage2ReasoningEffort`；前缀规则 `allowCommandPrefixes` / `excludeCommandPrefixes`（用 `;` 分隔） |
 | `rules` | T1 | 开 | `target=global-rule\|project-rule\|fenced-agents-md`、`fastIo`、`unattendedDiscipline`、`narrateProgress` |

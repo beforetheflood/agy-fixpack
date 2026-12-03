@@ -189,12 +189,13 @@ describe("installer: 2-tier 10-feature lifecycle, statusLine backup/restore, agy
       expect(sl1.feature?.installed).toBe(true);
       const sl2 = configureFeature(
         "statusline",
-        { preset: "compact", stackWithDefault: "true", showTps: "false", showDailyStats: "true", showQuota: "false", showTier2Status: "true" },
+        { preset: "compact", stackWithDefault: "true", showDailyStats: "true", showQuota: "false", showTier2Status: "true" },
         opts,
       );
       expect(sl2.ok).toBe(true);
       expect(sl2.feature?.config["preset"]).toBe("compact");
-      expect(sl2.feature?.config["showTps"]).toBe(false);
+      // TPS was removed (agy gives no request timing, and output_tokens include hidden thinking).
+      expect(configureFeature("statusline", { showTps: "false" }, opts).ok).toBe(false);
       expect(sl2.feature?.config["showQuota"]).toBe(false);
 
       // Output filter

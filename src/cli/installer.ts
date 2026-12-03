@@ -1431,7 +1431,7 @@ export function configureFeature(
             curSl.preset = val as StatusLinePreset;
             curCfgSl.preset = val as StatusLinePreset;
           }
-        } else if (k === "stackWithDefault" || k === "showTps" || k === "showDailyStats" || k === "showQuota" || k === "showTier2Status") {
+        } else if (k === "stackWithDefault" || k === "showDailyStats" || k === "showQuota" || k === "showTier2Status") {
           const b = parseBool(rawVal);
           if (b === null) errors.push(`Invalid boolean for ${k}`);
           else {

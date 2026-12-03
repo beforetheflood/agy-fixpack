@@ -259,8 +259,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     groupZh: "状态栏 HUD",
     labelEn: "HUD Style Preset",
     labelZh: "状态栏样式预设",
-    descEn: "compact = 1-line minimal; balanced = 2-line default; full = rich telemetry + TPS + daily breakdown.",
-    descZh: "compact = 极简单行；balanced = 默认双行均衡；full = 完整遥测 + TPS 速率 + 当日明细。",
+    descEn: "compact = 1-line minimal; balanced = 2-line default; full = rich telemetry + daily breakdown.",
+    descZh: "compact = 极简单行；balanced = 默认双行均衡；full = 完整遥测 + 当日明细。",
     kind: "select",
     options: [
       { value: "compact", labelEn: "compact", labelZh: "compact (紧凑)" },

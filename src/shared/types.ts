@@ -56,7 +56,6 @@ export interface AgyFixpackStatusLineConfig {
   enabled: boolean;
   preset: StatusLinePreset;
   stackWithDefault: boolean;
-  showTps: boolean;
   showDailyStats: boolean;
   showQuota: boolean;
   showTier2Status: boolean;
@@ -363,7 +362,6 @@ export const DEFAULT_STATUSLINE_CONFIG: AgyFixpackStatusLineConfig = {
   enabled: true,
   preset: "balanced",
   stackWithDefault: false,
-  showTps: true,
   showDailyStats: true,
   showQuota: true,
   showTier2Status: true,
