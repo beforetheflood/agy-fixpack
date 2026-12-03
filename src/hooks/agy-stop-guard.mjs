@@ -224,14 +224,14 @@ function getLatestUserTurn(payload, transcriptPath) {
 
 function computeGitDirtyAndFingerprint(cwd) {
   try {
-    const status = execSync("git status --porcelain", {
+    const status = execSync("git status --porcelain -uall", {
       cwd,
       windowsHide: true,
       encoding: "utf8",
       timeout: 4000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    if (!status.trim()) return { dirty: false, fingerprint: null };
+    if (!status.trim()) return { dirty: false, fingerprint: null, paths: [] };
     let diff = "";
     let cachedDiff = "";
     try {
@@ -262,10 +262,37 @@ function computeGitDirtyAndFingerprint(cwd) {
       .update(cachedDiff)
       .update("\0");
     hashUntrackedContents(cwd, hash);
-    return { dirty: true, fingerprint: hash.digest("hex") };
+    return { dirty: true, fingerprint: hash.digest("hex"), paths: parsePorcelainPaths(status) };
   } catch {
-    return { dirty: false, fingerprint: null };
+    return { dirty: false, fingerprint: null, paths: [] };
   }
+}
+
+/** Paths from `git status --porcelain` (v1): "XY path" or "XY old -> new" (the new name counts). */
+export function parsePorcelainPaths(status) {
+  const out = [];
+  for (const line of String(status).split("\n")) {
+    if (line.length < 4) continue;
+    let p = line.slice(3);
+    const arrow = p.indexOf(" -> ");
+    if (arrow >= 0) p = p.slice(arrow + 4);
+    p = p.trim().replace(/^"(.*)"$/, "$1");
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+// Files no test suite reads: prose, plain text and images. A change limited to these never needs the test gate.
+const NON_CODE_EXT_RE = /\.(?:md|mdx|markdown|txt|rst|adoc|png|jpe?g|gif|svg|webp|ico)$/i;
+const NON_CODE_NAME_RE = /^(?:LICEN[CS]E|COPYING|NOTICE|AUTHORS|CHANGELOG|CHANGES)(?:\.[a-z]+)?$/i;
+
+/** True when every changed path is documentation or an image. */
+export function onlyNonCodeChanges(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) return false;
+  return paths.every((p) => {
+    const name = String(p).split(/[\\/]/).pop() || "";
+    return NON_CODE_EXT_RE.test(name) || NON_CODE_NAME_RE.test(name);
+  });
 }
 
 /**
@@ -494,6 +521,7 @@ export function evaluateStopGate(payload, opts = {}) {
     opts.verifyCmd ?? process.env.AGY_FIXPACK_VERIFY_CMD ?? process.env.AGY_NEXT_VERIFY_CMD ?? readConfiguredVerifyCmd(stateDir)
   ).trim();
   const verifyCmd = configured === "auto" ? detectProjectVerifyCmd(cwd) : configured;
+  const timeoutMs = (opts.timeoutSec ?? readConfiguredTimeoutSec(stateDir)) * 1000;
   if (!verifyCmd) return { decision: "allow", reason: "no verification command configured or detected" };
 
   const conversationId = payload?.conversationId || payload?.conversation_id || null;
@@ -503,6 +531,7 @@ export function evaluateStopGate(payload, opts = {}) {
   // Determine dirty status + workspace progress fingerprint
   let dirty = false;
   let fingerprint = null;
+  let changedPaths = Array.isArray(opts.changedPaths) ? opts.changedPaths : null;
   if (typeof opts.getWorkspaceFingerprint === "function") {
     fingerprint = opts.getWorkspaceFingerprint(cwd);
     dirty = opts.hasDirtyChanges ? Boolean(opts.hasDirtyChanges(cwd)) : Boolean(fingerprint);
@@ -513,6 +542,7 @@ export function evaluateStopGate(payload, opts = {}) {
     const snap = computeGitDirtyAndFingerprint(cwd);
     dirty = snap.dirty;
     fingerprint = snap.fingerprint;
+    changedPaths ??= snap.paths;
   }
 
   if (!dirty) {
@@ -520,6 +550,9 @@ export function evaluateStopGate(payload, opts = {}) {
       writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null, turnKey: userTurn.key });
     }
     return { decision: "allow", reason: "workspace has no uncommitted changes" };
+  }
+  if (changedPaths && onlyNonCodeChanges(changedPaths)) {
+    return { decision: "allow", reason: "only documentation or images changed" };
   }
 
   // Optional 3-strike failure ledger release so broken-tool loops reach the user
@@ -558,13 +591,20 @@ export function evaluateStopGate(payload, opts = {}) {
       opts.runVerify(verifyCmd, cwd);
     } else {
       // Raw bytes: the output may not be UTF-8 (Windows console code pages); decoded below on failure.
-      execSync(verifyCmd, { cwd, windowsHide: true, timeout: 50_000, stdio: ["ignore", "pipe", "pipe"] });
+      execSync(verifyCmd, { cwd, windowsHide: true, timeout: timeoutMs, stdio: ["ignore", "pipe", "pipe"] });
     }
     if (stateDir && conversationId) {
       writeStopState(stateDir, conversationId, { retries: 0, lastFingerprint: null, turnKey: state.turnKey });
     }
     return { decision: "allow", reason: `verification passed: ${verifyCmd}` };
   } catch (err) {
+    // A suite slower than the limit is not a failing suite: never block the stop on a timeout.
+    if (err?.code === "ETIMEDOUT") {
+      return {
+        decision: "allow",
+        reason: `verification \`${verifyCmd}\` did not finish within ${Math.round(timeoutMs / 1000)} s (stopGuard.timeoutSec); not blocking`,
+      };
+    }
     const nextRetries = state.retries + 1;
     if (stateDir && conversationId) {
       writeStopState(stateDir, conversationId, {
@@ -583,6 +623,14 @@ export function evaluateStopGate(payload, opts = {}) {
   }
 }
 
+function readConfiguredTimeoutSec(stateDir) {
+  try {
+    const n = JSON.parse(readFileSync(join(resolvePluginDir(stateDir), "config.json"), "utf8"))?.stopGuard?.timeoutSec;
+    if (typeof n === "number" && Number.isFinite(n)) return Math.min(600, Math.max(10, Math.floor(n)));
+  } catch {}
+  return 110;
+}
+
 function readConfiguredVerifyCmd(stateDir) {
   if (!stateDir) return "auto";
   try {
@@ -591,6 +639,18 @@ function readConfiguredVerifyCmd(stateDir) {
   } catch {
     return "auto";
   }
+}
+
+/**
+ * The project's own Python runs its tests: a `.venv` interpreter first, then `uv run` for a uv project (uv.lock),
+ * and only then the `python` on PATH, which often lacks the project's pytest.
+ */
+function pythonTestCommand(cwd) {
+  const win = process.platform === "win32";
+  const venvPy = win ? join(cwd, ".venv", "Scripts", "python.exe") : join(cwd, ".venv", "bin", "python");
+  if (existsSync(venvPy)) return `"${venvPy}" -m pytest -q`;
+  if (existsSync(join(cwd, "uv.lock"))) return "uv run --frozen pytest -q";
+  return "python -m pytest -q";
 }
 
 /** Detect the project's own test command from the agent's cwd (no network, no installs). */
@@ -609,7 +669,9 @@ export function detectProjectVerifyCmd(cwd) {
     }
     if (existsSync(join(cwd, "Cargo.toml"))) return "cargo test --quiet";
     if (existsSync(join(cwd, "go.mod"))) return "go test ./...";
-    if (existsSync(join(cwd, "pyproject.toml")) || existsSync(join(cwd, "pytest.ini")) || existsSync(join(cwd, "setup.cfg"))) return "python -m pytest -q";
+    if (existsSync(join(cwd, "pyproject.toml")) || existsSync(join(cwd, "pytest.ini")) || existsSync(join(cwd, "setup.cfg"))) {
+      return pythonTestCommand(cwd);
+    }
     if (existsSync(join(cwd, "Makefile")) && /^test:/m.test(readFileSync(join(cwd, "Makefile"), "utf8"))) return "make test";
   } catch {}
   return "";

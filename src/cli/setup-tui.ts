@@ -18,6 +18,7 @@ import { getAgyFixpackState } from "../core/state.ts";
 import { tr, type CliLang } from "./i18n.ts";
 import {
   applyModuleSelections,
+  describeDaemonRestart,
   getEffectiveSelections,
   PRESET_SELECTIONS,
   readInstalledManifest,
@@ -361,12 +362,12 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     labelEn: "Also Filter Build/Test Commands",
     labelZh: "也过滤构建/测试命令",
     descEn:
-      "Off by default; the filter then only handles search and status commands (rg, grep, fd, tree, git log/status, docker ps, kubectl get). " +
+      "Off by default; the filter then only handles search and status commands (rg, grep, fd, tree, git log, docker ps, kubectl get). " +
       "When on, build, test and install commands (npm test, cargo build, pytest, make, eslint, ...) are filtered too. " +
       "Warning: they then run outside agy's terminal sandbox with your full user permissions, including code from the " +
       "repository (npm scripts, postinstall, build.rs, conftest.py, Makefiles). Only enable it for repositories you trust.",
     descZh:
-      "默认关闭，此时过滤器只处理搜索和状态类命令（rg、grep、fd、tree、git log/status、docker ps、kubectl get）。" +
+      "默认关闭，此时过滤器只处理搜索和状态类命令（rg、grep、fd、tree、git log、docker ps、kubectl get）。" +
       "开启后，构建、测试和安装命令（npm test、cargo build、pytest、make、eslint 等）也会被过滤。" +
       "警告：这些命令会在 agy 的终端沙箱之外运行，拥有你的全部用户权限，其中也包括仓库里的代码" +
       "（npm scripts、postinstall、build.rs、conftest.py、Makefile）。只在你信任的仓库中开启。",
@@ -1000,6 +1001,7 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
   }
 
   state.dirty = false;
+  const daemonLine = describeDaemonRestart(res.daemonRestart, state.lang === "zh" ? "zh" : "en");
   const capK = Math.round(state.config.contextCap / 1000);
   const hookCount = res.manifest?.installedHookKeys.length ?? 0;
   const rulesTag = rulesAreDisabled(state.selections) ? "off" : state.selections.moduleC.target;
@@ -1010,7 +1012,7 @@ export function saveTuiState(state: TuiState): { ok: boolean; message: string } 
       state.lang,
       `Saved & applied! (${hookCount} hooks, statusLine=${res.manifest?.statusLineInstalled ? "on" : "off"}, rules=${rulesTag}, cap=${capK}k${filterRule ? ", settings.json +permissions.allow for the output filter" : ""})`,
       `保存并应用成功！（${hookCount} 个 Hook，状态栏=${res.manifest?.statusLineInstalled ? "开启" : "关闭"}，规则=${rulesTag}，上限=${capK}k${filterRule ? "，settings.json 已为输出过滤器加入 permissions.allow 规则" : ""}）`,
-    ),
+    ) + (daemonLine ? ` ${daemonLine}` : ""),
   };
 }
 

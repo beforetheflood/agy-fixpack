@@ -13,7 +13,8 @@ import { buildRestoreMessage, evaluateCompactRestore, parseSteps, pendingCheckpo
 // @ts-expect-error zero-dep ESM hook script
 import { formatStatusLine, stripAnsi } from "../src/hooks/agy-statusline.mjs";
 import { agyProcessEnv, AUTO_COMPACT_ENV, compactionOverrideTokens, runAgyWrapper } from "../src/core/agy-wrapper.ts";
-import { executeCompactionForPane } from "../src/core/compaction/controller.ts";
+import { executeCompactionForPane, tickAgyTelemetry } from "../src/core/compaction/controller.ts";
+import { tickAgyKeepaliveMonitor } from "../src/core/keepalive.ts";
 import { reapOrphanedPanes, recordOwnedPane } from "../src/core/owned-panes.ts";
 import { AgyFixpackState } from "../src/core/state.ts";
 import { createTuiState, TUI_FIELDS } from "../src/cli/setup-tui.ts";
@@ -362,3 +363,113 @@ describe("setup TUI: options that depend on others say so", () => {
   });
 });
 
+
+// Field report (Windows, agy 1.5.23): after Idle-to-Compact the daemon sent a second `/compact` 90 s later. Its own
+// `/compact` + CHECKPOINT read as user activity, the CHECKPOINT's usage (the size before compacting, 117k) passed
+// the ROI gate, the old request time made the stretch "cold", and the cold branch compacted again after the cooldown.
+describe("Idle-to-Compact compacts once and then waits for the next model reply", () => {
+  it("replays the reported chain on a real transcript for an hour: exactly one /compact", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agyfx-ic-once-"));
+    try {
+      const tx = join(root, "transcript_full.jsonl");
+      const t0 = Date.parse("2026-12-03T12:50:00Z");
+      const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+      const usage = (total: number) => ({ input_tokens: 2_000, cache_read_tokens: total - 2_000, output_tokens: 20, model: "gemini-4-hydrogen-low" });
+      let idx = 0;
+      const add = (o: Record<string, unknown>) => appendFileSync(tx, step({ step_index: idx++, ...o }) + "\n");
+      add({ type: "USER_INPUT", content: "<USER_REQUEST>\nwork on the plan\n</USER_REQUEST>", created_at: iso(t0) });
+      add({ type: "PLANNER_RESPONSE", content: "done for now", created_at: iso(t0), ...usage(117_300) });
+
+      const store = new AgyFixpackState(join(root, "state"), { persist: true });
+      store.updateConfig({
+        compactCooldownMs: 90_000,
+        keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 2, minTokensRoi: 60_000, jitterSec: 0, compactOnMaxPings: true },
+      });
+      store.observePaneSession("t2d", "conv", tx, root);
+      const pane: HerdrPane = { workspace_id: "w", tab_id: "t", pane_id: "t2d", agent: "agy", agent_status: "idle", cwd: root };
+
+      let now = t0 + 1_000;
+      const typed: string[] = [];
+      const compactDeps = {
+        store,
+        now: () => now,
+        readScreen: async () => null,
+        sleep: async (ms: number) => { now += ms; },
+        sendCommand: async (_p: string, cmd: string) => {
+          typed.push(cmd);
+          add({ type: "USER_INPUT", content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>", created_at: iso(now) });
+          // agy records the compaction call's usage on the CHECKPOINT: the size BEFORE compacting.
+          add({ type: "CHECKPOINT", content: "# Resuming from a compaction", created_at: iso(now), ...usage(117_300) });
+        },
+      };
+      const kaDeps = {
+        store,
+        now: () => now,
+        random: () => 0.5,
+        readScreen: async () => null,
+        sendPing: async (_p: string, text: string) => {
+          typed.push("ping");
+          add({ type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`, created_at: iso(now) });
+          add({ type: "PLANNER_RESPONSE", content: "OK", created_at: iso(now), ...usage(117_400) });
+        },
+        idleCompact: (p: HerdrPane) => executeCompactionForPane(p, { manual: false, deps: compactDeps }),
+      };
+
+      for (let elapsed = 0; elapsed < 3_600_000; elapsed += 15_000) {
+        tickAgyTelemetry([pane], { store });
+        await tickAgyKeepaliveMonitor([pane], kaDeps);
+        now += 15_000;
+      }
+
+      expect(typed.filter((c) => c === "ping").length).toBe(2);
+      expect(typed.filter((c) => c === "/compact")).toEqual(["/compact"]);
+      expect(store.getPane("t2d")?.keepalive.inactiveReason).toBe("compacted");
+
+      // The user comes back: a new turn re-arms keepalive for a new stretch.
+      add({ type: "USER_INPUT", content: "<USER_REQUEST>\ncontinue\n</USER_REQUEST>", created_at: iso(now) });
+      add({ type: "PLANNER_RESPONSE", content: "continuing", created_at: iso(now), ...usage(80_000) });
+      tickAgyTelemetry([pane], { store });
+      await tickAgyKeepaliveMonitor([pane], kaDeps);
+      expect(store.getPane("t2d")?.keepalive.inactiveReason).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("the controller itself refuses an automatic /compact when nothing was said since the last CHECKPOINT", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agyfx-ic-guard-"));
+    try {
+      const tx = join(root, "transcript_full.jsonl");
+      writeFileSync(tx, [
+        step({ step_index: 0, type: "USER_INPUT", content: "hi" }),
+        step({ step_index: 1, type: "PLANNER_RESPONSE", content: "hello" }),
+        step({ step_index: 2, type: "USER_INPUT", content: "/compact" }),
+        step({ step_index: 3, type: "CHECKPOINT", content: "summary" }),
+      ].join("\n") + "\n");
+      const store = new AgyFixpackState(join(root, "state"), { persist: true });
+      store.observePaneSession("p1", "conv", tx, root);
+      const pane: HerdrPane = { workspace_id: "w", tab_id: "t", pane_id: "p1", agent: "agy", agent_status: "idle", cwd: root };
+      const sent: string[] = [];
+      let now = 1_000_000;
+      const deps = {
+        store,
+        now: () => now,
+        readScreen: async () => null,
+        sleep: async (ms: number) => { now += ms; },
+        sendCommand: async (_p: string, c: string) => {
+          sent.push(c);
+          appendFileSync(tx, step({ step_index: 4, type: "CHECKPOINT", content: "summary 2" }) + "\n");
+        },
+      };
+      const auto = await executeCompactionForPane(pane, { deps });
+      expect(auto.ok).toBe(false);
+      expect(auto.message).toMatch(/already compacted/);
+      expect(sent).toEqual([]);
+      // A /compact the user asks for explicitly is still sent.
+      await executeCompactionForPane(pane, { manual: true, deps });
+      expect(sent).toEqual(["/compact"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

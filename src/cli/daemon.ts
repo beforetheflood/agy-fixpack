@@ -366,7 +366,9 @@ function printHelp(lang: CliLang): void {
       `agy-fixpack background daemon (Tier 2: keepalive, Idle-to-Compact and safety monitoring for agy panes in herdr)
 
 Usage:
-  agy-fixpack daemon [options]
+  agy-fixpack daemon [options]           Run the daemon in the foreground
+  agy-fixpack daemon status|stop|restart Check, stop or restart the background daemon (restart after updating
+                                         agy-fixpack: a running daemon keeps the code it started with)
 
 Options:
   --state-dir <dir>     State directory (default: $AGY_FIXPACK_STATE_DIR or ~/.local/state/agy-fixpack)
@@ -381,7 +383,9 @@ Options:
       `agy-fixpack 后台守护进程（Tier 2：为 herdr 中的 agy 窗格提供缓存保活、空闲后压缩和安全监控）
 
 用法：
-  agy-fixpack daemon [选项]
+  agy-fixpack daemon [选项]              在前台运行守护进程
+  agy-fixpack daemon status|stop|restart 查看、停止或重启后台守护进程（更新 agy-fixpack 后请重启：
+                                         运行中的守护进程会一直使用它启动时的代码）
 
 选项：
   --state-dir <dir>     状态目录（默认：$AGY_FIXPACK_STATE_DIR 或 ~/.local/state/agy-fixpack）
@@ -397,7 +401,62 @@ Options:
   );
 }
 
+/** `agy-fixpack daemon stop|restart|status`: control the running daemon instead of starting one in the foreground. */
+export async function runDaemonControl(action: "stop" | "restart" | "status", argv: readonly string[]): Promise<number> {
+  const opts = parseDaemonArgs(argv);
+  const { resolveAgyFixpackPluginDir } = await import("../core/state.ts");
+  const pluginDir = resolveAgyFixpackPluginDir(opts.stateDir);
+  const pidFile = join(pluginDir, "daemon.pid");
+  const readPid = (): number => {
+    try { return parseDaemonPidFile(readFileSync(pidFile, "utf8")).pid; } catch { return 0; }
+  };
+  if (action === "status") {
+    const pid = readPid();
+    const verdict = pid > 0 ? probeDaemonPid(pid, { pluginDir }) : "dead";
+    if (verdict === "dead") {
+      console.log(tr(opts.lang, "[agy-fixpack:daemon] not running", "[agy-fixpack:daemon] 未运行"));
+      return 1;
+    }
+    console.log(tr(opts.lang, `[agy-fixpack:daemon] running, pid ${pid}${verdict === "daemon" ? "" : " (no recent heartbeat)"}`, `[agy-fixpack:daemon] 运行中，pid ${pid}${verdict === "daemon" ? "" : "（近期没有心跳）"}`));
+    return 0;
+  }
+  const installer = await import("./installer.ts");
+  if (action === "stop") {
+    const r = installer.stopRunningDaemonIfAny(opts.stateDir);
+    if (r.stillRunningPid !== null) {
+      console.error(tr(opts.lang, `[agy-fixpack:daemon] pid ${r.stillRunningPid} did not stop`, `[agy-fixpack:daemon] pid ${r.stillRunningPid} 没有停止`));
+      return 1;
+    }
+    console.log(r.stoppedPid !== null
+      ? tr(opts.lang, `[agy-fixpack:daemon] stopped pid ${r.stoppedPid}`, `[agy-fixpack:daemon] 已停止 pid ${r.stoppedPid}`)
+      : tr(opts.lang, "[agy-fixpack:daemon] not running", "[agy-fixpack:daemon] 未运行"));
+    return 0;
+  }
+  // restart: also starts a daemon when none was running.
+  const r = installer.restartRunningDaemon(opts.stateDir);
+  if (r.stillRunningPid !== null) {
+    console.error(tr(opts.lang, `[agy-fixpack:daemon] pid ${r.stillRunningPid} did not stop`, `[agy-fixpack:daemon] pid ${r.stillRunningPid} 没有停止`));
+    return 1;
+  }
+  let started = r.started;
+  if (r.stoppedPid === null) {
+    const { daemonEnv, defaultEnsureBackgroundDaemon } = await import("../core/agy-wrapper.ts");
+    const { resolve } = await import("node:path");
+    started = defaultEnsureBackgroundDaemon(opts.stateDir, pluginDir, resolve(import.meta.dir, "..", ".."), daemonEnv(process.env));
+  }
+  if (!started) {
+    console.error(tr(opts.lang, "[agy-fixpack:daemon] could not start a new daemon", "[agy-fixpack:daemon] 无法启动新的守护进程"));
+    return 1;
+  }
+  console.log(r.stoppedPid !== null
+    ? tr(opts.lang, `[agy-fixpack:daemon] restarted (old pid ${r.stoppedPid})`, `[agy-fixpack:daemon] 已重启（旧 pid ${r.stoppedPid}）`)
+    : tr(opts.lang, "[agy-fixpack:daemon] started", "[agy-fixpack:daemon] 已启动"));
+  return 0;
+}
+
 export async function runDaemonCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const sub = argv[0];
+  if (sub === "stop" || sub === "restart" || sub === "status") return runDaemonControl(sub, argv.slice(1));
   const opts = parseDaemonArgs(argv);
   if (opts.help) {
     printHelp(opts.lang);

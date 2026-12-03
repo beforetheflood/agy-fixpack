@@ -71,7 +71,6 @@ const DEFAULT_WRAPPED = [
   "tree -L 2",
   "git log -n 20",
   "git --no-pager log --oneline",
-  "git status",
   "git blame src/a.ts",
   "git grep -n foo",
   "git shortlog -sn",
@@ -83,6 +82,12 @@ const DEFAULT_WRAPPED = [
 ];
 
 describe("default output-filter scope", () => {
+  it("leaves short-output commands alone (wrapping them only trips agy's cloud safety monitor)", () => {
+    for (const cmd of ["git status", "git status -s", "git status --short", "git --no-pager status"]) {
+      expect([cmd, shouldWrapCommand(cmd)]).toEqual([cmd, false]);
+    }
+  });
+
   it("does not wrap commands that run repository code", () => {
     for (const cmd of RUNS_REPO_CODE) expect([cmd, shouldWrapCommand(cmd)]).toEqual([cmd, false]);
     for (const cmd of RUNS_REPO_CODE) {

@@ -33,6 +33,7 @@ import {
   uninstallAgyFixpackStatusLine,
 } from "../core/agy-binding.ts";
 import { getAgyShimStatus, installAgyShim, uninstallAgyShim } from "../core/shim-manager.ts";
+import { daemonEnv, defaultEnsureBackgroundDaemon } from "../core/agy-wrapper.ts";
 import { getAgyFixpackState, resolveAgyFixpackPluginDir, type AgyFixpackState } from "../core/state.ts";
 import {
   commandLineLooksLikeDaemon,
@@ -301,6 +302,13 @@ export interface ApplyModulesOptions {
   outputCapBytes?: number;
   shimDir?: string;
   configPatch?: Partial<AgyFixpackConfig>;
+  /**
+   * Restart a running daemon after a successful install so it runs the current code (default true). Config-only
+   * changes pass false: the daemon re-reads config.json every tick.
+   */
+  restartDaemon?: boolean;
+  /** Test seam for the daemon restart. */
+  restartDaemonImpl?: (stateDir: string) => RestartDaemonResult;
 }
 
 export interface ApplyModulesResult {
@@ -308,6 +316,8 @@ export interface ApplyModulesResult {
   errors: string[];
   manifest: ExtendedManifest | null;
   externalHints: string[];
+  /** Set when a running daemon was found after the install. */
+  daemonRestart?: RestartDaemonResult;
 }
 
 function resolveEffectiveStateDir(opts: {
@@ -449,6 +459,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       llmJudgeEnabled: currentCfg.autoApproveJudge.enabled,
       llmJudgeTimeoutMs: currentCfg.autoApproveJudge.timeoutMs,
       stopGuard: normalizedSelections.moduleE.stopTestGate,
+      stopGuardTimeoutSec: currentCfg.stopGuard.timeoutSec,
     });
 
     // 2. Write new Module C rules
@@ -602,7 +613,14 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       try { rmSync(legacyMPath, { force: true }); } catch {}
     }
 
-    return { ok: true, errors: [], manifest, externalHints };
+    let daemonRestart: RestartDaemonResult | undefined;
+    if (opts.restartDaemon !== false) {
+      try {
+        const r = (opts.restartDaemonImpl ?? restartRunningDaemon)(stateDir);
+        if (r.stoppedPid !== null || r.stillRunningPid !== null) daemonRestart = r;
+      } catch {}
+    }
+    return { ok: true, errors: [], manifest, externalHints, daemonRestart };
   } catch (err) {
     return {
       ok: false,
@@ -766,6 +784,61 @@ export function stopRunningDaemonIfAny(
   if (useStopFile) removeStopFile();
   removePidFile();
   return { stoppedPid: pid, stillRunningPid: null };
+}
+
+export interface RestartDaemonResult {
+  /** pid of the daemon that was stopped, or null when none was running. */
+  stoppedPid: number | null;
+  /** A daemon that ignored the stop request (nothing new was started then). */
+  stillRunningPid: number | null;
+  started: boolean;
+}
+
+/**
+ * Stops a running daemon and starts a new one from the current code. A daemon keeps the code it was started with,
+ * so after `git pull` + setup an old process would otherwise go on with the old behaviour. Config changes need no
+ * restart (the daemon re-reads config.json every tick); when no daemon runs, none is started (the wrapper starts
+ * one on demand).
+ */
+export function restartRunningDaemon(
+  stateDir: string,
+  deps: {
+    stop?: (stateDir: string) => { stoppedPid: number | null; stillRunningPid: number | null };
+    start?: (stateDir: string, pluginDir: string, repoRoot: string, env: Record<string, string | undefined>) => boolean;
+    env?: Record<string, string | undefined>;
+  } = {},
+): RestartDaemonResult {
+  const stopped = (deps.stop ?? ((d: string) => stopRunningDaemonIfAny(d)))(stateDir);
+  if (stopped.stoppedPid === null || stopped.stillRunningPid !== null) {
+    return { stoppedPid: stopped.stoppedPid, stillRunningPid: stopped.stillRunningPid, started: false };
+  }
+  const repoRoot = resolve(import.meta.dir, "..", "..");
+  const start = deps.start ?? ((d, plugin, root, env) => defaultEnsureBackgroundDaemon(d, plugin, root, daemonEnv(env)));
+  let started = false;
+  try {
+    started = start(stateDir, resolveAgyFixpackPluginDir(stateDir), repoRoot, deps.env ?? process.env);
+  } catch {
+    started = false;
+  }
+  return { stoppedPid: stopped.stoppedPid, stillRunningPid: null, started };
+}
+
+/** One line telling the user what happened to the running daemon after an install, or null when none ran. */
+export function describeDaemonRestart(r: RestartDaemonResult | undefined, lang: "en" | "zh"): string | null {
+  if (!r) return null;
+  if (r.stillRunningPid !== null) {
+    return lang === "zh"
+      ? `守护进程 pid ${r.stillRunningPid} 没有响应停止请求，仍在运行旧代码。请运行 \`agy-fixpack daemon restart\`。`
+      : `The daemon (pid ${r.stillRunningPid}) did not stop and still runs the old code. Run \`agy-fixpack daemon restart\`.`;
+  }
+  if (r.started) {
+    return lang === "zh"
+      ? `已重启后台守护进程（旧 pid ${r.stoppedPid}），新进程运行当前代码。`
+      : `Restarted the background daemon (old pid ${r.stoppedPid}); the new one runs the current code.`;
+  }
+  return lang === "zh"
+    ? `已停止旧的守护进程（pid ${r.stoppedPid}），但新进程没能启动。请运行 \`agy-fixpack daemon restart\`。`
+    : `Stopped the old daemon (pid ${r.stoppedPid}), but a new one did not start. Run \`agy-fixpack daemon restart\`.`;
 }
 
 export function uninstallAll(opts: UninstallOptions = {}): UninstallResult {
@@ -997,6 +1070,7 @@ export interface FeatureOpResult {
   feature: FeatureStatusInfo | null;
   manifest: ExtendedManifest | null;
   hooks: HookInstallStatus;
+  daemonRestart?: RestartDaemonResult;
 }
 
 function buildNeutralBaseSelections(): ModuleSelections {
@@ -1257,7 +1331,7 @@ export function installSingleFeature(featureId: FeatureId, opts: FeatureOpOption
   });
   const hooks = getHookInstallStatus(ctx.home);
   const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;
-  return { ok: res.ok, featureId, action: "install", errors: res.errors, feature, manifest: res.manifest, hooks };
+  return { ok: res.ok, featureId, action: "install", errors: res.errors, feature, manifest: res.manifest, hooks, daemonRestart: res.daemonRestart };
 }
 
 export function uninstallSingleFeature(featureId: FeatureId, opts: FeatureOpOptions = {}): FeatureOpResult {
@@ -1317,7 +1391,7 @@ export function uninstallSingleFeature(featureId: FeatureId, opts: FeatureOpOpti
   });
   const hooks = getHookInstallStatus(ctx.home);
   const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;
-  return { ok: res.ok, featureId, action: "uninstall", errors: res.errors, feature, manifest: res.manifest, hooks };
+  return { ok: res.ok, featureId, action: "uninstall", errors: res.errors, feature, manifest: res.manifest, hooks, daemonRestart: res.daemonRestart };
 }
 
 export function configureFeature(
@@ -1471,6 +1545,10 @@ export function configureFeature(
         } else if (k === "verifyCmd") {
           // "auto" detects the project's test command; "" disables the gate; anything else runs as-is.
           cfgPatch.stopGuard = { ...(cfgPatch.stopGuard ?? ctx.cfg.stopGuard), verifyCmd: String(rawVal).trim() };
+        } else if (k === "timeoutSec") {
+          const n = Number(String(rawVal).trim());
+          if (!Number.isFinite(n) || n < 10 || n > 600) errors.push("timeoutSec must be 10..600");
+          else cfgPatch.stopGuard = { ...(cfgPatch.stopGuard ?? ctx.cfg.stopGuard), timeoutSec: Math.floor(n) };
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }
@@ -1575,6 +1653,7 @@ export function configureFeature(
     outputCapBytes: nextOutputCapBytes,
     shimDir: ctx.shimDir,
     configPatch: Object.keys(cfgPatch).length > 0 ? cfgPatch : undefined,
+    restartDaemon: false,
   });
   const hooks = getHookInstallStatus(ctx.home);
   const feature = res.ok ? (listFeaturesStatus(opts).find((f) => f.id === featureId) ?? null) : null;

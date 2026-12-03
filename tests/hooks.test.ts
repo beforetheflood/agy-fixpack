@@ -306,7 +306,8 @@ describe("hooks: standalone agy-fixpack zero-dep lifecycle hooks & binding", () 
       writeFileSync(join(gitRepo, "a.txt"), "initial\n");
       execFileSync("git", ["add", "a.txt"], { cwd: gitRepo });
       execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: gitRepo });
-      writeFileSync(join(gitRepo, "a.txt"), "modified\n");
+      // A code file: a change limited to .txt/.md skips the gate.
+      writeFileSync(join(gitRepo, "a.ts"), "modified\n");
 
       const subPayload = { conversationId: "conv-git-sub", terminationReason: "NO_TOOL_CALL", continuationActive: false, cwd: gitRepo };
       const subEnv = { AGY_FIXPACK_VERIFY_CMD: 'node -e "process.exit(1)"' };

@@ -384,6 +384,16 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       store.recordDaemonHeartbeat(15_000);
       store.save(true);
       expect(line()).toContain("Tier2: not managing this pane");
+      // inside a herdr pane the daemon has not ticked yet: it will take the pane over, so no "not managing"
+      const prevPane = process.env.HC_TERMINAL_ID;
+      process.env.HC_TERMINAL_ID = "t2b";
+      try {
+        expect(line()).toContain("Tier2: syncing…");
+        expect(line()).not.toContain("not managing");
+      } finally {
+        if (prevPane === undefined) delete process.env.HC_TERMINAL_ID;
+        else process.env.HC_TERMINAL_ID = prevPane;
+      }
       // live daemon managing this conversation, KA downgraded to 120s
       store.observePaneSession("mine", "conv-x", join(tmp, "x.jsonl"), tmp);
       store.getPane("mine")!.keepalive.downgradedTo120s = true;

@@ -190,10 +190,13 @@ export function computeTokenTelemetry(steps: readonly AgyTranscriptStep[]): Toke
   let latestModel: string | null = null;
   let lastPlannerCreatedAtMs: number | null = null;
   let lastStepIndex = -1;
+  let compactedSinceReply = false;
 
   for (const step of steps) {
     if (step.stepIndex > lastStepIndex) lastStepIndex = step.stepIndex;
+    if (step.type === "CHECKPOINT") compactedSinceReply = true;
     if (step.type === "PLANNER_RESPONSE") {
+      compactedSinceReply = false;
       if (step.model && step.model.trim()) {
         latestModel = step.model.trim();
       }
@@ -225,6 +228,7 @@ export function computeTokenTelemetry(steps: readonly AgyTranscriptStep[]): Toke
       lastStepIndex,
       model: latestModel,
       lastPlannerCreatedAtMs,
+      compactedSinceReply,
       source: "usage",
       updatedAtMs: Date.now(),
     };
@@ -247,6 +251,7 @@ export function computeTokenTelemetry(steps: readonly AgyTranscriptStep[]): Toke
     lastStepIndex,
     model: latestModel,
     lastPlannerCreatedAtMs,
+    compactedSinceReply,
     source: "estimated",
     updatedAtMs: Date.now(),
   };

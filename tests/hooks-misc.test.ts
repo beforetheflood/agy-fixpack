@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 // @ts-expect-error zero-dep ESM hook script
-import { decodeCommandOutput, evaluateStopGate, readLatestUserTurnFromTranscript } from "../src/hooks/agy-stop-guard.mjs";
+import { decodeCommandOutput, detectProjectVerifyCmd, evaluateStopGate, onlyNonCodeChanges, parsePorcelainPaths, readLatestUserTurnFromTranscript } from "../src/hooks/agy-stop-guard.mjs";
 // @ts-expect-error zero-dep ESM hook script
 import { formatStatusLine, truncateVisible, updateDailyStats, visibleWidth } from "../src/hooks/agy-statusline.mjs";
 // @ts-expect-error zero-dep ESM hook script
@@ -146,7 +146,8 @@ describe("stop guard: per-turn retry budget, untracked progress, output decoding
     withTmp("agy-fp-misc-stop-", (tmp) => {
       const repo = join(tmp, "repo");
       initRepo(repo);
-      writeFileSync(join(repo, "a.txt"), "changed\n");
+      // A code file: a change limited to .txt/.md would skip the gate.
+      writeFileSync(join(repo, "a.ts"), "changed\n");
       const p = spawnSync("node", [join(HOOKS_DIR, "agy-stop-guard.mjs"), "--state-dir", join(tmp, "state")], {
         input: JSON.stringify({ conversationId: "conv-out", terminationReason: "NO_TOOL_CALL", cwd: repo }),
         encoding: "utf8",
@@ -296,6 +297,71 @@ describe("session start: transcript path", () => {
       expect(resolveFullTranscriptPath(compact, tmp, "s1")).toBe(compact);
       writeFileSync(join(logs, "transcript_full.jsonl"), "{}\n");
       expect(resolveFullTranscriptPath(compact, tmp, "s1")).toBe(join(logs, "transcript_full.jsonl"));
+    });
+  });
+});
+
+// Field report (Windows): the full suite took ~69 s while the gate killed it at 50 s and reported a failure; a
+// docs-only change still ran the suite; a uv project ran the PATH python, which has no pytest.
+describe("stop guard: docs-only changes, slow suites, project Python", () => {
+  const stopPayload = (repo: string, tr: string) => ({ conversationId: "c-sg", terminationReason: "NO_TOOL_CALL", cwd: repo, transcriptPath: tr });
+
+  it("does not run the tests when only documentation or images changed", () => {
+    withTmp("agy-fp-sg-docs-", (tmp) => {
+      const repo = join(tmp, "repo");
+      mkdirSync(repo);
+      initRepo(repo);
+      const tr = join(tmp, "t.jsonl");
+      writeFileSync(tr, userStep(0, "update the docs"));
+      mkdirSync(join(repo, "docs"));
+      writeFileSync(join(repo, "docs", "guide.md"), "# guide\n");
+      writeFileSync(join(repo, "README.md"), "readme\n");
+      let ran = 0;
+      const opts = { stateDir: join(tmp, "s"), verifyCmd: "bun test", runVerify: () => { ran += 1; throw new Error("1 failed"); } };
+      expect(evaluateStopGate(stopPayload(repo, tr), opts)).toMatchObject({ decision: "allow", reason: "only documentation or images changed" });
+      expect(ran).toBe(0);
+      // One code file among them: the gate runs.
+      writeFileSync(join(repo, "a.txt"), "changed\n");
+      writeFileSync(join(repo, "src.ts"), "export {}\n");
+      expect(evaluateStopGate(stopPayload(repo, tr), opts).decision).toBe("continue");
+      expect(ran).toBe(1);
+    });
+  });
+
+  it("parses porcelain paths, renames included", () => {
+    expect(parsePorcelainPaths(" M README.md\n?? docs/a.md\nR  old.ts -> notes.md\n")).toEqual(["README.md", "docs/a.md", "notes.md"]);
+    expect(onlyNonCodeChanges(["README.md", "docs/a.md", "LICENSE", "img/x.png"])).toBe(true);
+    expect(onlyNonCodeChanges(["README.md", "src/a.ts"])).toBe(false);
+    expect(onlyNonCodeChanges([])).toBe(false);
+  });
+
+  it("a suite that outlives the timeout does not block the stop; a real failure still does", () => {
+    withTmp("agy-fp-sg-slow-", (tmp) => {
+      const repo = join(tmp, "repo");
+      mkdirSync(repo);
+      initRepo(repo);
+      writeFileSync(join(repo, "a.ts"), "x\n");
+      const tr = join(tmp, "t.jsonl");
+      writeFileSync(tr, userStep(0, "change code"));
+      const slow = evaluateStopGate(stopPayload(repo, tr), { stateDir: join(tmp, "s1"), verifyCmd: "sleep 5", timeoutSec: 1 });
+      expect(slow.decision).toBe("allow");
+      expect(slow.reason).toMatch(/did not finish within 1 s/);
+      const failing = evaluateStopGate(stopPayload(repo, tr), { stateDir: join(tmp, "s2"), verifyCmd: "exit 3", timeoutSec: 10 });
+      expect(failing.decision).toBe("continue");
+    });
+  });
+
+  it("runs pytest with the project's own Python: .venv first, then uv, then PATH python", () => {
+    withTmp("agy-fp-sg-py-", (tmp) => {
+      writeFileSync(join(tmp, "pyproject.toml"), "[project]\nname='x'\n");
+      expect(detectProjectVerifyCmd(tmp)).toBe("python -m pytest -q");
+      writeFileSync(join(tmp, "uv.lock"), "");
+      expect(detectProjectVerifyCmd(tmp)).toBe("uv run --frozen pytest -q");
+      const bin = process.platform === "win32" ? join(tmp, ".venv", "Scripts") : join(tmp, ".venv", "bin");
+      mkdirSync(bin, { recursive: true });
+      const py = join(bin, process.platform === "win32" ? "python.exe" : "python");
+      writeFileSync(py, "");
+      expect(detectProjectVerifyCmd(tmp)).toBe(`"${py}" -m pytest -q`);
     });
   });
 });

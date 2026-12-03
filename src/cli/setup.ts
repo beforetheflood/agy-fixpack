@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ModuleSelections } from "../shared/types.ts";
 import { detectCliLang, tr, type CliLang } from "./i18n.ts";
-import { applyModuleSelections, PRESET_SELECTIONS } from "./installer.ts";
+import { applyModuleSelections, describeDaemonRestart, PRESET_SELECTIONS } from "./installer.ts";
 import { runSetupTui } from "./setup-tui.ts";
 
 function parseArg(argv: readonly string[], flag: string): string | undefined {
@@ -182,6 +182,8 @@ export async function runSetupCli(argv: readonly string[] = process.argv.slice(2
     console.log(`  ${tr(lang, "Rules file", "规则文件  ")} : ${result.manifest?.rulesFilePath ?? "none"}`);
     console.log(`  ${tr(lang, "StatusLine", "状态栏 HUD")} : ${result.manifest?.statusLineInstalled ? "enabled" : "disabled"}`);
     for (const hint of result.externalHints) console.log(`  ${tr(lang, "Hint", "提示")}       : ${hint}`);
+    const daemonLine = describeDaemonRestart(result.daemonRestart, lang);
+    if (daemonLine) console.log(`  ${tr(lang, "Daemon    ", "守护进程  ")} : ${daemonLine}`);
     printTierOverview(lang);
     return 0;
   }

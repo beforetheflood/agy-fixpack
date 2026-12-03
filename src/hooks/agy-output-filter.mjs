@@ -50,16 +50,18 @@ const PKG_GLOBAL_FLAGS = `(?:(?:--prefix|--dir|--cwd|-C)\\s+${QUOTED_OR_WORD}\\s
 // Default set:
 // - rg / grep / fd / tree: read files and print names or matches. The flags that start another program
 //   (`rg --pre`, `fd --exec`) are refused by EXEC_FLAG_RE.
-// - git log / status / blame / grep / shortlog: fsmonitor, gpg, pager and diff-driver programs come from the repository
+// - git log / blame / grep / shortlog: fsmonitor, gpg, pager and diff-driver programs come from the repository
 //   config in `.git/`, which the gate never lets the agent write without a prompt. Global options that point git at
 //   another config or git dir (`-c`, `-C`, `--git-dir`, `--work-tree`, `--bare`) are not matched, because the agent
 //   could have planted a repository there, and `git grep -O` is refused.
 // - docker ps / images / inspect, kubectl get / describe: query a daemon or API server, nothing is built. A
 //   `--kubeconfig` from the workspace could name an exec credential plugin, so that flag is refused.
+// `git status` is left out: its output is short, and agy's cloud safety monitor (sir_flash_lite) flags a command
+// run through a node script outside the workspace, so wrapping it only raised alerts (field report, agy 1.5.23).
 // Tool names must be followed by whitespace or the end, so `tree-sitter` or `grep-foo` never match.
 const DEFAULT_WRAPPABLE_COMMAND_RE = new RegExp(
   `^\\s*(?:` +
-    `(?:git)\\s+(?:--no-pager\\s+|--literal-pathspecs\\s+)*(?:log|status|blame|grep|shortlog)(?=\\s|$)` +
+    `(?:git)\\s+(?:--no-pager\\s+|--literal-pathspecs\\s+)*(?:log|blame|grep|shortlog)(?=\\s|$)` +
     `|(?:docker)\\s+(?:ps|images|inspect)(?=\\s|$)` +
     `|(?:kubectl)\\s+(?:get|describe)(?=\\s|$)` +
     `|(?:rg|grep|fd|tree)(?=\\s|$)` +

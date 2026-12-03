@@ -651,6 +651,7 @@ function loadFixpackRuntimeContext(stateDir, payload) {
     paneRuntime: daemonAlive ? paneRuntime : null,
     daemonAlive,
     tier2Configured,
+    herdrPaneId: envPaneId,
   };
 }
 
@@ -693,7 +694,13 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
     if (!runtimeCtx.daemonAlive) {
       return compact ? style("T2:off", ANSI.gray) : `${style("Tier2:", ANSI.brightBlue)} ${style("offline", ANSI.gray)}`;
     }
-    // Daemon is running but does not manage this pane (e.g. agy started without the Tier-2 wrapper).
+    // In a herdr pane the daemon takes the pane over on its next tick (every agy pane in herdr is managed); until then
+    // say so instead of claiming it never will. agy redraws the status line only on new events, so this text can stay
+    // on an idle prompt for a while.
+    if (runtimeCtx.herdrPaneId) {
+      return compact ? style("T2:…", ANSI.gray) : `${style("Tier2:", ANSI.brightBlue)} ${style("syncing…", ANSI.gray)}`;
+    }
+    // Daemon is running but this agy is not in a herdr pane (started without the Tier-2 wrapper).
     return compact ? style("T2:-", ANSI.yellow) : `${style("Tier2:", ANSI.brightBlue)} ${style("not managing this pane", ANSI.yellow)}`;
   }
   const pieces = [];
@@ -709,6 +716,9 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
       pieces.push(style("KA <min", ANSI.gray));
     } else if (ka.inactiveReason === "max-pings") {
       pieces.push(style("KA max", ANSI.gray));
+    } else if (ka.inactiveReason === "compacted") {
+      // Compacted with no model reply since: nothing to keep warm or compact until the next turn.
+      pieces.push(style("KA done(compacted)", ANSI.gray));
     } else if (ka.abortedByCold120s) {
       pieces.push(style("KA off(cold)", ANSI.red));
     } else if (ka.downgradedTo120s) {

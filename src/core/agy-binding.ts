@@ -308,6 +308,8 @@ export interface InstallHooksOptions {
   moduleD?: ModuleDChoice;
   llmJudgeEnabled?: boolean;
   llmJudgeTimeoutMs?: number;
+  /** stopGuard.timeoutSec; the Stop hook gets 15 s more so agy never kills it while the command still runs. */
+  stopGuardTimeoutSec?: number;
   stopGuard?: boolean;
   /** PreInvocation hook that adds workspace state once after each native compaction (CHECKPOINT). */
   compactRestore?: boolean;
@@ -586,7 +588,7 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
         {
           type: "command",
           command: nodeCmd("stop-guard", script, ["--state-dir", { path: stateDir }]),
-          timeout: 65,
+          timeout: Math.min(615, Math.max(25, Math.floor(opts.stopGuardTimeoutSec ?? 110) + 15)),
         },
       ],
     };

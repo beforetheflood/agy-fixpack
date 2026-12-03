@@ -15,6 +15,7 @@ import {
   isValidFeatureId,
   listFeaturesStatus,
   uninstallSingleFeature,
+  describeDaemonRestart,
 } from "./installer.ts";
 
 function parseArg(argv: readonly string[], flag: string): string | undefined {
@@ -197,6 +198,8 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
     }
     console.log(tr(lang, `[agy-fixpack] Installed feature '${target}'.`, `[agy-fixpack] 已安装并启用功能 '${target}'。`));
     if (res.feature) console.log(`  ${lang === "zh" ? res.feature.summaryZh : res.feature.summaryEn}`);
+    const daemonLine = describeDaemonRestart(res.daemonRestart, lang === "zh" ? "zh" : "en");
+    if (daemonLine) console.log(`  ${daemonLine}`);
     return 0;
   }
 
@@ -211,6 +214,8 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
       return 1;
     }
     console.log(tr(lang, `[agy-fixpack] Disabled/uninstalled feature '${target}'.`, `[agy-fixpack] 已停用/卸载功能 '${target}'。`));
+    const daemonLine = describeDaemonRestart(res.daemonRestart, lang === "zh" ? "zh" : "en");
+    if (daemonLine) console.log(`  ${daemonLine}`);
     return 0;
   }
 

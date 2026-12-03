@@ -273,6 +273,10 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
     },
     stopGuard: {
       verifyCmd: typeof partial.stopGuard?.verifyCmd === "string" ? partial.stopGuard.verifyCmd.trim() : base.stopGuard.verifyCmd,
+      timeoutSec:
+        typeof partial.stopGuard?.timeoutSec === "number" && Number.isFinite(partial.stopGuard.timeoutSec)
+          ? Math.min(600, Math.max(10, Math.floor(partial.stopGuard.timeoutSec)))
+          : base.stopGuard.timeoutSec,
     },
     // Only an explicit `true` turns the sandbox-escaping opt-in on; configs written before the field existed load it off.
     outputFilter: { wrapBuildCommands: partial.outputFilter?.wrapBuildCommands === true },

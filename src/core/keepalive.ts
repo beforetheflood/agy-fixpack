@@ -123,6 +123,9 @@ export function computeNextPingAt(
 function resetKeepaliveIdleStretch(rt: AgyFixpackPaneRuntime): void {
   rt.keepalive.idleSinceMs = null;
   rt.keepalive.pingsInCurrentIdle = 0;
+  // A ping from an earlier stretch must not count toward this one (Idle-to-Compact waits one interval after the
+  // last ping *of this stretch*).
+  rt.keepalive.lastPingAtMs = null;
   rt.keepalive.nextPingAtMs = null;
   rt.keepalive.pendingPingAtMs = null;
   rt.keepalive.currentIntervalSec = null;
@@ -396,6 +399,16 @@ export async function tickAgyKeepaliveMonitor(
       // Keepalive only targets models whose prompt-cache economics were measured (Gemini 4, Claude); with no
       // model in the transcript yet there is nothing to prove a ping would pay off.
       rt.keepalive.inactiveReason = "model";
+      rt.keepalive.nextPingAtMs = null;
+      rt.keepalive.currentIntervalSec = null;
+      continue;
+    }
+
+    if (telemetry?.compactedSinceReply) {
+      // Compacted (by Idle-to-Compact, by the user or by agy) and no model reply since: there is nothing new to
+      // compact, the usage on record is the size before compacting, and the new prefix is not cached yet. Wait for
+      // the next real turn.
+      rt.keepalive.inactiveReason = "compacted";
       rt.keepalive.nextPingAtMs = null;
       rt.keepalive.currentIntervalSec = null;
       continue;

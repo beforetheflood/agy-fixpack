@@ -92,6 +92,11 @@ export interface AgyFixpackStopGuardConfig {
    * "" disables the gate; any other string is run as-is in the agent's cwd.
    */
   verifyCmd: string;
+  /**
+   * How long the verification command may run (10–600 s, default 110). A run that times out does not block the stop:
+   * a slow suite is not a failing one. The Stop hook's own timeout is set 15 s above this at install.
+   */
+  timeoutSec: number;
 }
 
 /** User-global command prefix rules for the PreToolUse gate (never read from repositories). */
@@ -156,7 +161,7 @@ export interface KeepalivePaneState {
   lastPingStepIndex: number | null;
   prevPromptTokensBeforePing: number | null;
   /** Why keepalive is not scheduling pings right now (surfaced in the statusLine), null when active. */
-  inactiveReason?: "disabled" | "model" | "min-tokens" | "max-pings" | "cold" | "busy" | null;
+  inactiveReason?: "disabled" | "model" | "min-tokens" | "max-pings" | "cold" | "busy" | "compacted" | null;
   /** Set when Idle-to-Compact fired in the current idle stretch (at most once per stretch). */
   idleCompactRequestedAtMs?: number | null;
 }
@@ -172,6 +177,11 @@ export interface TokenTelemetry {
   lastStepIndex: number;
   model: string | null;
   lastPlannerCreatedAtMs: number | null;
+  /**
+   * The newest step is a CHECKPOINT with no model reply after it. The usage then is the compaction call's (the size
+   * before compacting), nothing new is there to compact, and the new prefix is not cached by anything yet.
+   */
+  compactedSinceReply?: boolean;
   source: "usage" | "estimated";
   updatedAtMs: number;
 }
@@ -391,7 +401,7 @@ export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   statusline: { ...DEFAULT_STATUSLINE_CONFIG },
   autoApproveJudge: { ...DEFAULT_AUTO_APPROVE_JUDGE_CONFIG },
   autoApproveRules: { allowCommandPrefixes: [], excludeCommandPrefixes: [] },
-  stopGuard: { verifyCmd: "auto" },
+  stopGuard: { verifyCmd: "auto", timeoutSec: 110 },
   outputFilter: { wrapBuildCommands: false },
 };
 

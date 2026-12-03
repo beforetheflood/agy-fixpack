@@ -521,9 +521,10 @@ describe("config: partial nested updates", () => {
       store.updateConfig({ autoApproveRules: { allowCommandPrefixes: ["make lint"] } } as never);
       expect(store.getConfig().autoApproveRules.excludeCommandPrefixes).toEqual(["python -c"]);
       expect(store.getConfig().autoApproveRules.allowCommandPrefixes).toEqual(["make lint"]);
-      store.updateConfig({ stopGuard: { verifyCmd: "bun test" } });
+      store.updateConfig({ stopGuard: { verifyCmd: "bun test" } } as never);
       store.updateConfig({ stopGuard: {} } as never);
       expect(store.getConfig().stopGuard.verifyCmd).toBe("bun test");
+      expect(store.getConfig().stopGuard.timeoutSec).toBe(110);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -33,18 +33,38 @@ export function isPaneIdleReady(pane: HerdrPane): boolean {
   return true;
 }
 
-/** step_index of the newest CHECKPOINT in the transcript tail, or null when there is none. */
-export function lastCheckpointStepIndex(transcriptPath: string): number | null {
+interface CheckpointScan {
+  /** step_index of the newest CHECKPOINT, or null when there is none. */
+  checkpoint: number | null;
+  /** True when that CHECKPOINT has no model reply after it (nothing new to compact). */
+  noReplySince: boolean;
+  lastStepIndex: number | null;
+}
+
+function scanCheckpoints(transcriptPath: string): CheckpointScan {
   try {
     const { text } = readBoundedTail(transcriptPath, 4 * 1024 * 1024);
-    let last: number | null = null;
+    let checkpoint: number | null = null;
+    let noReplySince = false;
+    let lastStepIndex: number | null = null;
     for (const st of parseAgyTranscriptSteps(text)) {
-      if (st.type === "CHECKPOINT") last = st.stepIndex;
+      if (lastStepIndex === null || st.stepIndex > lastStepIndex) lastStepIndex = st.stepIndex;
+      if (st.type === "CHECKPOINT") {
+        checkpoint = st.stepIndex;
+        noReplySince = true;
+      } else if (st.type === "PLANNER_RESPONSE") {
+        noReplySince = false;
+      }
     }
-    return last;
+    return { checkpoint, noReplySince, lastStepIndex };
   } catch {
-    return null;
+    return { checkpoint: null, noReplySince: false, lastStepIndex: null };
   }
+}
+
+/** step_index of the newest CHECKPOINT in the transcript tail, or null when there is none. */
+export function lastCheckpointStepIndex(transcriptPath: string): number | null {
+  return scanCheckpoints(transcriptPath).checkpoint;
 }
 
 /**
@@ -80,6 +100,11 @@ async function runNativeCompact(
     return fail(`Backing off after a failed compaction attempt${rt.lastError ? ` (${rt.lastError})` : ""}.`);
   }
   if (!rt.transcriptPath) return fail("Refused: no agy transcript is bound to this pane yet.");
+  // The conversation was compacted and the model has not replied since: compacting again only re-summarises the
+  // summary (and spends a model call every cooldown).
+  if (!options.manual && scanCheckpoints(rt.transcriptPath).noReplySince) {
+    return fail("Skipped: already compacted, and no model reply since.");
+  }
 
   let bridge: HerdrBridge | null = deps.bridge ?? null;
   const ensureBridge = (): HerdrBridge => (bridge ??= createHerdrBridge({ mode: "hc-cli" }));
@@ -109,6 +134,10 @@ async function runNativeCompact(
     if (after !== null && (before === null || after > before)) {
       rt.lastCompactedAtMs = nowFn();
       rt.lastCompactFailureAtMs = null;
+      // The `/compact` input and its CHECKPOINT are our own steps, not the user coming back: keepalive must not
+      // read them as activity (that reset the idle stretch and re-armed Idle-to-Compact).
+      const scanned = scanCheckpoints(transcriptPath).lastStepIndex ?? after;
+      rt.keepalive.lastNonKeepaliveStepIndex = Math.max(scanned, rt.keepalive.lastNonKeepaliveStepIndex ?? -1);
       result = { ok: true, paneId: pane.pane_id, message: `Native /compact finished (CHECKPOINT at step ${after}).` };
     } else {
       rt.lastError = `Native /compact sent, but no CHECKPOINT appeared within ${NATIVE_COMPACT_TIMEOUT_MS / 1000}s; retried after the cooldown.`;

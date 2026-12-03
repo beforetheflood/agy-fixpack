@@ -33,6 +33,7 @@ Run by the developer, not by an independent verifier, against the real `agy` 1.5
 | Idle-to-Compact | Pass: after the last ping the daemon sent `/compact`; agy compacted `46k → 17k` in 7 s; the state message was injected once on the next model call |
 | Keepalive while a background task runs (agy 1.5.23) | Pass: `sleep 420` went to a background task and herdr reported `working` throughout; 3 min 39 s after the last model request the daemon pinged, the model answered `OK` at once (9289 cached / 2189 uncached tokens), the task kept running and agy woke the agent with its result |
 | `/compact` while a background task runs, then the task wakes the agent (agy 1.5.23) | Pass: `lastUserInput` was still `/compact` on the woken turn; the state message (git status, diff stat) was injected once, before the task's result reached the model |
+| Idle-to-Compact compacts once (agy 1.5.23) | Pass: one ping, then one `/compact` (56k context); in the next 9 minutes no further ping or `/compact` although the CHECKPOINT carries the pre-compaction usage and the cooldown is 90 s (the field report saw a second `/compact` after 90 s) |
 
 Not yet re-tested on Windows.
 
