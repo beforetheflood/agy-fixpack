@@ -109,7 +109,7 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-Options: `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status`. The Tier-2 badge comes from the daemon itself: `Tier2: offline` when there is no recent daemon heartbeat, `not managing this pane` when the daemon runs but does not own this pane, otherwise the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is not pinging: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude — or `KA paused(busy)` when a turn has run for over two minutes without a model reply).
+Options: `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status`. The Tier-2 badge comes from the daemon itself: `Tier2: offline` when there is no recent daemon heartbeat, `not managing this pane` when the daemon runs but does not own this pane, otherwise the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is not pinging: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude — or `KA paused(busy)` when agy has shown its model-turn spinner for over two minutes).
 
 ---
 
@@ -147,7 +147,7 @@ agy compacts by itself and records a `CHECKPOINT` step in the same conversation:
 - Above `120k` tokens, idle sessions get light warm-up pings at a model-aware interval (`195s` Gemini 4, `270s` Claude), anchored to the last real model request. A ping that misses the cache tightens the interval to `120s` for that idle stretch; a miss at `120s` stops warming until your next turn. At most `maxPingsPerIdle` (default 5) pings per idle stretch.
 - **Idle-to-Compact** (optional, off by default; `compactOnMaxPings`): after keepalive has used its last ping and you are still away one more interval, the daemon types agy's native `/compact` once (never over an unsent draft) and waits for its `CHECKPOINT`, so your return does not re-read the whole context.
 - Pings are ordinary turns: agy shows `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` and the `OK` reply on screen and stores them in the transcript, because agy has no hidden input. agy's compaction summary may mention them; the post-compaction message never quotes them.
-- While a turn runs (for example a long synchronous command), pings are not sent: a message typed then waits for the running step and joins the task. The status line shows `KA paused(busy)` once such a turn has gone two minutes without a model reply. Commands agy moves to a background task leave the pane idle, so keepalive keeps working there.
+- Pings are timed from the last model request, not from herdr's status. agy moves any command that runs longer than about 10 s to a background task, and while one (or a subagent) runs herdr keeps reporting the pane as `working` although the model has ended its turn and only waits. Keepalive pings such a pane once the interval since the last request has passed (measured: the ping is answered at once and the background task keeps running). It never types while agy shows its model-turn spinner (`Working...`): a message typed then waits for the running step and joins the task. If that state lasts over two minutes the status line shows `KA paused(busy)`.
 - Keepalive, hooks and the daemon only act on `agy` sessions.
 
 ---

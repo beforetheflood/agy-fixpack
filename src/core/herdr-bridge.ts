@@ -21,6 +21,22 @@ const KNOWN_EMPTY_INPUT_PLACEHOLDER_RE =
   /^(?:ask anything|ask a question|ask antigravity|type a message|type your message|send a message|message antigravity|enter a prompt|enter message|what can i help|type \/help|press enter|\? for shortcuts|write a prompt|follow[- ]?up)[\s.,!?:…/()\-]*$/i;
 
 /**
+ * True while agy shows its model-turn spinner (`⣷  Working...`) above the input box. Measured on agy 1.5.23: the
+ * spinner is shown while the model is called or a foreground step runs, and is gone while agy only waits for a
+ * background task (herdr still reports `working` then, with `tasks:N` in agy's footer).
+ */
+export function hasModelTurnSpinner(screenText: string | null | undefined): boolean {
+  if (!screenText || typeof screenText !== "string") return false;
+  const lines = screenText
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/\r/g, "")
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .slice(-16);
+  return lines.some((l) => /^\s*[⠀-⣿]\s+\S/.test(l));
+}
+
+/**
  * Inspects the visible terminal screen of an `agy` pane (e.g. from `hc read --lines 0 <pane>`)
  * and returns `true` when the active bottom prompt box contains unsent user draft text.
  * Prevents keepalive pings or `/compact` from concatenating onto or destroying user drafts.

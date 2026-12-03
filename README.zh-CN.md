@@ -109,7 +109,7 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-可配置项：`preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status`。Tier-2 徽标来自守护进程本身：没有近期心跳时显示 `Tier2: offline`；守护进程在运行但没有接管当前窗格时显示 `not managing this pane`；否则显示保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不发心跳的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 和 Claude——以及一轮对话超过两分钟没有模型回复时的 `KA paused(busy)`）。
+可配置项：`preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status`。Tier-2 徽标来自守护进程本身：没有近期心跳时显示 `Tier2: offline`；守护进程在运行但没有接管当前窗格时显示 `not managing this pane`；否则显示保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不发心跳的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 和 Claude——以及 agy 显示模型转圈提示超过两分钟时的 `KA paused(busy)`）。
 
 ---
 
@@ -145,7 +145,7 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 - 上下文超过 `120k` 时，按模型选择间隔（Gemini 4 `195s`，Claude `270s`）向空闲会话发轻量保活请求，计时以最近一次真实模型请求为起点。某次保活没命中缓存，这段空闲期内间隔缩短到 `120s`；在 `120s` 下仍未命中，就停止保活，直到你下一次发消息。每段空闲期最多 `maxPingsPerIdle`（默认 5）次。
 - **Idle-to-Compact**（可选，默认关闭；`compactOnMaxPings`）：保活用完最后一次后，如果你再过一个间隔仍未回来，守护进程会输入一次 agy 原生的 `/compact`（输入框有草稿时不会输入）并等待它的 `CHECKPOINT`，这样你回来时不用重新读入整段上下文。
 - 保活请求就是普通的一轮对话：agy 会在界面上显示 `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` 和模型回复的 `OK`，也会写进会话记录，因为 agy 没有隐藏输入的通道。agy 的压缩摘要里可能提到它们；压缩后补回的消息不会引用它们。
-- 一轮对话运行期间（例如一条耗时很长的同步命令）不发心跳：这时输入的消息要等当前这一步结束，而且会并进正在进行的任务。这样的一轮超过两分钟没有模型回复时，状态栏显示 `KA paused(busy)`。agy 放到后台任务里的命令会让窗格保持空闲，保活照常进行。
+- 心跳按距离上一次模型请求的时间来计，不看 herdr 报的状态。agy 会把运行超过约 10 秒的命令转到后台任务；后台任务（或子 agent）运行期间，herdr 一直把窗格报成 `working`，但模型其实已经结束这一轮、只是在等。到了保活间隔，保活照样给这样的窗格发心跳（实测：心跳立刻得到回复，后台任务继续运行）。agy 显示模型转圈提示（`Working...`）时绝不输入：这时输入的消息要等当前这一步结束，而且会并进正在进行的任务。这种状态超过两分钟时，状态栏显示 `KA paused(busy)`。
 - 保活、Hook 和守护进程只作用于 `agy` 会话。
 
 ---

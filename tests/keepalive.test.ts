@@ -400,6 +400,90 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
     }
   });
 
+  // agy 1.5.23: any command running longer than ~10 s becomes a background task; herdr keeps reporting `working`
+  // while the model has ended its turn and only waits. Screens captured from a real pane.
+  const WAITING_SCREEN = [
+    "  Started sleep 150 && echo BGDONE in the background. I'll report the output once it finishes.",
+    "────────────────────────────",
+    ">",
+    "────────────────────────────",
+    "  ● [19:46:59] sleep 150 && echo BGDONE running",
+    "────────────────────────────",
+    "? for shortcuts                       Gemini 4 Hydrogen · low · 1 task(s) · /tasks",
+    "Gemini 4 Hydrogen (Low) · ░░░░░░░░░░ 11.3k/360k (3%) · tasks:1 · 29.0 tok/s",
+  ].join("\n");
+  const GENERATING_SCREEN = [
+    "> [AGY_FIXPACK_KEEPALIVE:probe] Reply exactly: OK",
+    "⣷  Working...",
+    "────────────────────────────",
+    ">",
+    "────────────────────────────",
+    "  ● [19:46:59] sleep 150 && echo BGDONE running",
+  ].join("\n");
+
+  it("pings a `working` pane that only waits for a background task, timed from the last model request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-bg-"));
+    try {
+      const store = new AgyFixpackState(dir);
+      store.updateConfig({
+        keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 8, minTokensRoi: 120_000, jitterSec: 0, compactOnMaxPings: false },
+      });
+      const pane = makePane("pane-bg", "agy", "working");
+      const lastRequest = 10_000_000;
+      store.updateTelemetry("pane-bg", makeTelemetry({ lastPlannerCreatedAtMs: lastRequest, updatedAtMs: lastRequest }));
+      const sent: string[] = [];
+      let screen = WAITING_SCREEN;
+      const deps = (now: number) => ({
+        store,
+        now: () => now,
+        random: () => 0.5,
+        sendPing: async (_p: string, text: string) => { sent.push(text); },
+        readScreen: async () => screen,
+      });
+
+      // Right after the model's last request: could still be mid-turn, no ping and the stretch is not anchored.
+      await tickAgyKeepaliveMonitor([pane], deps(lastRequest + 10_000));
+      expect(sent).toEqual([]);
+      // Waiting, but the interval since the last request has not passed yet.
+      await tickAgyKeepaliveMonitor([pane], deps(lastRequest + 120_000));
+      expect(sent).toEqual([]);
+      expect(store.getPane("pane-bg")?.keepalive.idleSinceMs).toBe(lastRequest);
+      // 195 s after the last request: ping although herdr still says `working`.
+      await tickAgyKeepaliveMonitor([pane], deps(lastRequest + 196_000));
+      expect(sent.length).toBe(1);
+      expect(sent[0]).toContain(KEEPALIVE_MARKER_PREFIX);
+
+      // The model turn spinner is up (the model is being called): never type into it.
+      screen = GENERATING_SCREEN;
+      store.updateTelemetry("pane-bg", makeTelemetry({ lastPlannerCreatedAtMs: lastRequest, updatedAtMs: lastRequest + 500_000 }));
+      await tickAgyKeepaliveMonitor([pane], deps(lastRequest + 500_000));
+      expect(sent.length).toBe(1);
+      expect(store.getPane("pane-bg")?.keepalive.inactiveReason).toBe("busy");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("an unreadable screen or no known request time keeps a `working` pane unpinged", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-bg2-"));
+    try {
+      const store = new AgyFixpackState(dir);
+      store.updateConfig({
+        keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 8, minTokensRoi: 120_000, jitterSec: 0, compactOnMaxPings: false },
+      });
+      const pane = makePane("pane-bg2", "agy", "working");
+      const sent: string[] = [];
+      const sendPing = async (_p: string, t: string) => { sent.push(t); };
+      store.updateTelemetry("pane-bg2", makeTelemetry({ lastPlannerCreatedAtMs: 1_000, updatedAtMs: 1_000 }));
+      await tickAgyKeepaliveMonitor([pane], { store, sendPing, now: () => 300_000, readScreen: async () => null });
+      store.updateTelemetry("pane-bg2", makeTelemetry({ lastPlannerCreatedAtMs: null, updatedAtMs: 1_000 }));
+      await tickAgyKeepaliveMonitor([pane], { store, sendPing, now: () => 600_000, readScreen: async () => WAITING_SCREEN });
+      expect(sent).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("Idle-to-Compact: compacts once after max pings plus one interval, only when enabled", async () => {
     for (const enabled of [false, true]) {
       const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-idlecompact-"));

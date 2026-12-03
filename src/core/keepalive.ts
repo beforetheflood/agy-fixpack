@@ -10,7 +10,7 @@ import {
   type KeepaliveModelFamily,
 } from "../shared/types.ts";
 import { isPaneIdleReady } from "./compaction/controller.ts";
-import { createHerdrBridge, hasPendingPromptDraft, type HerdrBridge } from "./herdr-bridge.ts";
+import { createHerdrBridge, hasModelTurnSpinner, hasPendingPromptDraft, type HerdrBridge } from "./herdr-bridge.ts";
 import { getAgyFixpackState, type AgyFixpackState } from "./state.ts";
 
 export interface KeepaliveDeps {
@@ -28,6 +28,14 @@ export interface KeepaliveDeps {
 
 /** A turn without a model reply for this long is reported as `KA paused(busy)`. */
 const BUSY_REPORT_AFTER_MS = 120_000;
+/**
+ * herdr reports `working` for as long as agy has a background task or subagent running, even after the model ended
+ * its turn and only waits (agy moves any command that runs longer than ~10 s to a background task). The prompt cache
+ * expires by the time of the last model request, not by herdr's status, so a `working` pane whose last request is
+ * this old and that shows no model-turn spinner is treated as waiting: a ping then reaches the model at once
+ * (measured: answered within a second, the background task kept running).
+ */
+const WAITING_AFTER_REQUEST_MS = 30_000;
 
 /** Grace window during which a `working` status is attributed to our own keepalive heartbeat reply. */
 const PING_ACK_GRACE_MS = 45_000;
@@ -128,11 +136,12 @@ function resetKeepaliveIdleStretch(rt: AgyFixpackPaneRuntime): void {
 export async function warmPaneOnce(
   pane: HerdrPane,
   deps: KeepaliveDeps = {},
+  opts: { waiting?: boolean } = {},
 ): Promise<{ ok: boolean; tag: string | null; reason?: string }> {
   if (pane.agent !== "agy") {
     return { ok: false, tag: null, reason: "Refused: keepalive is strictly restricted to agy panes." };
   }
-  if (!isPaneIdleReady(pane)) {
+  if (!opts.waiting && !isPaneIdleReady(pane)) {
     return { ok: false, tag: null, reason: `Pane is currently ${pane.agent_status ?? "unknown"}; skipping keep-warm ping.` };
   }
 
@@ -247,6 +256,21 @@ async function maybeIdleCompact(
   }
 }
 
+/** Reads the pane's screen; an unreadable screen counts as a running model turn (no ping). */
+async function paneShowsModelTurn(pane: HerdrPane, deps: KeepaliveDeps): Promise<boolean> {
+  const reader =
+    deps.readScreen ??
+    (deps.bridge?.readScreen
+      ? deps.bridge.readScreen.bind(deps.bridge)
+      : deps.sendPing
+        ? undefined
+        : (paneId: string) => createHerdrBridge({ mode: "hc-cli" }).readScreen?.(paneId) ?? Promise.resolve(null));
+  if (!reader) return true;
+  const screen = await reader(pane.pane_id).catch(() => null);
+  if (screen === null) return true;
+  return hasModelTurnSpinner(screen);
+}
+
 export async function tickAgyKeepaliveMonitor(
   panes: readonly HerdrPane[],
   deps: KeepaliveDeps = {},
@@ -267,23 +291,28 @@ export async function tickAgyKeepaliveMonitor(
       continue;
     }
 
+    let waiting = false;
     if (pane.agent_status === "working") {
       const withinSelfPingWindow =
         rt.keepalive.pendingPingAtMs !== null && now - rt.keepalive.pendingPingAtMs < PING_ACK_GRACE_MS;
       if (withinSelfPingWindow) {
         continue;
       }
-      resetKeepaliveIdleStretch(rt);
-      // Measured: a message typed while agy works waits for the running step and then joins the task, so a ping
-      // here would neither warm the cache in time nor leave the task alone. When no model reply arrived for a while
-      // (a long synchronous tool or wait), report the pause instead of failing silently.
-      const lastReply = rt.telemetry?.lastPlannerCreatedAtMs ?? null;
-      rt.keepalive.inactiveReason = !enabled ? "disabled" : lastReply !== null && now - lastReply > BUSY_REPORT_AFTER_MS ? "busy" : null;
-      store.markDirty();
-      continue;
+      const lastRequest = rt.telemetry?.lastPlannerCreatedAtMs ?? null;
+      const quiet = lastRequest !== null && now - lastRequest >= WAITING_AFTER_REQUEST_MS;
+      if (quiet && !(await paneShowsModelTurn(pane, deps))) {
+        waiting = true;
+      } else {
+        resetKeepaliveIdleStretch(rt);
+        // The model is being called or a foreground step runs: a message typed now waits for that step and then
+        // joins the task, so no ping. Report a pause that lasts unusually long instead of failing silently.
+        rt.keepalive.inactiveReason = !enabled ? "disabled" : lastRequest !== null && now - lastRequest > BUSY_REPORT_AFTER_MS ? "busy" : null;
+        store.markDirty();
+        continue;
+      }
     }
 
-    if (!isPaneIdleReady(pane)) {
+    if (!waiting && !isPaneIdleReady(pane)) {
       rt.keepalive.nextPingAtMs = null;
       continue;
     }
@@ -446,7 +475,7 @@ export async function tickAgyKeepaliveMonitor(
 
     if (now >= rt.keepalive.nextPingAtMs) {
       try {
-        const res = await warmPaneOnce(pane, deps);
+        const res = await warmPaneOnce(pane, deps, { waiting });
         if (res.ok) {
           warmedPanes.push(pane.pane_id);
           if (rt.keepalive.pingsInCurrentIdle < config.keepalive.maxPingsPerIdle) {
