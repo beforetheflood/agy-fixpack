@@ -15,9 +15,9 @@ There are two tempting shortcuts when building on top of `agy`: patch its binary
 
 So the split follows one question: **can agy's official extension points handle it on their own?**
 
-- **Tier 1 (extension points only, no daemon).** Everything that acts on a single tool call or a single status render — output trimming, the L0–L3 permission gate, the status line, rules and the stop guard — lives in `hooks.json`, `settings.json` and separate rule files. Setup keeps a snapshot of each file it changes, so `uninstall` restores them byte-for-byte. If you replace the `statusLine` with your own script after installing, uninstall notices and keeps yours.
-- **Tier 2 (optional outer runtime).** Compaction at a custom cap and prompt-cache keepalive need to watch a session from the outside and act at the right moment, so they live in a separate runtime:
-  - In a plain terminal, the wrapper (`agy-fixpack agy`, or `agy` itself via the optional PATH shim) hosts agy in `herdr` and attaches your terminal to it. On Windows the shim is installed as both `agy.ps1` and `agy.cmd`; PowerShell passes multi-line `-p` prompts through `@args` unchanged, while `cmd.exe` cannot pass line breaks through `%*`.
+- **Tier 1 (extension points only, no daemon).** Everything that acts on a single tool call or a single status render — output trimming, the L0–L3 permission gate, the status line, rules, the stop guard and the post-compaction state message — lives in `hooks.json`, `settings.json` and separate rule files. Setup keeps a snapshot of each file it changes, so `uninstall` restores them byte-for-byte. If you replace the `statusLine` with your own script after installing, uninstall notices and keeps yours.
+- **Tier 2 (optional outer runtime).** A custom compaction cap has to be set on the agy process when it starts, and prompt-cache keepalive has to watch a session from the outside and act at the right moment, so they live in a separate runtime:
+  - In a plain terminal, the wrapper (`agy-fixpack agy`, or `agy` itself via the optional PATH shim) hosts agy in `herdr` and attaches your terminal to it. Leaving the terminal in any way ends that pane (the daemon ends it if the wrapper was killed), so no agy keeps running unattended or keeps holding its conversation; `agy -c` resumes it. On Windows the shim is installed as both `agy.ps1` and `agy.cmd`; PowerShell passes multi-line `-p` prompts through `@args` unchanged, while `cmd.exe` cannot pass line breaks through `%*`.
   - Inside a `herdr` pane, the wrapper runs agy in that pane and makes sure the daemon is running.
   - `--version`, `--help` and utility subcommands go straight to the real agy.
 
@@ -98,7 +98,8 @@ So keepalive checks the result of every ping:
   - **hit:** keep the interval (up to `maxPingsPerIdle` pings per idle stretch, default 5);
   - **first miss:** tighten to `120s` and try again;
   - **miss at `120s`:** stop until your next turn.
-- **Idle-to-Compact (optional, off by default, `compactOnMaxPings`).** Once the last allowed ping is spent and you are still away one more interval, the daemon compacts the session once, so returning later does not re-read the whole context.
+- **Idle-to-Compact (optional, off by default, `compactOnMaxPings`).** Once the last allowed ping is spent and you are still away one more interval, the daemon types agy's native `/compact` once and waits for its `CHECKPOINT`, so returning later does not re-read the whole context.
+- **Not during a running turn.** Measured: a message typed while agy runs a step waits for that step and then joins the task, so a ping could neither warm the cache in time nor leave the task alone. Keepalive pauses instead and the status line shows `KA paused(busy)` once a turn has gone two minutes without a model reply. A command agy moves to a background task leaves the pane idle, so keepalive works there.
 
 ---
 

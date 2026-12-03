@@ -21,6 +21,19 @@ Method: independent verifiers without access to the implementation used the real
 
 These rounds also covered the earlier `/clear` + 4-layer handoff compaction and the `-p` relay; both have since been replaced by agy's native compaction. The native-compaction design is covered by the real-`agy` checks listed below.
 
+## Linux: native-compaction checks (agy 1.5.22)
+
+Run by the developer, not by an independent verifier, against the real `agy` 1.5.22 with `gemini-4-hydrogen-low`, using an isolated herdr core and a temporary state directory:
+
+| Area | Result |
+|---|---|
+| `-p` through the wrapper with a `30k` cap | Pass: agy compacted twice inside one turn, each a `CHECKPOINT` in the same conversation; one post-compaction state message after each (git status, diff stat, edited file); answer correct |
+| Plain terminal through the wrapper | Pass: the agy in the new pane had `AGY_CLI_AUTO_COMPACT_OVERRIDE` from the configured cap; detaching, closing the terminal and `kill -9` of the wrapper each ended the pane with nothing left running |
+| `agy -c` after leaving | Pass: resumed the previous conversation; the pane binding was filled in by `PreInvocation` (no `SessionStart` on resume) |
+| Idle-to-Compact | Pass: after the last ping the daemon sent `/compact`; agy compacted `46k → 17k` in 7 s; the state message was injected once on the next model call |
+
+Not yet re-tested on Windows.
+
 ## Windows: real-machine re-test
 
 The project owner re-tested on a real Windows machine after the Windows-specific changes below, and the test passed:
