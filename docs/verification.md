@@ -15,13 +15,11 @@ Method: independent verifiers without access to the implementation used the real
 | `doctor` (findings with fixes, `toolPermission=strict` warning) | Pass |
 | Status line (layouts, `NO_COLOR`, real Tier-2 state) | Pass |
 | agy-shim routing, exit codes, `AGY_FIXPACK_BYPASS` | Pass |
-| TUI compaction (in-session summary, `/clear` rotation, 4-layer handoff, three generations, input during compaction) | Pass |
-| Headless `-p` relay (in-session summary, verbatim task, resume IDs, JSON output) | Pass |
 | Output filter (plain-text wrapper, failure lines and exit codes, no approval bypass) | Pass |
 | Keepalive and Idle-to-Compact | Pass for cadence, cache hit, suppression, max pings and Idle-to-Compact; the `120s` downgrade and cold-abort paths did not occur naturally during the runs |
 | Cloud safety monitor (evaluation counting, no false CRITICAL) | Pass |
 
-These rounds ran while the external summarizer backends (`agy-cli`, `openai-compatible`), the placeholder fallback and background precompute still existed; they have since been removed. The in-session summary path the rounds exercised is the one that remains. The new behaviour when the session does not write a summary (nothing is cleared, agy's native compaction stays the fallback; in `-p` the run continues) has not yet been run in a real-`agy` round.
+These rounds also covered the earlier `/clear` + 4-layer handoff compaction and the `-p` relay; both have since been replaced by agy's native compaction. The native-compaction design is covered by the real-`agy` checks listed below.
 
 ## Windows: real-machine re-test
 
@@ -44,6 +42,12 @@ macOS has not been tested on a real machine. Command parsing (bash/zsh) and path
 - agy's own cloud monitor flags encoded (e.g. base64) command payloads as obfuscation, so wrappers stay plain text.
 - `/clear` creates the new conversation immediately, but `SessionStart` fires only with the next prompt.
 - Resuming a conversation (`--conversation <id>`, `-c`) fires no `SessionStart`; `PreInvocation` still fires before every model call.
+- `AGY_CLI_AUTO_COMPACT_OVERRIDE` sets agy's compaction threshold (agy 1.5.22): with `40K` a `-p` run compacted twice inside one turn, each a `CHECKPOINT` step in the same transcript and conversation ID, and still answered correctly.
+- `/compact` writes a `CHECKPOINT` in the same conversation and keeps the screen history; the `/compact` input itself fires `PreInvocation` before the checkpoint exists.
+- A `PreInvocation` `injectSteps` system message persists in the conversation: asked a later turn, the model recalled a value it contained. It does not appear in the TUI.
+- A message typed while agy is running a step is queued until that step ends and then handled within the running task; a command agy moves to a background task leaves the pane idle, and the task's completion wakes the agent.
+- `hc run` starts the pane with the herdr server's environment, not the caller's.
+- `agy -c` picks the main conversation, not a subagent's, even when the subagent's conversation is newer.
 - A subagent fires `SessionStart` / `PreInvocation` / `Stop` from the parent's process (same pane environment) with its own `conversationId` and `lastUserInput: ""`; the main conversation always carries the prompt there. The `statusLine` payload keeps the main conversation's `conversation_id` while subagents run.
 - agy runs its tool commands with `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`.
 - Out-of-workspace reads/edits can still prompt in the default mode even after `auto_approve`; `toolPermission: "strict"` overrides every hook approval.

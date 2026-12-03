@@ -26,6 +26,9 @@ export interface KeepaliveDeps {
   tickIntervalMs?: number;
 }
 
+/** A turn without a model reply for this long is reported as `KA paused(busy)`. */
+const BUSY_REPORT_AFTER_MS = 120_000;
+
 /** Grace window during which a `working` status is attributed to our own keepalive heartbeat reply. */
 const PING_ACK_GRACE_MS = 45_000;
 /** Minimum cache survival ratio to count a keepalive ping as a cache hit. */
@@ -201,6 +204,9 @@ export async function warmPaneOnce(
  * Idle-to-Compact (optional, `keepalive.compactOnMaxPings`): the user stayed away through the whole keepalive
  * stretch plus one more interval.
  */
+/** Below this size a native /compact saves too little to be worth a model call. */
+const IDLE_COMPACT_MIN_TOKENS = 20_000;
+
 async function maybeIdleCompact(
   pane: HerdrPane,
   rt: AgyFixpackPaneRuntime,
@@ -219,7 +225,7 @@ async function maybeIdleCompact(
     rt.compacting ||
     !cooldownOk ||
     (rt.keepalive.idleCompactRequestedAtMs ?? null) !== null ||
-    usedTokens <= config.rawUserTailTokens ||
+    usedTokens <= IDLE_COMPACT_MIN_TOKENS ||
     rt.keepalive.lastPingAtMs === null ||
     lastInterval <= 0 ||
     now - rt.keepalive.lastPingAtMs < lastInterval
@@ -268,6 +274,11 @@ export async function tickAgyKeepaliveMonitor(
         continue;
       }
       resetKeepaliveIdleStretch(rt);
+      // Measured: a message typed while agy works waits for the running step and then joins the task, so a ping
+      // here would neither warm the cache in time nor leave the task alone. When no model reply arrived for a while
+      // (a long synchronous tool or wait), report the pause instead of failing silently.
+      const lastReply = rt.telemetry?.lastPlannerCreatedAtMs ?? null;
+      rt.keepalive.inactiveReason = !enabled ? "disabled" : lastReply !== null && now - lastReply > BUSY_REPORT_AFTER_MS ? "busy" : null;
       store.markDirty();
       continue;
     }
@@ -366,7 +377,7 @@ export async function tickAgyKeepaliveMonitor(
     if (rt.keepalive.abortedByCold120s) {
       rt.keepalive.inactiveReason = "cold";
       rt.keepalive.nextPingAtMs = null;
-      // The cache already went cold. Idle-to-Compact still runs: the in-session summary pays one cold read now,
+      // The cache already went cold. Idle-to-Compact still runs: the native /compact pays one cold read now,
       // but the user would pay that same cold read on return anyway, and afterwards works on a small context
       // instead of re-reading the full one on every turn.
       await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps);

@@ -21,7 +21,7 @@
 The project has two tiers:
 
 - **Tier 1** (no background process): status line with per-pool quotas, a 7.9 KB command-output filter, the L0–L3 permission gate with an optional LLM judge, rule files, a bounded stop guard, and `doctor` diagnostics.
-- **Tier 2** (optional runtime): compaction at a cap you choose (`30k–450k`) with a 4-layer handoff, prompt-cache keepalive, cloud safety-log monitoring, and the same compaction for headless `agy -p` runs.
+- **Tier 2** (optional runtime): agy's own compaction at a cap you choose (`30k–450k`), with git state, edited files and recent errors added back after every compaction; prompt-cache keepalive with optional Idle-to-Compact; cloud safety-log monitoring.
 
 <p align="center">
   <img src="docs/assets/setup-tui-en.gif" alt="agy-fixpack interactive setup configurator demo" width="820" />
@@ -33,7 +33,7 @@ The project has two tiers:
 
 | In stock `agy` | With `agy-fixpack` |
 | :--- | :--- |
-| Auto-compaction starts around ~506k tokens and cannot be configured; manual `/compact` occasionally answers as plain chat instead of compacting | Compaction at your cap (`30k–450k`, default `400k`). The live session writes its own handoff summary, and the new session also gets exact git state, your recent messages verbatim and a pointer to the full transcript. |
+| Auto-compaction starts around ~506k tokens; the setting for it (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) is only mentioned in agy's changelog, and agy's summary leaves out the workspace state | agy compacts at your cap (`30k–450k`, default `400k`) in the same conversation, with the screen history kept. After every compaction (yours, `/compact` or agy's own) the next model call gets git status, the diff stat, edited files, recent failing commands and any recent message the summary does not quote. |
 | Command output over ~10 KB spills to a file, costing extra tool calls | Noisy, safe commands run through a filter that keeps failure lines and the exit code within 7.9 KB, and adds no tool definitions to the prompt. |
 | Permissions are either all-or-nothing (`--dangerously-skip-permissions`) or constant prompts | L0 denies a short list of dangerous actions, L1 auto-approves ordinary engineering work, and everything else goes to agy's own policy or, optionally, an LLM judge (L2) with your choice of `ask` / `deny` as the fallback (L3). |
 | The prompt cache expires while you are away | Above `120k` tokens, idle sessions get light warm-up pings (`195s` Gemini 4 / `270s` Claude); a missed ping tightens to `120s`, a second miss stops warming. |
@@ -58,8 +58,8 @@ flowchart TB
         SHIM["agy-fixpack agy / optional agy-shim on PATH"]
         INHERDR["Inside a herdr pane: run agy in that pane"]
         PLAIN["Plain terminal: host agy in herdr and attach"]
-        PRINT["Headless -p: compaction relay, no herdr"]
-        DAEMON["Daemon: compaction, keepalive, safety monitor"]
+        PRINT["Headless -p: agy with the cap, no herdr"]
+        DAEMON["Daemon: keepalive, Idle-to-Compact, safety monitor"]
     end
 
     T1 --> AGY["Google Antigravity CLI (agy)"]
@@ -70,7 +70,7 @@ flowchart TB
 - **Tier 1** is plain configuration for `agy`: hooks, a `statusLine` command and rule files. Nothing runs in the background.
 - **Tier 2** adds `agy-fixpack agy` (optionally installed as `agy` on your `PATH` via `agy-shim`) and `agy-fixpack daemon`. How `agy` is started depends on where you run it:
   - **Inside a `herdr` pane:** the wrapper runs `agy` in that pane and makes sure the daemon is running.
-  - **In a plain terminal:** it starts `herdr` (`hc`) and the daemon, runs `agy` in a new pane and attaches your terminal to it. Without `hc` installed it runs `agy` directly.
+  - **In a plain terminal:** it starts `herdr` (`hc`) and the daemon, runs `agy` in a new pane and attaches your terminal to it. Leaving the terminal in any way (quitting agy, closing the window, detaching) ends that pane, so nothing keeps running unattended; resume with `agy -c`. Without `hc` installed it runs `agy` directly.
   - **Headless (`agy -p "..."`):** no `herdr` involved; see [headless runs](#headless--p-runs).
   - **Utility subcommands** (`acp`, `models`, `mcp`, `help`, `--version`, …), non-interactive runs without `-p`, and `AGY_FIXPACK_BYPASS=1` go straight to the real `agy`.
 
@@ -84,24 +84,24 @@ flowchart TB
 | Permission gate + optional L2 judge (`PreToolUse`) | Yes | Expected (shared `hooks.json`; not re-tested) | `auto-approve` can be turned off on its own |
 | Rule files and stop guard (`Stop`) | Yes | Yes | Shared rules and hook registry |
 | Status line (`settings.json statusLine`) | Yes | No | CLI only |
-| Tier 2 (compaction, keepalive, `agy-shim`) | Yes | No | Needs `herdr` or the CLI wrapper |
+| Tier 2 (compaction cap, keepalive, `agy-shim`) | Yes | No | Needs `herdr` or the CLI wrapper |
 
 ---
 
 ## Status line
 
-`agy-fixpack` sets agy's `statusLine` command to a small formatter that adapts to terminal width (`>=110`, `80–109`, `<80` columns), respects `NO_COLOR`, and measures context against your cap:
+`agy-fixpack` sets agy's `statusLine` command to a small formatter that adapts to terminal width (`>=110`, `80–109`, `<80` columns), respects `NO_COLOR`, and measures context against your compaction cap (or against agy's own context window when the custom cap is off):
 
 **Wide (`>= 110` columns, 2 lines):**
 ```text
 Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
-Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: Gen #1 · KA 195s
+Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: KA 195s
 ```
 
 **Medium (`80–109` columns, 2 shorter lines):**
 ```text
 G4 Neon·H · ████░░░░ 184k/400k (46%) · 62.4 tok/s
-Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
+Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 ```
 
 **Narrow (`< 80` columns or `preset=compact`, 1 line):**
@@ -109,7 +109,7 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-Options: `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status`. The Tier-2 badge comes from the daemon itself: `Tier2: offline` when there is no recent daemon heartbeat, `not managing this pane` when the daemon runs but does not own this pane, otherwise `Gen #N` plus the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is idle: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude).
+Options: `preset=compact|balanced|full`, `stackWithDefault`, `showTps`, `showDailyStats`, `showQuota`, `showTier2Status`. The Tier-2 badge comes from the daemon itself: `Tier2: offline` when there is no recent daemon heartbeat, `not managing this pane` when the daemon runs but does not own this pane, otherwise the keepalive state (`KA 195s` / `KA 120s` / `KA off(cold)`, or why it is not pinging: `KA <min`, `KA max`, `KA n/a(model)` — keepalive only targets Gemini 4 and Claude — or `KA paused(busy)` when a turn has run for over two minutes without a model reply).
 
 ---
 
@@ -128,38 +128,26 @@ The reasoning behind each part is in [`docs/design-ideas.md`](docs/design-ideas.
 - **Status line.** Reads agy's live token and per-pool quota data (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`, active model's pool first) about every 300 ms, counts per-session deltas so refreshes are not double-counted, and folds to fit the terminal.
 - **Rules and stop guard.** Rule files ask for short one-line progress notes (without expanding collapsed tool logs). The optional stop guard runs a verification command when agy tries to stop with uncommitted changes (`verifyCmd=auto` detects `package.json` `test`, cargo, go, pytest or `make test`), sends agy back at most 3 times per user turn, releases early when a retry makes no progress, and logs each decision to `<state>/debug/events.jsonl`.
 
-### Tier 2 — compaction at your cap
+### Compaction
 
-The daemon reads session token counts from the transcript. When a session reaches your cap (`30k–450k`, default `400k`) and is idle, it asks that same session to write its handoff summary. The session already holds the warm prompt cache, so this is the cheapest point to summarize. Then the daemon sends `/clear`, waits until agy has really switched to a new session, and pastes a **4-layer handoff**:
+agy compacts by itself and records a `CHECKPOINT` step in the same conversation: the conversation ID stays, the screen keeps its history, and the summary is written from the warm prompt cache. agy-fixpack only changes when that happens and adds what agy's summary leaves out:
 
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│ L0 · Hard state            Recent commands, errors, modified files,  │
-│                            live `git status/diff`, subagent handles  │
-├──────────────────────────────────────────────────────────────────────┤
-│ L1 · Session summary       7 sections written by the session itself: │
-│                            goal, decisions, progress, next step, ... │
-├──────────────────────────────────────────────────────────────────────┤
-│ L2 · Your recent messages  Up to 20k tokens, copied word for word    │
-├──────────────────────────────────────────────────────────────────────┤
-│ L3 · Transcript pointer    Path to the full previous transcript      │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-If the session does not write the summary, nothing is cleared: the session simply continues, and agy's own compaction (around ~506k tokens) remains the fallback. Compaction is postponed while you have unsent text in the input box or a turn is running.
-
-`/clear` also clears agy's screen, so the conversation before a compaction is no longer visible there. `agy-fixpack history` lists the conversations a pane went through, and `agy-fixpack history <pane> --show <generation>` prints an earlier one (inside a herdr pane, `<pane>` defaults to the current one).
+- **Your cap.** agy reads its threshold from `AGY_CLI_AUTO_COMPACT_OVERRIDE` (a token count, `800K`, or `80%`; documented in `agy changelog`, 1.5.15). The wrapper sets it to `contextCap` (`30k–450k`, default `400k`) on the agy process it starts, interactive and `-p` alike. Your shell, the system environment and the herdr server are not changed. A plain `agy` that does not go through the wrapper or `agy-shim` compacts at agy's default (`doctor` points this out).
+- **Workspace state after each compaction.** agy's summary lists your requests, the work state, subagents and background tasks, but not the workspace. A `PreInvocation` hook notices a new `CHECKPOINT` and, before the next model call, injects one system message with `git status`, `git diff --stat`, the files edited before the compaction, recent failing commands and any recent message of yours the summary does not quote, marked as verified facts the model should not re-check. This also works for `/compact` and for agy's own compaction, without the daemon.
+- **Turned off** (`feature config compaction --set enabled=false`): agy compacts at its own default; the status line measures against agy's context window.
 
 ### Headless `-p` runs
 
-`agy -p` runs need no `herdr`. When the run reaches your cap, a `PreInvocation` hook asks the session to write its handoff summary before the next model call. If it does, the run continues in a fresh generation that starts from the handoff and ends with your original task verbatim; `--conversation` / `-r` / `--resume` IDs are mapped across generations. If it does not, the run simply continues under agy's own compaction. In `-p` mode agy cannot ask you anything, so calls that would need confirmation are refused unless L1 or the L2 judge approves them.
+`agy -p` runs need no `herdr`. The wrapper starts the real agy once with your cap, and agy compacts within the run as often as needed (checked with a real run: two compactions inside one turn, same conversation ID, correct answer). In `-p` mode agy cannot ask you anything, so calls that would need confirmation are refused unless L1 or the L2 judge approves them.
+
+### Keepalive
 
 ### Keepalive
 
 - Above `120k` tokens, idle sessions get light warm-up pings at a model-aware interval (`195s` Gemini 4, `270s` Claude), anchored to the last real model request. A ping that misses the cache tightens the interval to `120s` for that idle stretch; a miss at `120s` stops warming until your next turn. At most `maxPingsPerIdle` (default 5) pings per idle stretch.
-- **Idle-to-Compact** (optional, off by default; `compactOnMaxPings`): after keepalive has used its last ping and you are still away one more interval, the daemon compacts the session once, so your return does not re-read the whole context.
-- Pings are ordinary turns: agy shows `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` and the `OK` reply on screen and stores them in the transcript, because agy has no hidden input. Handoffs and session summaries leave them out.
-- Keepalive runs as long as agy runs. Closing the terminal window only detaches from herdr and agy keeps running there; quit agy (`/quit`) when you are done.
+- **Idle-to-Compact** (optional, off by default; `compactOnMaxPings`): after keepalive has used its last ping and you are still away one more interval, the daemon types agy's native `/compact` once (never over an unsent draft) and waits for its `CHECKPOINT`, so your return does not re-read the whole context.
+- Pings are ordinary turns: agy shows `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` and the `OK` reply on screen and stores them in the transcript, because agy has no hidden input. agy's compaction summary may mention them; the post-compaction message never quotes them.
+- While a turn runs (for example a long synchronous command), pings are not sent: a message typed then waits for the running step and joins the task. The status line shows `KA paused(busy)` once such a turn has gone two minutes without a model reply. Commands agy moves to a background task leave the pane idle, so keepalive keeps working there.
 - Keepalive, hooks and the daemon only act on `agy` sessions.
 
 ---
@@ -212,12 +200,9 @@ agy-fixpack feature config keepalive --set compactOnMaxPings=true
 # Run the daemon yourself (`agy-fixpack agy` normally starts it)
 agy-fixpack daemon
 agy-fixpack daemon --once --json
-
-# Conversations a pane went through across compactions
-agy-fixpack history
 ```
 
-Restarting herdr (`hc server restart`) disconnects every attached pane. agy keeps running in each one; reconnect with `hc attach <pane>`. Restart it from a normal terminal, not from inside an agy pane or an agent's command: the herdr server hands its own environment (for example `TERM=dumb` from agy's tool shell) to every pane it starts later.
+Restarting herdr (`hc server restart`) disconnects every attached pane. agy keeps running in panes you opened inside herdr; reconnect with `hc attach <pane>`. A pane the wrapper opened from a plain terminal ends when its terminal loses the connection. Restart it from a normal terminal, not from inside an agy pane or an agent's command: the herdr server hands its own environment (for example `TERM=dumb` from agy's tool shell) to every pane it starts later.
 
 ---
 
@@ -241,7 +226,7 @@ agy-fixpack feature uninstall <featureId>
 | `stop-guard` | T1 | Off | `enabled=true\|false`, `verifyCmd=auto\|<command>\|""` |
 | `session-binding` | T1 | On | `enabled=true\|false` (reads `HC_TERMINAL_ID` and `HERDR_PANE_ID`; runs on `SessionStart` and before each model call, so resumed sessions are bound too; subagents are ignored) |
 | `agy-shim` | T2 | Off | `enabled=true\|false` (wrapper named `agy` placed first on your PATH) |
-| `compaction` | T2 | On | `contextCap=400000` (`30000–450000`), `rawUserTailTokens=20000`, `summaryTimeoutMs=60000` (how long the session may take to write its summary), `strategy=clear-splice\|native-compact` |
+| `compaction` | T2 | On | `enabled=true\|false`, `contextCap=400000` (`30000–450000`; handed to agy as `AGY_CLI_AUTO_COMPACT_OVERRIDE`). Also installs the post-compaction hook. |
 | `keepalive` | T2 | On | `enabled=true\|false`, `intervalsSec=195`, `maxPingsPerIdle=5`, `minTokensRoi=120000`, `compactOnMaxPings=false` (Idle-to-Compact) |
 | `safety-monitor` | T2 | On | `enabled=true\|false` (`429` bursts, silent token burn, redacted cloud safety logs) |
 
@@ -271,7 +256,7 @@ Windows specifics:
 - [`docs/verification.md`](docs/verification.md) — what has been tested for real and what only by unit tests
 - [`docs/research/README.md`](docs/research/README.md) — research notes
   - [`why-not-alternatives.md`](docs/research/why-not-alternatives.md) — why not ACP, Desktop 2.0, the Python SDK, `.db` edits, `/btw` or MCP output wrappers
-  - [`compaction-benchmarks.md`](docs/research/compaction-benchmarks.md) — native `/compact` vs. `agy-fixpack` handoff
+  - [`compaction-benchmarks.md`](docs/research/compaction-benchmarks.md) — native `/compact` vs. the earlier `agy-fixpack` handoff (historical)
   - [`cache-ttl-study.md`](docs/research/cache-ttl-study.md) — measured cache survival and the keepalive design
 
 ---

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agyHooksFilePath, agySettingsFilePath, installAgyFixpackHooks } from "../src/core/agy-binding.ts";
-import { runAgyWrapper, resolveMappedConversationId } from "../src/core/agy-wrapper.ts";
+import { runAgyWrapper } from "../src/core/agy-wrapper.ts";
 import { executeCompactionForPane } from "../src/core/compaction/controller.ts";
 import { AgyFixpackState, defaultAgyFixpackStateDir } from "../src/core/state.ts";
 import { runDaemonTick } from "../src/cli/daemon.ts";
@@ -28,7 +28,6 @@ import { evaluateGreyZoneWithLlm, extractTrustedUserIntent } from "../src/hooks/
 import { evaluateHeadlessCap } from "../src/hooks/agy-headless-cap.mjs";
 import type { HerdrBridge } from "../src/core/herdr-bridge.ts";
 import type { HerdrPane } from "../src/shared/types.ts";
-import { answeringSummaryRequests, TEST_SUMMARY } from "./in-session-summary.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, "..");
@@ -254,73 +253,18 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     }
   });
 
-  it("Audit #3a: headless -p updates conversation-map.json when Gen #2 exits 0 cleanly, wires PreInvocation for compaction-only, and skips sentinel when compaction is disabled", async () => {
+  it("Audit #3: compaction alone registers the post-compact restore hook, and the cap reaches only the agy process", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-hl-"));
     try {
-      const store = new AgyFixpackState(tmp, { persist: true });
-      store.updateConfig({ contextCap: 200_000, autoCompact: true });
-      const transcript1 = join(tmp, "t1.jsonl");
-      writeFileSync(
-        transcript1,
-        JSON.stringify({ type: "USER_INPUT", content: "Finish migration" }) + "\n" +
-          JSON.stringify({ usage: { input_tokens: 205_000 } }) + "\n",
-        "utf8",
-      );
-
-      let callNum = 0;
-      const code = await runAgyWrapper(["-p", "Finish migration", "--conversation", "conv-gen1"], {
-        stateDir: tmp,
-        home: tmp,
-        cwd: tmp,
-        isTTY: false,
-        resolveRealAgy: () => "/usr/bin/agy",
-        spawnInherit: async (_cmd, opts) => {
-          callNum += 1;
-          if (callNum === 1) {
-            // Gen #1 wrote its in-session summary, then the cap hook stopped it.
-            const summaryFile = join(tmp, "gen1-summary.md");
-            writeFileSync(summaryFile, TEST_SUMMARY, "utf8");
-            writeFileSync(
-              opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"]!,
-              JSON.stringify({ conversationId: "conv-gen1", transcriptPath: transcript1, usedTokens: 205_000, summaryFile }),
-              "utf8",
-            );
-            return { exitCode: 1 };
-          }
-          // Gen #2 completes cleanly (NO sentinel written), only records its physical sessionId via AGY_FIXPACK_SESSION_FILE!
-          writeFileSync(
-            opts.env["AGY_FIXPACK_SESSION_FILE"]!,
-            JSON.stringify({ sessionId: "conv-gen2", transcriptPath: join(tmp, "t2.jsonl"), updatedAt: Date.now() }),
-            "utf8",
-          );
-          return { exitCode: 0 };
-        },
-      });
-      expect(code).toBe(0);
-      expect(callNum).toBe(2);
-      // Logical conversation conv-gen1 MUST now map to conv-gen2 even though Gen #2 exited cleanly!
-      expect(resolveMappedConversationId(store.pluginDir, "conv-gen1")).toBe("conv-gen2");
-
-      // Installing compaction alone MUST register PreInvocation headless cap hook
-      const hookStatus = installAgyFixpackHooks({
-        home: tmp,
-        stateDir: tmp,
-        headlessCompaction: true,
-        moduleB: "none",
-        moduleD: "unchanged",
-      });
-      expect(hookStatus.headlessCapInstalled).toBe(true);
+      const hookStatus = installAgyFixpackHooks({ home: tmp, stateDir: tmp, compactRestore: true, moduleB: "none", moduleD: "unchanged" });
+      expect(hookStatus.compactRestoreInstalled).toBe(true);
       const hooksJson = JSON.parse(readFileSync(agyHooksFilePath(tmp), "utf8"));
-      expect(hooksJson["agy-fixpack-headless-cap"].PreInvocation[0].command).toContain("agy-headless-cap.mjs");
+      expect(hooksJson["agy-fixpack-compact-restore"].PreInvocation[0].command).toContain("agy-compact-restore.mjs");
+      expect(hooksJson["agy-fixpack-headless-cap"]).toBeUndefined();
 
-      // Child-session payloads are ignored while headless main-session cap-stop still works
-      expect(
-        evaluateHeadlessCap({ isSubagent: true, conversationId: "sub-1", contextTokens: 450_000 }),
-      ).toEqual({});
-
-      // When compaction is disabled (autoCompact=false), headless wrapper MUST NOT inject AGY_FIXPACK_HEADLESS_SENTINEL
-      store.updateConfig({ autoCompact: false });
-      let seenSentinelEnv: string | undefined = "not-checked";
+      const store = new AgyFixpackState(tmp, { persist: true });
+      store.updateConfig({ contextCap: 200_000, autoCompact: false });
+      let seen: string | undefined = "not-checked";
       await runAgyWrapper(["-p", "quick query"], {
         stateDir: tmp,
         home: tmp,
@@ -328,57 +272,11 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
         isTTY: false,
         resolveRealAgy: () => "/usr/bin/agy",
         spawnInherit: async (_cmd, opts) => {
-          seenSentinelEnv = opts.env["AGY_FIXPACK_HEADLESS_SENTINEL"];
+          seen = opts.env["AGY_CLI_AUTO_COMPACT_OVERRIDE"];
           return { exitCode: 0 };
         },
       });
-      expect(seenSentinelEnv).toBeUndefined();
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("Audit #3b: interactive /clear refuses to inject bootstrap and returns ok:false if session ID fails to rotate", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "agy-fp-clear-"));
-    try {
-      const store = new AgyFixpackState(tmp, { persist: true });
-      const transcript = join(tmp, "sess-old.jsonl");
-      writeFileSync(
-        transcript,
-        JSON.stringify({ type: "USER_INPUT", content: "Build feature X" }) + "\n" +
-          JSON.stringify({ usage: { input_tokens: 390_000 } }) + "\n",
-        "utf8",
-      );
-      const pane: HerdrPane = {
-        workspace_id: "ws-1",
-        tab_id: "tab-1",
-        pane_id: "%7",
-        agent: "agy",
-        agent_status: "idle",
-        cwd: tmp,
-        foreground_cwd: tmp,
-      };
-      store.observePaneSession("%7", "sess-old", transcript, tmp);
-
-      const sentCommands: string[] = [];
-      const sentLines: string[] = [];
-      const res = await executeCompactionForPane(pane, {
-        manual: true,
-        deps: {
-          store,
-          sleep: async () => {},
-          sendCommand: async (_id: string, cmd: string) => { sentCommands.push(cmd); },
-          sendLine: answeringSummaryRequests(async (_id: string, line: string) => { sentLines.push(line); }),
-          resolveSession: async () => "sess-old", // Stuck on old session for all 6 attempts!
-        },
-      });
-
-      expect(sentCommands).toEqual(["/clear"]);
-      expect(sentLines).toEqual([]); // MUST NOT inject into the old session!
-      expect(res.ok).toBe(false);
-      expect(res.handoffFile).toBeTruthy();
-      expect(existsSync(res.handoffFile!)).toBe(true);
-      expect(res.message).toContain("did not rotate");
+      expect(seen).toBeUndefined();
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -682,7 +580,9 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       const removedKey = runCli(["feature", "config", "compaction", "--set", "summarizerMode=openai-compatible"]);
       expect(removedKey.status).toBe(1);
       expect(removedKey.stdout + removedKey.stderr).toContain("'summarizerMode' is no longer supported");
-      expect(runCli(["feature", "config", "compaction", "--set", "summaryTimeoutMs=90000"]).status).toBe(0);
+      const removedTimeout = runCli(["feature", "config", "compaction", "--set", "summaryTimeoutMs=90000"]);
+      expect(removedTimeout.status).toBe(1);
+      expect(removedTimeout.stdout + removedTimeout.stderr).toContain("agy now compacts natively");
 
       // S3: judgeTimeoutMs=20000 scales hooks.json timeout to 24s
       expect(runCli(["feature", "config", "auto-approve", "--set", "llmJudge=true", "--set", "judgeTimeoutMs=20000"]).status).toBe(0);
@@ -692,7 +592,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       const defaultStateDir = join(tmpHome, ".local", "state", "agy-fixpack");
       const cfg = JSON.parse(readFileSync(join(defaultStateDir, "config.json"), "utf8"));
       expect(cfg.summarizer).toBeUndefined();
-      expect(cfg.summaryTimeoutMs).toBe(90_000);
+      expect(cfg.summaryTimeoutMs).toBeUndefined();
 
       // S3: Cache key hashes FULL un-truncated args (differing past 2000 chars MUST NOT collide)
       let calls = 0;
@@ -1012,7 +912,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     }
   }, 30_000);
 
-  it("Round-4 Real-E2E P0-2 & P1-2: SessionStart via short-lived shell survives dead shell PPID, in-session summary writes inside workspace, and failed /clear rotation never loops", async () => {
+  it("Round-4 Real-E2E P0-2 & P1-2: SessionStart via short-lived shell survives dead shell PPID, and its cwd wins over the pane launch directory", async () => {
     const root = mkdtempSync(join(tmpdir(), "agy-fp-r4-bind-"));
     const stateDir = join(root, "state", "agy-fixpack");
     const ws = join(root, "ws");
@@ -1060,69 +960,6 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
       resolveAgyStoreFromHook(elsewhere, { stateDir });
       expect(getAgyFixpackState(stateDir).getPane("pane-r4")!.cwd).toBe(ws);
 
-      // 2. In-session summary compaction asks agy to write summary INSIDE workspace `ws`, NOT outside!
-      const store = new AgyFixpackState(stateDir, { persist: true });
-      store.updateConfig({ contextCap: 100_000, autoCompact: true, summaryTimeoutMs: 5_000 });
-      store.observePaneSession("pane-r4", "sess-old", oldTx, ws);
-      store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
-
-      const sentPrompts: string[] = [];
-      let summaryWrittenPath: string | null = null;
-      const resOk = await executeCompactionForPane(pane, {
-        manual: false,
-        deps: {
-          store,
-          sendLine: async (_pid, text) => {
-            sentPrompts.push(text);
-            const m = text.match(/\.agy-fixpack-summary-\d+\.tmp\.md/);
-            if (m) {
-              summaryWrittenPath = join(ws, m[0]);
-              writeFileSync(
-                summaryWrittenPath,
-                "## Objective\nPreserve architectural decision BLUE-HERON-42 across generation compaction.\n## Decisions\nKeep BLUE-HERON-42.\n",
-                "utf8",
-              );
-            }
-          },
-          sendCommand: async (_pid, cmd) => {
-            sentPrompts.push(cmd);
-            if (cmd === "/clear") {
-              // Simulate SessionStart firing for new session after /clear
-              spawnSync(shellBin, [shellFlag, hookCmd], {
-                input: JSON.stringify({ conversationId: "sess-new", transcriptPath: newTx, cwd: ws }),
-                encoding: "utf8",
-                env: { ...process.env, HC_TERMINAL_ID: "pane-r4" },
-                timeout: 15_000,
-              });
-            }
-          },
-          sleep: async () => {},
-        },
-      });
-      expect(resOk.ok).toBe(true);
-      expect(summaryWrittenPath).not.toBeNull();
-      expect(summaryWrittenPath!.startsWith(ws)).toBe(true);
-      expect(existsSync(summaryWrittenPath!)).toBe(false); // cleaned up immediately!
-      expect(sentPrompts.some((p) => p.includes("AGY-FIXPACK HANDOFF"))).toBe(true);
-      expect(store.getPane("pane-r4")?.sessionId).toBe("sess-new");
-
-      // 3. If /clear fails to rotate, stale old transcript is detached so future ticks NEVER loop /clear
-      // (sess-old itself was compacted above and can never be re-attached, so use another capped session.)
-      store.observePaneSession("pane-r4", "sess-third", oldTx, ws);
-      store.updateTelemetry("pane-r4", { usedTokens: 139_000, inputTokens: 139_000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, cacheHitRate: 0, stepCount: 2, lastStepIndex: 1, model: "Gemini 4 Neon", source: "usage", updatedAtMs: Date.now(), lastPlannerCreatedAtMs: Date.now() });
-      const resFail = await executeCompactionForPane(pane, {
-        manual: true,
-        deps: {
-          store,
-          sendCommand: async () => {},
-          sendLine: answeringSummaryRequests(),
-          resolveSession: async () => "sess-third",
-          sleep: async () => {},
-        },
-      });
-      expect(resFail.ok).toBe(false);
-      expect(store.getPane("pane-r4")?.sessionId).toBeNull();
-      expect(store.getPane("pane-r4")?.transcriptPath).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1213,7 +1050,7 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
     }
   }, 30_000);
 
-  it("Round-5 Real-E2E: pane draft-input guard blocks keepalive & /clear, headless lookback finds usage past >64KB tool output, and Node bin launcher gives friendly Bun guide", async () => {
+  it("Round-5 Real-E2E: pane draft-input guard blocks keepalive & /compact, and Node bin launcher gives friendly Bun guide", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-fp-r5-"));
     const ws = join(tmp, "ws");
     const stateDir = join(tmp, "state", "agy-fixpack");
@@ -1259,48 +1096,12 @@ describe("white-box audit & real shell E2E regressions (all 7 audit findings + W
           store,
           readScreen: async () => "│ ❯ fresh wip │\nGemini 4 Neon · 150k/400k",
           sendCommand: async () => { clearSent = true; },
-          sendLine: answeringSummaryRequests(),
           sleep: async () => {},
         },
       });
       expect(cmpRes.ok).toBe(false);
-      expect(cmpRes.message).toContain("unsent user draft");
+      expect(cmpRes.message).toContain("unsent draft");
       expect(clearSent).toBe(false);
-
-      // 2. Headless token lookback finds real usage even when a >100KB tool output sits at the tail
-      const bigTx = join(tmp, "big-tail.jsonl");
-      writeFileSync(
-        bigTx,
-        JSON.stringify({ type: "PLANNER_RESPONSE", usage: { input_tokens: 120_000, output_tokens: 100 } }) + "\n" +
-          JSON.stringify({ type: "TOOL_RESULT", output: "z".repeat(110_000) }) + "\n",
-        "utf8",
-      );
-      const sentinelHook = resolve(REPO_ROOT, "src", "hooks", "agy-headless-cap.mjs");
-      const sentinelFile = join(tmp, "headless-sentinel.json");
-      const sentRun = spawnSync("node", [sentinelHook, "--state-dir", stateDir], {
-        input: JSON.stringify({ conversationId: "headless-big", transcriptPath: bigTx }),
-        encoding: "utf8",
-        env: { ...process.env, AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile, AGY_FIXPACK_HEADLESS_CAP: "100000" },
-        timeout: 15_000,
-      });
-      expect(sentRun.status).toBe(0);
-      // Step 1 at cap: in-session summary request; the lookback found the real 120k usage behind the 110KB tail
-      const firstOut = JSON.parse(sentRun.stdout.trim());
-      expect(firstOut.terminationBehavior).toBe("");
-      const firstRequest = JSON.parse(readFileSync(`${sentinelFile}.summary-request.json`, "utf8"));
-      expect(firstRequest.usedTokens).toBe(120_000);
-      // The session writes its summary; step 2: terminate + sentinel
-      writeFileSync(firstRequest.summaryFile, TEST_SUMMARY, "utf8");
-      const sentRun2 = spawnSync("node", [sentinelHook, "--state-dir", stateDir], {
-        input: JSON.stringify({ conversationId: "headless-big", transcriptPath: bigTx }),
-        encoding: "utf8",
-        env: { ...process.env, AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile, AGY_FIXPACK_HEADLESS_CAP: "100000" },
-        timeout: 15_000,
-      });
-      const sentOut = JSON.parse(sentRun2.stdout.trim());
-      expect(sentOut.terminationBehavior).toBe("terminate");
-      expect(sentOut.injectSteps[0].errorMessage.userMessage).toContain("120,000");
-      expect(JSON.parse(readFileSync(sentinelFile, "utf8")).usedTokens).toBe(120_000);
 
       // 3. Pure-Node bin/agy-fixpack.mjs launcher: friendly error when Bun is absent, clean passthrough when Bun is present
       const nodeBinEntry = resolve(REPO_ROOT, "bin", "agy-fixpack.mjs");

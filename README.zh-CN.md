@@ -21,7 +21,7 @@
 项目分两层：
 
 - **Tier 1**（无后台进程）：带分池配额的状态栏、7.9 KB 命令输出过滤、L0–L3 权限门禁（可选 LLM 裁判）、规则文件、有次数上限的收尾护栏，以及 `doctor` 体检。
-- **Tier 2**（可选运行时）：按你设定的上限（`30k–450k`）压缩并生成四层交接、前缀缓存保活、云端安全日志监控，无头 `agy -p` 运行也能同样压缩。
+- **Tier 2**（可选运行时）：agy 按你设定的上限（`30k–450k`）原生压缩，每次压缩后补回 git 状态、改过的文件和近期报错；前缀缓存保活，可选空闲后压缩；云端安全日志监控。
 
 <p align="center">
   <img src="docs/assets/setup-tui-zh.gif" alt="agy-fixpack 交互式 setup 配置面板演示" width="820" />
@@ -33,7 +33,7 @@
 
 | 原生 `agy` | 使用 `agy-fixpack` 后 |
 | :--- | :--- |
-| 自动压缩约在 ~506k token 才触发且不可调；手动 `/compact` 偶尔会被当成普通聊天而没有压缩 | 按你的上限压缩（`30k–450k`，默认 `400k`）。由当前会话自己写交接摘要，新会话还会拿到精确的 git 状态、你最近的原话和完整记录的路径。 |
+| 自动压缩约在 ~506k token 才触发；调节它的变量（`AGY_CLI_AUTO_COMPACT_OVERRIDE`）只在 agy 的更新日志里提过，而且 agy 的摘要不包含工作区状态 | agy 在你的上限（`30k–450k`，默认 `400k`）处原生压缩，会话不变、界面历史保留。每次压缩后（你的上限、`/compact` 或 agy 自己的压缩），下一次模型调用会收到 git status、diff 统计、改过的文件、近期失败的命令，以及摘要里没有原样引用的近期原话。 |
 | 超过约 10 KB 的命令输出会落盘，要多花几次工具调用 | 安全的高噪命令改走过滤器：在 7.9 KB 以内保留报错行和退出码，不往提示词里加任何工具定义。 |
 | 权限要么全放（`--dangerously-skip-permissions`），要么频繁确认 | L0 拒绝少量危险操作，L1 自动放行日常开发，其余交给 agy 自己的策略，或交给可选的 LLM 裁判（L2），兜底（L3）可选 `ask` / `deny`。 |
 | 人一离开，前缀缓存就过期 | 上下文超过 `120k` 时，对空闲会话发轻量保活请求（Gemini 4 `195s` / Claude `270s`）；未命中缩短到 `120s`，再次未命中就停止。 |
@@ -58,8 +58,8 @@ flowchart TB
         SHIM["agy-fixpack agy / 可选的 agy-shim"]
         INHERDR["在 herdr 窗格内：直接在该窗格运行 agy"]
         PLAIN["普通终端：在 herdr 中托管 agy 并附着"]
-        PRINT["无头 -p：压缩接力，不用 herdr"]
-        DAEMON["守护进程：压缩、保活、安全监控"]
+        PRINT["无头 -p：带上压缩上限运行 agy，不用 herdr"]
+        DAEMON["守护进程：保活、空闲后压缩、安全监控"]
     end
 
     T1 --> AGY["Google Antigravity CLI（agy）"]
@@ -70,7 +70,7 @@ flowchart TB
 - **Tier 1** 就是给 `agy` 的配置：Hook、`statusLine` 命令和规则文件，没有任何后台进程。
 - **Tier 2** 提供 `agy-fixpack agy`（可通过 `agy-shim` 以 `agy` 的名字放到 `PATH` 前面）和 `agy-fixpack daemon`。`agy` 怎么启动取决于你在哪里运行：
   - **在 `herdr` 窗格内：** 包装层直接在这个窗格里运行 `agy`，并确保守护进程在运行。
-  - **在普通终端：** 启动 `herdr`（`hc`）和守护进程，在新窗格里运行 `agy`，再把当前终端附着上去。没装 `hc` 时直接运行 `agy`。
+  - **在普通终端：** 启动 `herdr`（`hc`）和守护进程，在新窗格里运行 `agy`，再把当前终端附着上去。以任何方式离开终端（退出 agy、关闭窗口、断开连接）都会结束这个窗格，不会留下无人看管的 agy；之后用 `agy -c` 恢复。没装 `hc` 时直接运行 `agy`。
   - **无头模式（`agy -p "..."`）：** 不涉及 `herdr`，见[无头 `-p` 运行](#无头--p-运行)。
   - **工具子命令**（`acp`、`models`、`mcp`、`help`、`--version` 等）、不带 `-p` 的非交互运行，以及 `AGY_FIXPACK_BYPASS=1`：直接交给真正的 `agy`。
 
@@ -84,24 +84,24 @@ flowchart TB
 | 权限门禁 + 可选 L2 裁判（`PreToolUse`） | 支持 | 预期支持（共用 `hooks.json`，未重新实测） | 可单独关闭 `auto-approve` |
 | 规则文件与收尾护栏（`Stop`） | 支持 | 支持 | 共用规则与 Hook 注册表 |
 | 状态栏（`settings.json statusLine`） | 支持 | 不适用 | 仅 CLI |
-| Tier 2（压缩、保活、`agy-shim`） | 支持 | 不适用 | 依赖 `herdr` 或 CLI 包装层 |
+| Tier 2（压缩上限、保活、`agy-shim`） | 支持 | 不适用 | 依赖 `herdr` 或 CLI 包装层 |
 
 ---
 
 ## 状态栏
 
-`agy-fixpack` 把 agy 的 `statusLine` 命令设为一个小型格式化脚本：随终端宽度（`>=110`、`80–109`、`<80` 列）调整排版，遵守 `NO_COLOR`，并按你的上限计算上下文占比。
+`agy-fixpack` 把 agy 的 `statusLine` 命令设为一个小型格式化脚本：随终端宽度（`>=110`、`80–109`、`<80` 列）调整排版，遵守 `NO_COLOR`，并按你的压缩上限计算上下文占比（关闭自定义上限时，按 agy 自己的上下文窗口计算）。
 
 **宽屏（`>= 110` 列，2 行）：**
 ```text
 Gemini 4 Neon (High) · ████░░░░░░ 184k/400k (46%) · 62.4 tok/s
-Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: Gen #1 · KA 195s
+Cache 88% (day 91%) · Today 1.2M tok · Gem-5h 71% (2h19m) · Gem-wk 32% (4d) · 3P-5h 100% · Tier2: KA 195s
 ```
 
 **中等宽度（`80–109` 列，2 行精简）：**
 ```text
 G4 Neon·H · ████░░░░ 184k/400k (46%) · 62.4 tok/s
-Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
+Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · KA 195s
 ```
 
 **窄屏（`< 80` 列或 `preset=compact`，1 行）：**
@@ -109,7 +109,7 @@ Cache 88% · Today 1.2M tok · Gem-5h 71% · Gem-wk 32% · Gen #1·KA 195s
 G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 ```
 
-可配置项：`preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status`。Tier-2 徽标来自守护进程本身：没有近期心跳时显示 `Tier2: offline`；守护进程在运行但没有接管当前窗格时显示 `not managing this pane`；否则显示 `Gen #N` 和保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不保活的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 和 Claude）。
+可配置项：`preset=compact|balanced|full`、`stackWithDefault`、`showTps`、`showDailyStats`、`showQuota`、`showTier2Status`。Tier-2 徽标来自守护进程本身：没有近期心跳时显示 `Tier2: offline`；守护进程在运行但没有接管当前窗格时显示 `not managing this pane`；否则显示保活状态（`KA 195s` / `KA 120s` / `KA off(cold)`，或不发心跳的原因：`KA <min`、`KA max`、`KA n/a(model)`——保活只针对 Gemini 4 和 Claude——以及一轮对话超过两分钟没有模型回复时的 `KA paused(busy)`）。
 
 ---
 
@@ -128,37 +128,24 @@ G4 Neon·H · ███░░░ 184k/400k (46%) · 88% cache · Gem-5h 71%
 - **状态栏。** 约每 300 ms 读取 agy 的实时 token 与分池配额数据（`Gem-5h`、`Gem-wk`、`3P-5h`、`3P-wk`，当前模型的池排在最前），按会话累计增量，避免刷新时重复计数，并按终端宽度折叠。
 - **规则与收尾护栏。** 规则文件要求 agent 用一行简短说明汇报进度（不展开折叠的工具日志）。可选的收尾护栏会在 agy 带着未提交改动准备结束时运行验证命令（`verifyCmd=auto` 会识别 `package.json` 的 `test`、cargo、go、pytest 或 `make test`），每轮用户输入最多打回 3 次，重试没有进展时提前放行，并把每次决定记录到 `<state>/debug/events.jsonl`。
 
-### Tier 2：按你的上限压缩
+### 压缩
 
-守护进程从会话记录中读取 token 用量。会话达到你的上限（`30k–450k`，默认 `400k`）并处于空闲时，它会请这个会话自己写交接摘要——这个会话手里正握着热的前缀缓存，此时总结最省。随后守护进程发送 `/clear`，确认 agy 确实切换到了新会话，再粘贴**四层交接**：
+压缩由 agy 自己完成，并在同一个会话里记下一条 `CHECKPOINT`：会话 ID 不变，界面历史保留，摘要借用热的前缀缓存生成。agy-fixpack 只改变压缩的时机，并补上 agy 摘要里缺的内容：
 
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│ L0 · 硬状态        近期命令、报错、修改过的文件、实时 git status/diff、│
-│                   子代理句柄（程序提取，不经模型）                   │
-├──────────────────────────────────────────────────────────────────────┤
-│ L1 · 会话摘要      由会话自己写的 7 段摘要：目标、决策、进度、下一步… │
-├──────────────────────────────────────────────────────────────────────┤
-│ L2 · 你的近期原话  最多 20k token，逐字保留                         │
-├──────────────────────────────────────────────────────────────────────┤
-│ L3 · 记录指针      上一代完整会话记录的路径                         │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-如果会话没有写出摘要，就什么都不清除：会话照常继续，agy 自己的压缩（约 ~506k token）仍然兜底。输入框里有你没发出的文字、或者正在跑一轮对话时，压缩会推迟。
-
-`/clear` 也会清空 agy 的界面，压缩前的对话在界面上就看不到了。`agy-fixpack history` 会列出一个窗格经历过的各段会话，`agy-fixpack history <窗格> --show <代数>` 可以打印之前的某一段（在 herdr 窗格里运行时，`<窗格>` 默认是当前窗格）。
+- **你的上限。** agy 从 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 读取压缩阈值（token 数、`800K` 或 `80%`；见 `agy changelog` 的 1.5.15）。包装层在它启动的 agy 进程上把这个变量设为 `contextCap`（`30k–450k`，默认 `400k`），交互模式和 `-p` 都一样。你的 shell、系统环境和 herdr server 都不会被改动。不经过包装层或 `agy-shim` 直接运行的 `agy`，按 agy 的默认时机压缩（`doctor` 会提示这一点）。
+- **每次压缩后补回工作区状态。** agy 的摘要会列出你的请求、工作进度、子 agent 和后台任务，但不包含工作区的情况。`PreInvocation` Hook 发现新的 `CHECKPOINT` 后，会在下一次模型调用前注入一条系统消息：`git status`、`git diff --stat`、压缩前改过的文件、近期失败的命令，以及摘要里没有原样引用的你的近期原话，并注明这些是已核实的事实，模型不必再去确认。这对 `/compact` 和 agy 自己的压缩同样有效，不需要守护进程。
+- **关闭后**（`feature config compaction --set enabled=false`）：agy 按自己的默认时机压缩，状态栏按 agy 的上下文窗口计算。
 
 ### 无头 `-p` 运行
 
-`agy -p` 不需要 `herdr`。运行达到上限时，`PreInvocation` Hook 会在下一次模型调用前请会话写交接摘要。写出来了，就在新的一代里从交接继续，交接末尾逐字附上你的原始任务；`--conversation` / `-r` / `--resume` 的 ID 会跨代映射。没写出来，运行就在 agy 自己的压缩机制下照常继续。`-p` 模式下 agy 无法询问你，所以需要确认的调用除非被 L1 或 L2 裁判放行，否则会被拒绝。
+`agy -p` 不需要 `herdr`。包装层带上你的上限启动一次真正的 agy，agy 在运行中按需压缩（实测：一轮里压缩两次，会话 ID 不变，答案正确）。`-p` 模式下 agy 无法询问你，所以需要确认的调用除非被 L1 或 L2 裁判放行，否则会被拒绝。
 
 ### 缓存保活
 
 - 上下文超过 `120k` 时，按模型选择间隔（Gemini 4 `195s`，Claude `270s`）向空闲会话发轻量保活请求，计时以最近一次真实模型请求为起点。某次保活没命中缓存，这段空闲期内间隔缩短到 `120s`；在 `120s` 下仍未命中，就停止保活，直到你下一次发消息。每段空闲期最多 `maxPingsPerIdle`（默认 5）次。
-- **Idle-to-Compact**（可选，默认关闭；`compactOnMaxPings`）：保活用完最后一次后，如果你再过一个间隔仍未回来，守护进程会压缩一次，这样你回来时不用重新读入整段上下文。
-- 保活请求就是普通的一轮对话：agy 会在界面上显示 `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` 和模型回复的 `OK`，也会写进会话记录，因为 agy 没有隐藏输入的通道。交接内容和会话摘要会把它们排除掉。
-- 只要 agy 还在运行，保活就会继续。关掉终端窗口只是和 herdr 断开连接，agy 仍在 herdr 里运行；用完请退出 agy（`/quit`）。
+- **Idle-to-Compact**（可选，默认关闭；`compactOnMaxPings`）：保活用完最后一次后，如果你再过一个间隔仍未回来，守护进程会输入一次 agy 原生的 `/compact`（输入框有草稿时不会输入）并等待它的 `CHECKPOINT`，这样你回来时不用重新读入整段上下文。
+- 保活请求就是普通的一轮对话：agy 会在界面上显示 `[AGY_FIXPACK_KEEPALIVE:…] Reply exactly: OK` 和模型回复的 `OK`，也会写进会话记录，因为 agy 没有隐藏输入的通道。agy 的压缩摘要里可能提到它们；压缩后补回的消息不会引用它们。
+- 一轮对话运行期间（例如一条耗时很长的同步命令）不发心跳：这时输入的消息要等当前这一步结束，而且会并进正在进行的任务。这样的一轮超过两分钟没有模型回复时，状态栏显示 `KA paused(busy)`。agy 放到后台任务里的命令会让窗格保持空闲，保活照常进行。
 - 保活、Hook 和守护进程只作用于 `agy` 会话。
 
 ---
@@ -211,12 +198,9 @@ agy-fixpack feature config keepalive --set compactOnMaxPings=true
 # 手动运行守护进程（通常由 `agy-fixpack agy` 自动启动）
 agy-fixpack daemon
 agy-fixpack daemon --once --json
-
-# 查看窗格在多次压缩中的各段会话
-agy-fixpack history
 ```
 
-重启 herdr（`hc server restart`）会断开所有已连接的窗格。各窗格里的 agy 仍在运行，用 `hc attach <窗格>` 重新连回去。请在普通终端里重启，不要在 agy 窗格里或让 agent 用命令去重启：herdr server 会把它自己的环境（例如 agy 工具命令里的 `TERM=dumb`）传给之后启动的每个窗格。
+重启 herdr（`hc server restart`）会断开所有已连接的窗格。你在 herdr 里自己开的窗格，agy 仍在运行，用 `hc attach <窗格>` 重新连回去；包装层从普通终端开的窗格，会随终端断开而结束。请在普通终端里重启，不要在 agy 窗格里或让 agent 用命令去重启：herdr server 会把它自己的环境（例如 agy 工具命令里的 `TERM=dumb`）传给之后启动的每个窗格。
 
 ---
 
@@ -240,7 +224,7 @@ agy-fixpack feature uninstall <功能ID>
 | `stop-guard` | T1 | 关 | `enabled=true\|false`、`verifyCmd=auto\|<命令>\|""` |
 | `session-binding` | T1 | 开 | `enabled=true\|false`（读取 `HC_TERMINAL_ID` 与 `HERDR_PANE_ID`；在 `SessionStart` 和每次模型调用前运行，恢复的会话也能绑定；忽略子 agent） |
 | `agy-shim` | T2 | 关 | `enabled=true\|false`（在 PATH 最前面放一个名为 `agy` 的包装器） |
-| `compaction` | T2 | 开 | `contextCap=400000`（`30000–450000`）、`rawUserTailTokens=20000`、`summaryTimeoutMs=60000`（会话写摘要的最长等待时间）、`strategy=clear-splice\|native-compact` |
+| `compaction` | T2 | 开 | `enabled=true\|false`、`contextCap=400000`（`30000–450000`；作为 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 交给 agy）。同时安装压缩后补回状态的 Hook。 |
 | `keepalive` | T2 | 开 | `enabled=true\|false`、`intervalsSec=195`、`maxPingsPerIdle=5`、`minTokensRoi=120000`、`compactOnMaxPings=false`（Idle-to-Compact） |
 | `safety-monitor` | T2 | 开 | `enabled=true\|false`（`429` 突发、静默消耗 token、脱敏的云端安全日志） |
 
@@ -270,7 +254,7 @@ Windows 上的细节：
 - [`docs/verification.md`](docs/verification.md)——哪些经过真实测试、哪些只有单元测试
 - [`docs/research/README.md`](docs/research/README.md)——调研笔记
   - [`why-not-alternatives.md`](docs/research/why-not-alternatives.md)——为什么不用 ACP、Desktop 2.0、Python SDK、改 `.db`、`/btw` 或 MCP 输出包装
-  - [`compaction-benchmarks.md`](docs/research/compaction-benchmarks.md)——原生 `/compact` 与 `agy-fixpack` 交接的对比
+  - [`compaction-benchmarks.md`](docs/research/compaction-benchmarks.md)——原生 `/compact` 与早期 `agy-fixpack` 交接方案的对比（历史资料）
   - [`cache-ttl-study.md`](docs/research/cache-ttl-study.md)——缓存存活实测与保活设计
 
 ---

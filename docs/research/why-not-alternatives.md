@@ -1,6 +1,6 @@
 # Why Not Alternatives?
 
-Before settling on the current design (Tier 1: agy hooks, status line and rules; Tier 2: a `herdr`-based runtime plus the headless `-p` compaction relay), we evaluated seven other integration paths and ruled each out for engineering or licensing reasons.
+Before settling on the current design (Tier 1: agy hooks, status line and rules; Tier 2: a `herdr`-based runtime that hands agy its compaction threshold), we evaluated seven other integration paths and ruled each out for engineering or licensing reasons.
 
 ---
 
@@ -14,7 +14,6 @@ Before settling on the current design (Tier 1: agy hooks, status line and rules;
 
 ## 2. Official Antigravity Desktop 2.0
 - **Issue**:
-  - Locks each UI window 1:1 to a single `conversationId`, preventing seamless multi-generation `/clear` compaction within one continuous thread.
   - Enforces a cloud small-model review pass (`sir_flash_lite`) on Auto actions that cannot be disabled, burning extra quota and still falling back to manual approvals on edge cases.
 - **What `agy-fixpack` does instead**: Keeps the native CLI and decides locally with the L0–L3 `PreToolUse` gate (optionally with the L2 LLM judge), while monitoring `cli-*.log` for `sir_flash_lite` volume limits (`4,400 / 5h`) and `severe_internal_risks_agy` bursts.
 
@@ -27,7 +26,7 @@ Before settling on the current design (Tier 1: agy hooks, status line and rules;
 
 ## 4. Direct `.db` / Transcript Forking or Rewriting
 - **Issue**: Directly mutating Antigravity's internal database or rewriting active `transcript_full.jsonl` files in place couples the harness to undocumented internal storage schemas and risks corruption across CLI updates.
-- **What `agy-fixpack` does instead**: Treats `agy` as the only writer of its transcripts (read-only telemetry + `SessionStart` hook binding). Interactive sessions compact via `/clear` plus a 4-layer handoff prompt; headless `agy -p` runs stop at the cap via `PreInvocation` and continue in a new generation, with `--conversation` IDs mapped across generations.
+- **What `agy-fixpack` does instead**: Treats `agy` as the only writer of its transcripts (read-only telemetry + `SessionStart` hook binding). Compaction stays agy's own (threshold via `AGY_CLI_AUTO_COMPACT_OVERRIDE`); after each `CHECKPOINT` a `PreInvocation` hook injects one system message with the workspace state instead of editing any stored data.
 
 ---
 

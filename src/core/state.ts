@@ -188,25 +188,13 @@ function mergeConfig(partial: Partial<AgyFixpackConfig> | undefined): AgyFixpack
 
   return {
     contextCap,
-    // The verbatim user tail must stay well inside the cap (20k tail on a 30k cap would overflow the next generation).
-    rawUserTailTokens: Math.min(
-      typeof partial.rawUserTailTokens === "number" && Number.isFinite(partial.rawUserTailTokens) && partial.rawUserTailTokens >= 2_000
-        ? Math.floor(partial.rawUserTailTokens)
-        : base.rawUserTailTokens,
-      Math.max(2_000, Math.floor(contextCap * 0.25)),
-    ),
     autoCompact: typeof partial.autoCompact === "boolean" ? partial.autoCompact : base.autoCompact,
     compactCooldownMs:
       typeof partial.compactCooldownMs === "number" && Number.isFinite(partial.compactCooldownMs) && partial.compactCooldownMs >= 5_000
         ? Math.floor(partial.compactCooldownMs)
         : base.compactCooldownMs,
-    strategy: partial.strategy === "native-compact" ? "native-compact" : "clear-splice",
-    // Fields from removed summarizer options (`summarizer`, `precomputeLead`) are simply not read here, so an old
-    // config.json still loads and the next save drops them.
-    summaryTimeoutMs:
-      typeof partial.summaryTimeoutMs === "number" && Number.isFinite(partial.summaryTimeoutMs) && partial.summaryTimeoutMs >= 5_000
-        ? Math.min(300_000, Math.floor(partial.summaryTimeoutMs))
-        : base.summaryTimeoutMs,
+    // Keys of removed compaction designs (`summarizer`, `precomputeLead`, `strategy`, `summaryTimeoutMs`,
+    // `rawUserTailTokens`) are not read here: an old config.json still loads and the next save drops them.
     keepalive: {
       enabled: typeof partial.keepalive?.enabled === "boolean" ? partial.keepalive.enabled : base.keepalive.enabled,
       intervalsSec,
@@ -319,7 +307,7 @@ export class AgyFixpackState {
   private panes = new Map<string, AgyFixpackPaneRuntime>();
   private daemonHeartbeat: DaemonHeartbeat | null = null;
   private alerts = new Map<string, SafetyAlert[]>();
-  /** Running compactions (summary -> /clear -> bootstrap); shutdown and `--once` wait for these. */
+  /** Running Idle-to-Compact attempts (native /compact until its CHECKPOINT); shutdown and `--once` wait for these. */
   readonly inFlightCompactions = new Set<Promise<unknown>>();
   /** Per-instance safety monitor samples (evicted with closed panes). */
   readonly safetySamples = new Map<string, SafetyPaneSample>();

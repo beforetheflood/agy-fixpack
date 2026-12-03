@@ -25,28 +25,22 @@ One habit avoids a whole class of confusing bugs: **user settings (`config.json`
 
 ---
 
-## 2. Compaction: a 4-layer handoff written by the session itself
+## 2. Compaction: agy's own, at your cap, plus the facts its summary lacks
 
 In long sessions (200k–400k tokens) responses often get slower and start drifting from earlier constraints well before agy's own compaction starts (around ~506k).
 
-A single free-form summary has known weaknesses:
-1. **Hard facts get blurred.** Exact file paths, failing line numbers and compiler errors turn into "fixed several type issues".
-2. **Recent constraints get softened.** Rules you gave two turns ago ("don't touch directory X") get paraphrased away.
+**Use agy's compaction, not a replacement.** agy reads its compaction threshold from `AGY_CLI_AUTO_COMPACT_OVERRIDE` (documented only in `agy changelog`, 1.5.15). Measured on agy 1.5.22, a native compaction writes a `CHECKPOINT` step into the same transcript, keeps the conversation ID and the screen history, summarizes from the warm prompt cache in a few seconds, and also runs several times inside one `-p` turn. Earlier versions of agy-fixpack built their own handoff instead: the live session wrote a summary file, then `/clear`, then a pasted 4-layer handoff, and `-p` runs were relayed into new generations. That cleared the screen, changed the conversation ID, depended on timing guesses around the summary write, and sent the new session reading old transcripts, so it was removed.
 
-`agy-fixpack` compacts at a cap you choose (`30k–450k`) and builds the handoff from four layers, each produced by whatever is most reliable for it:
+**What agy's summary lacks.** Its summary lists the user's requests, the work state, subagents and background tasks. It does not carry the workspace: exact git state, which files were edited, which commands were failing. So after every `CHECKPOINT` a `PreInvocation` hook injects one system message before the next model call:
 
-- **L0 — hard state, extracted by code.** Modified files, git status and diff, recent commands, unresolved errors and subagent handles, read directly from the transcript and the workspace. No model involved.
-- **L1 — a 7-section summary written by the session itself.** Goal, requirements, decisions, work state, next step, relevant files and important context.
-- **L2 — your recent messages, verbatim.** Up to 20k tokens of what you actually typed, so late constraints survive word for word.
-- **L3 — a pointer to the full previous transcript**, in case the new session needs an older detail.
+- `git status` and `git diff --stat`, read at that moment;
+- the files edited and the failing commands since the previous checkpoint, taken from the transcript;
+- recent user messages the summary does not quote verbatim (agy's list can be cut short in long sessions), so late constraints survive word for word;
+- an instruction to treat these as verified facts and not re-read files or re-run commands to confirm them.
 
-**Why the live session writes the summary.** The session that is about to be compacted already holds the warm prompt cache for its whole context, so asking it for the summary costs little and it knows the work best. Earlier versions also offered separate summarizer backends (a sandboxed second `agy`, an OpenAI-compatible endpoint), a deterministic placeholder fallback and background precomputed drafts. They added settings, cost and failure modes without beating the in-session summary, so they were removed.
+An injected system message stays in the conversation (measured), so one injection per checkpoint is enough; the restore marker in the transcript and a small marker file prevent a second one. The hook skips subagents (their `lastUserInput` is empty) and the `/compact` input itself, which also fires `PreInvocation` before its checkpoint exists. It works for any compaction, including agy's default one and a manual `/compact`, without the daemon.
 
-**When the summary does not arrive, nothing is cleared.** The session simply continues, and agy's own compaction remains the fallback. Losing context to a bad handoff is worse than compacting later.
-
-**Rotating safely:**
-- In interactive sessions the daemon waits until the pane is idle and the input box is empty, asks for the summary, sends `/clear`, and **waits until agy has really switched to a new session ID** before pasting the handoff, so the handoff never lands in the old conversation.
-- In headless `-p` runs a `PreInvocation` hook asks for the summary at the cap. If it is written, the wrapper continues the run in a fresh generation and keeps your `--conversation` ID pointing at the newest generation. If not, the run continues under agy's native compaction.
+**Where the threshold is set.** Only on the agy process the wrapper starts. `hc run` gives a new pane the herdr server's environment rather than the caller's (measured), so in a plain terminal the new pane runs the wrapper again, and that wrapper starts agy with the variable. Nothing global (shell profile, registry, herdr server) is changed.
 
 ---
 
@@ -112,11 +106,11 @@ So keepalive checks the result of every ping:
 
 agy sends live model, context, state and quota data to the `statusLine` command roughly every 300 ms. Turning that into something pleasant to read took a few details:
 
-- **Counting correctly.** Adding raw totals on every refresh would inflate daily counters. Per-`conversation_id` watermarks count only real increases (including after `/clear`), and the last turn's tokens per second are kept when the agent goes idle.
+- **Counting correctly.** Adding raw totals on every refresh would inflate daily counters. Per-`conversation_id` watermarks count only real increases (including after a compaction or `/clear`), and the last turn's tokens per second are kept when the agent goes idle.
 - **Quota pools.** agy reports separate pools (`gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`). Shortening all of them to `5h`/`wk` produced two identical labels, so the pool prefix stays (`Gem-5h`, `Gem-wk`, `3P-5h`, `3P-wk`) and the active model's pool comes first.
 - **Layout.** Two full lines at `>= 110` columns, two shorter lines at `80–109`, one line below `80` or with the `compact` preset. Each metric has its own colour (traffic-light context bar and quota, cache hit rate, Tier-2 state) and only the `·` separators are dimmed. Truncation keeps ANSI codes balanced, and `NO_COLOR` removes them.
 - **Windows.** agy runs `statusLine` and hook commands through `cmd.exe /c`, where any double-quoted path breaks. Commands are therefore written without quotes: as-is when the path is safe, otherwise its 8.3 short form, otherwise a small launcher script in the state directory.
-- **Tier-2 badge.** It comes from the daemon's heartbeat and its per-pane state (`Tier2: offline`, `not managing this pane`, `Gen #N · KA …`), not from configuration alone.
+- **Tier-2 badge.** It comes from the daemon's heartbeat and its per-pane state (`Tier2: offline`, `not managing this pane`, `KA …`), not from configuration alone.
 
 ---
 
@@ -130,6 +124,6 @@ agy sends live model, context, state and quota data to the `statusLine` command 
 
 Further reading:
 - [`docs/research/why-not-alternatives.md`](research/why-not-alternatives.md) — why not ACP, Desktop 2.0, the Python SDK, `.db` edits or MCP output wrappers
-- [`docs/research/compaction-benchmarks.md`](research/compaction-benchmarks.md) — native `/compact` vs. the `agy-fixpack` handoff
+- [`docs/research/compaction-benchmarks.md`](research/compaction-benchmarks.md) — native `/compact` vs. the earlier `agy-fixpack` handoff (historical)
 - [`docs/research/cache-ttl-study.md`](research/cache-ttl-study.md) — measured cache survival and keepalive modelling
 - [`docs/verification.md`](verification.md) — what has been tested for real on each platform

@@ -48,8 +48,11 @@ const VALID_MODULE_B = new Set<ModuleBChoice>(["none", "builtin-output-cap"]);
 const VALID_MODULE_D = new Set<ModuleDChoice>(["unchanged", "smart-pretooluse-gate", "herdr-skip-perms-blacklist"]);
 const VALID_RULES_TARGETS = new Set<RulesTargetChoice>(["global-rule", "project-rule", "fenced-agents-md"]);
 const VALID_STATUSLINE_PRESETS = new Set<StatusLinePreset>(["compact", "balanced", "full"]);
-/** `feature config compaction` keys of the removed external summarizers; rejected with a clear message. */
+/** `feature config compaction` keys of removed compaction designs; rejected with a clear message. */
 const REMOVED_COMPACTION_KEYS = new Set([
+  "strategy",
+  "summaryTimeoutMs",
+  "rawUserTailTokens",
   "summarizerMode",
   "summarizerModel",
   "summarizerApiBaseUrl",
@@ -438,7 +441,7 @@ export function applyModuleSelections(opts: ApplyModulesOptions): ApplyModulesRe
       home,
       stateDir,
       sessionStart: sessionBinding,
-      headlessCompaction: normalizedSelections.moduleA.contextCompaction400k,
+      compactRestore: normalizedSelections.moduleA.contextCompaction400k,
       moduleB: normalizedSelections.moduleB,
       outputCapBytes,
       wrapBuildCommands: currentCfg.outputFilter.wrapBuildCommands === true,
@@ -1142,14 +1145,11 @@ export function listFeaturesStatus(opts: FeatureOpOptions = {}): FeatureStatusIn
       tier: 2,
       enabled: selections.moduleA.contextCompaction400k,
       installed: selections.moduleA.contextCompaction400k,
-      summaryEn: `4-layer compaction with in-session summary (cap=${capK}, range 30k-450k)`,
-      summaryZh: `四层压缩，摘要由当前会话生成 (上限=${capK}, 可调 30k-450k)`,
+      summaryEn: `agy compacts natively at ${capK} (30k-450k) + workspace state restored after each compaction`,
+      summaryZh: `agy 在 ${capK} 时原生压缩 (可调 30k-450k)，压缩后自动补回工作区状态`,
       config: {
         enabled: selections.moduleA.contextCompaction400k,
         contextCap: cfg.contextCap,
-        rawUserTailTokens: cfg.rawUserTailTokens,
-        strategy: cfg.strategy,
-        summaryTimeoutMs: cfg.summaryTimeoutMs,
       },
     },
     {
@@ -1493,7 +1493,7 @@ export function configureFeature(
           else next.moduleA.contextCompaction400k = b;
         } else if (REMOVED_COMPACTION_KEYS.has(k)) {
           errors.push(
-            `'${k}' is no longer supported: compaction summaries are always written by the live session (in-session summary); the separate summarizer options were removed.`,
+            `'${k}' is no longer supported: agy now compacts natively at contextCap (AGY_CLI_AUTO_COMPACT_OVERRIDE) and agy-fixpack adds workspace state after each compaction.`,
           );
         } else if (k === "contextCap") {
           const n = parsePositiveInt(rawVal);
@@ -1504,18 +1504,6 @@ export function configureFeature(
           } else {
             cfgPatch.contextCap = n;
           }
-        } else if (k === "summaryTimeoutMs") {
-          const n = parsePositiveInt(rawVal);
-          if (!n || n < 5_000 || n > 300_000) errors.push("summaryTimeoutMs must be between 5000 and 300000");
-          else cfgPatch.summaryTimeoutMs = n;
-        } else if (k === "rawUserTailTokens") {
-          const n = parsePositiveInt(rawVal);
-          if (!n || n < 2_000) errors.push("rawUserTailTokens must be >= 2000");
-          else cfgPatch.rawUserTailTokens = n;
-        } else if (k === "strategy") {
-          const val = String(rawVal);
-          if (val !== "clear-splice" && val !== "native-compact") errors.push(`Invalid strategy '${val}'`);
-          else cfgPatch.strategy = val;
         } else {
           errors.push(`Unknown key '${k}' for ${featureId}`);
         }

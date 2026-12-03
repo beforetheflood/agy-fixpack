@@ -2,7 +2,7 @@
 
 All benchmarks below were measured live on `agy 1.5.19` with the model held constant on `Gemini 4 Hydrogen (Medium)` (`gemini-4-hydrogen-medium`).
 
-> Arm 2 measured a sandboxed `agy-cli` summarizer backend that has since been removed: compaction now always uses the in-session summary (Arm 1). The Arm 2 numbers are kept as a record of why.
+> Historical. These numbers led to the earlier `/clear` + 4-layer handoff design (Arm 1) and the removed `agy-cli` summarizer backend (Arm 2). agy-fixpack now uses agy's native compaction (Arm 0) at a configurable threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) and adds the missing workspace state after each `CHECKPOINT` (see section 2 of `docs/design-ideas.md`). The measurements are kept as a record of why.
 
 ---
 

@@ -58,6 +58,11 @@ export interface TuiFieldDef {
   placeholder?: string;
   getValue: (state: TuiState) => string | number | boolean;
   setValue: (state: TuiState, val: string | number | boolean) => string | null;
+  /**
+   * Options depend on each other. Returns why this field currently has no effect (or a conflict to fix), or null.
+   * The row is dimmed and the reason is shown with its description; the value can still be edited.
+   */
+  inactiveWhen?: (state: TuiState) => { en: string; zh: string } | null;
   /** Bool fields only: notice shown in the status line when the user switches the field on. */
   enableWarningEn?: string;
   enableWarningZh?: string;
@@ -247,6 +252,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "statusline.preset",
+    inactiveWhen: (st) => needStatusline(st),
     tab: "tier1",
     groupEn: "StatusLine HUD",
     groupZh: "状态栏 HUD",
@@ -272,6 +278,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "statusline.showQuota",
+    inactiveWhen: (st) => needStatusline(st),
     tab: "tier1",
     groupEn: "StatusLine HUD",
     groupZh: "状态栏 HUD",
@@ -288,6 +295,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "statusline.stackWithDefault",
+    inactiveWhen: (st) => needStatusline(st),
     tab: "tier1",
     groupEn: "StatusLine HUD",
     groupZh: "状态栏 HUD",
@@ -323,6 +331,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "outputFilter.capBytes",
+    inactiveWhen: (st) => needOutputFilter(st),
     tab: "tier1",
     groupEn: "Output Filter",
     groupZh: "命令输出精简",
@@ -345,6 +354,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "outputFilter.wrapBuildCommands",
+    inactiveWhen: (st) => needOutputFilter(st),
     tab: "tier1",
     groupEn: "Output Filter",
     groupZh: "命令输出精简",
@@ -495,6 +505,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.enabled",
+    inactiveWhen: (st) => needSmartGate(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -511,6 +522,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.baseUrl",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -530,6 +542,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.model",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -547,6 +560,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.apiKeyEnv",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -564,6 +578,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.reasoningEffort",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -586,6 +601,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.fallback",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -606,6 +622,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.timeoutMs",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -628,6 +645,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "judge.cacheTtlSec",
+    inactiveWhen: (st) => needJudge(st),
     tab: "permissions",
     groupEn: "L2 Grey-Zone LLM Judge & L3 Fallback",
     groupZh: "L2 灰区 LLM 安全裁判与 L3 兜底 (可选)",
@@ -653,12 +671,12 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   {
     id: "compaction.enabled",
     tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层上下文压缩",
-    labelEn: "Enable Auto Compaction",
-    labelZh: "启用自动上下文压缩",
-    descEn: "At your cap, the live session writes its own handoff summary, then /clear + handoff (headless `-p`: relay to a new run). If no summary is written, agy keeps its context and its own compaction.",
-    descZh: "达到上限时由当前会话自己写交接摘要，再 /clear 并交接（无头 `-p`：接力到新一轮）。若未写出摘要，则保留上下文，交给 agy 自带的压缩。",
+    groupEn: "Context Compaction",
+    groupZh: "上下文压缩",
+    labelEn: "Custom Compaction Cap",
+    labelZh: "自定义压缩上限",
+    descEn: "agy compacts natively when the context reaches your cap (AGY_CLI_AUTO_COMPACT_OVERRIDE, set only on agy started through `agy-fixpack agy` or the shim). Same conversation, screen history kept. After every compaction (also `/compact` and agy's own) a hook adds git status, edited files and recent errors once.",
+    descZh: "上下文达到上限时由 agy 原生压缩（AGY_CLI_AUTO_COMPACT_OVERRIDE，只设在经 `agy-fixpack agy` 或包装器启动的 agy 上）。会话不变，界面历史保留。每次压缩后（含 `/compact` 和 agy 自己的压缩），Hook 会补充一次 git 状态、改过的文件和近期报错。",
     kind: "bool",
     getValue: (s) => s.selections.moduleA.contextCompaction400k,
     setValue: (s, v) => {
@@ -669,13 +687,14 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "compaction.contextCap",
+    inactiveWhen: (st) => needCompaction(st),
     tab: "tier2",
-    groupEn: "4-Layer Context Compaction",
-    groupZh: "四层上下文压缩",
-    labelEn: "Custom Context Cap",
-    labelZh: "自定义上下文上限",
-    descEn: `Compaction trigger & statusLine bar ceiling (${CONTEXT_CAP_MIN_TOKENS.toLocaleString()} - ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()}, default 400,000). Use ←/→ by 20k or Enter to type exact value.`,
-    descZh: `触发压缩与状态栏进度条的自定义上限（${CONTEXT_CAP_MIN_TOKENS.toLocaleString()} - ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()}，默认 400,000）。支持 ←/→ 每次步进 20k 或回车手输精确值。`,
+    groupEn: "Context Compaction",
+    groupZh: "上下文压缩",
+    labelEn: "Compaction Cap",
+    labelZh: "压缩上限",
+    descEn: `When agy compacts, and the status line bar ceiling (${CONTEXT_CAP_MIN_TOKENS.toLocaleString()} - ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()}, default 400,000). Use ←/→ by 20k or Enter to type exact value.`,
+    descZh: `agy 压缩的时机，也是状态栏进度条的上限（${CONTEXT_CAP_MIN_TOKENS.toLocaleString()} - ${CONTEXT_CAP_MAX_TOKENS.toLocaleString()}，默认 400,000）。支持 ←/→ 每次步进 20k 或回车手输精确值。`,
     kind: "number",
     min: CONTEXT_CAP_MIN_TOKENS,
     max: CONTEXT_CAP_MAX_TOKENS,
@@ -693,6 +712,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "keepalive.enabled",
+    inactiveWhen: (st) => needBinding(st),
     tab: "tier2",
     groupEn: "Closed-Loop Cache Keepalive",
     groupZh: "闭环提示词缓存保活",
@@ -710,6 +730,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "keepalive.minTokensRoi",
+    inactiveWhen: (st) => keepaliveRoi(st),
     tab: "tier2",
     groupEn: "Closed-Loop Cache Keepalive",
     groupZh: "闭环提示词缓存保活",
@@ -732,6 +753,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "keepalive.intervalSec",
+    inactiveWhen: (st) => needKeepalive(st),
     tab: "tier2",
     groupEn: "Closed-Loop Cache Keepalive",
     groupZh: "闭环提示词缓存保活",
@@ -754,6 +776,7 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "keepalive.maxPingsPerIdle",
+    inactiveWhen: (st) => needKeepalive(st),
     tab: "tier2",
     groupEn: "Closed-Loop Cache Keepalive",
     groupZh: "闭环提示词缓存保活",
@@ -776,13 +799,14 @@ export const TUI_FIELDS: TuiFieldDef[] = [
   },
   {
     id: "keepalive.compactOnMaxPings",
+    inactiveWhen: (st) => needKeepalive(st),
     tab: "tier2",
     groupEn: "Closed-Loop Cache Keepalive",
     groupZh: "闭环提示词缓存保活",
     labelEn: "Idle-to-Compact (optional)",
     labelZh: "空闲后压缩（可选）",
-    descEn: "Off by default. After keepalive has sent its last ping (or the cache went cold) and you stay away one more interval, compact once using the in-session summary, so your return starts from a small context.",
-    descZh: "默认关闭。保活发完最后一次心跳（或缓存已冷）后若仍空闲一个间隔，则用会话内摘要压缩一次，回来时从较小的上下文继续。",
+    descEn: "Off by default. After keepalive has sent its last ping (or the cache went cold) and you stay away one more interval, send agy's native /compact once, so your return starts from a small context.",
+    descZh: "默认关闭。保活发完最后一次心跳（或缓存已冷）后若仍空闲一个间隔，就发送一次 agy 原生的 /compact，回来时从较小的上下文继续。",
     kind: "bool",
     getValue: (s) => s.config.keepalive.compactOnMaxPings,
     setValue: (s, v) => {
@@ -797,8 +821,8 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     groupZh: "Tier-2 兼容运行时",
     labelEn: "Install `agy` PATH Shim",
     labelZh: "安装 `agy` PATH 透明包装器",
-    descEn: "Drop-in `agy` shim: hosts plain-terminal sessions in herdr (inside a herdr pane it runs agy in that pane) and runs the headless `-p` compaction relay.",
-    descZh: "安装 `agy` 命令包装器：普通终端中的会话自动托管到 herdr（已在 herdr 窗格中时直接在该窗格运行），并支持 `-p` 无头压缩接力。",
+    descEn: "Drop-in `agy` shim: plain-terminal sessions run in a herdr pane (closing the terminal ends it; resume with `agy -c`), and every agy it starts gets your compaction cap.",
+    descZh: "安装 `agy` 命令包装器：普通终端中的会话放到 herdr 窗格里运行（关闭终端即结束，用 `agy -c` 恢复），由它启动的 agy 都会带上你的压缩上限。",
     kind: "bool",
     getValue: (s) => s.selections.agyShim === true,
     setValue: (s, v) => {
@@ -823,6 +847,47 @@ export const TUI_FIELDS: TuiFieldDef[] = [
     },
   },
 ];
+
+// ── Option dependencies ─────────────────────────────────────────────────────
+type InactiveReason = { en: string; zh: string } | null;
+function needStatusline(s: TuiState): InactiveReason {
+  return s.selections.statusline?.enabled !== false ? null : { en: "No effect: the status line is off.", zh: "不生效：状态栏已关闭。" };
+}
+function needOutputFilter(s: TuiState): InactiveReason {
+  return s.selections.moduleB === "builtin-output-cap" ? null : { en: "No effect: the output filter is off.", zh: "不生效：命令输出过滤已关闭。" };
+}
+function needSmartGate(s: TuiState): InactiveReason {
+  return s.selections.moduleD === "smart-pretooluse-gate"
+    ? null
+    : { en: "No effect: the L2 judge only runs with the smart (L0-L3) approval strategy.", zh: "不生效：L2 裁判只在 smart (L0-L3) 审批策略下运行。" };
+}
+function needJudge(s: TuiState): InactiveReason {
+  return needSmartGate(s) ?? (s.config.autoApproveJudge.enabled ? null : { en: "No effect: the L2 judge is off.", zh: "不生效：L2 裁判已关闭。" });
+}
+function needCompaction(s: TuiState): InactiveReason {
+  return s.selections.moduleA.contextCompaction400k
+    ? null
+    : { en: "No effect: custom compaction is off, agy compacts at its own default.", zh: "不生效：自定义压缩已关闭，agy 按自己的默认时机压缩。" };
+}
+function needBinding(s: TuiState): InactiveReason {
+  return s.sessionBinding
+    ? null
+    : { en: "No effect: needs the session binding hook (Tab 1) to know which conversation a pane runs.", zh: "不生效：需要会话绑定 Hook（Tab 1）才知道窗格里运行的是哪个会话。" };
+}
+function needKeepalive(s: TuiState): InactiveReason {
+  return needBinding(s) ?? (s.selections.moduleA.keepaliveCacheWarm ? null : { en: "No effect: cache keepalive is off.", zh: "不生效：缓存保活已关闭。" });
+}
+function keepaliveRoi(s: TuiState): InactiveReason {
+  const base = needKeepalive(s);
+  if (base) return base;
+  if (s.selections.moduleA.contextCompaction400k && s.config.keepalive.minTokensRoi >= s.config.contextCap) {
+    return {
+      en: `Conflict: at or above the compaction cap (${s.config.contextCap.toLocaleString()}), so keepalive never runs. Lower it or raise the cap.`,
+      zh: `冲突：不低于压缩上限（${s.config.contextCap.toLocaleString()}），保活永远不会运行。请调低它或调高上限。`,
+    };
+  }
+  return null;
+}
 
 export function fieldsForTab(tab: TuiTabId): TuiFieldDef[] {
   return TUI_FIELDS.filter((f) => f.tab === tab);
@@ -1302,7 +1367,8 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     const lbl = truncatePlain(rawLbl, maxLblW);
     const gap = Math.max(1, leftW - 4 - displayWidth(lbl) - badgeW - 1);
     const pointer = isSel ? `${C.brightCyan}${C.bold}>${C.reset}` : " ";
-    const styledLbl = isSel ? `${C.white}${C.bold}${lbl}${C.reset}` : lbl;
+    const inactive = f.inactiveWhen?.(state) ?? null;
+    const styledLbl = inactive ? `${C.dim}${lbl}${C.reset}` : isSel ? `${C.white}${C.bold}${lbl}${C.reset}` : lbl;
     visualRows.push({
       text: ` ${pointer} ${styledLbl}${" ".repeat(gap)}${badge} `,
       fieldIndex: idx,
@@ -1326,8 +1392,12 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
     const innerR = rightW - 2;
     const activeTitle = state.lang === "zh" ? activeField.labelZh : activeField.labelEn;
     const activeDesc = state.lang === "zh" ? activeField.descZh : activeField.descEn;
+    const activeInactive = activeField.inactiveWhen?.(state) ?? null;
     rightRows.push(`${C.brightCyan}${C.bold}${truncatePlain(activeTitle, innerR)}${C.reset}`);
     rightRows.push(`${C.gray}${"-".repeat(Math.min(innerR, 38))}${C.reset}`);
+    if (activeInactive) {
+      for (const wl of wrapText(state.lang === "zh" ? activeInactive.zh : activeInactive.en, innerR)) rightRows.push(`${C.yellow}${wl}${C.reset}`);
+    }
     for (const wl of wrapText(activeDesc, innerR)) {
       rightRows.push(wl);
     }
@@ -1376,7 +1446,8 @@ export function renderTuiScreen(state: TuiState, cols = 104, rows = 28): string 
 
   // Compact-mode active description row
   if (!splitMode) {
-    const desc = state.lang === "zh" ? activeField.descZh : activeField.descEn;
+    const reason = activeField.inactiveWhen?.(state) ?? null;
+    const desc = reason ? (state.lang === "zh" ? reason.zh : reason.en) : state.lang === "zh" ? activeField.descZh : activeField.descEn;
     lines.push(`${C.gray}|${C.reset} ${padAnsi(`${C.dim}${truncatePlain(desc, innerW - 2)}${C.reset}`, innerW - 2)} ${C.gray}|${C.reset}`);
   }
 

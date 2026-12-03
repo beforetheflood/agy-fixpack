@@ -174,7 +174,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
         },
       };
 
-      // 1. Wide (>= 110 cols): 2-line HUD with custom 200k cap (150k/200k = 75%), Tier-2 Gen #2 & KA 195s, ANSI colors
+      // 1. Wide (>= 110 cols): 2-line HUD with custom 200k cap (150k/200k = 75%), Tier-2 KA 195s, ANSI colors
       const wide = formatStatusLine({ ...basePayload, terminal_width: 130 }, { stateDir: tmp, noColor: false });
       const wideLines = wide.split("\n");
       expect(wideLines.length).toBe(2);
@@ -184,7 +184,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       expect(widePlain).toContain("150k/200k (75%)");
       expect(widePlain).toContain("100 tok/s");
       expect(widePlain).toContain("5h 82% (2h14m)");
-      expect(widePlain).toContain("Gen #2");
+      expect(widePlain).not.toContain("Gen #");
       expect(widePlain).toContain("KA 195s");
       for (const l of wideLines) expect(stripAnsi(l).length).toBeLessThanOrEqual(130);
 
@@ -389,7 +389,7 @@ describe("statusline: responsive HUD, daily stats, TPS, quota & settings.json ba
       store.getPane("mine")!.keepalive.downgradedTo120s = true;
       store.recordDaemonHeartbeat(15_000);
       store.save(true);
-      expect(line()).toContain("Gen #1");
+      expect(line()).toContain("Tier2: KA");
       expect(line()).toContain("KA 120s");
       // stale heartbeat -> offline even though panes exist
       store.recordDaemonHeartbeat(15_000, Date.now() - 10 * 60_000);

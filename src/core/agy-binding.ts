@@ -280,7 +280,7 @@ export function getHookInstallStatus(home: string = homedir()): HookInstallStatu
   const installedKeys = collectManagedKeys(config);
   const keySet = new Set(installedKeys);
   const sessionStartInstalled = keySet.has("agy-fixpack-session-start");
-  const headlessCapInstalled = keySet.has("agy-fixpack-headless-cap");
+  const compactRestoreInstalled = keySet.has("agy-fixpack-compact-restore");
   const autoApproveInstalled = keySet.has("agy-fixpack-auto-approve");
   const outputFilterInstalled = keySet.has("agy-fixpack-output-filter");
   const stopGuardInstalled = keySet.has("agy-fixpack-stop-guard");
@@ -289,7 +289,7 @@ export function getHookInstallStatus(home: string = homedir()): HookInstallStatu
     hooksFilePath,
     installed: installedKeys.length > 0,
     sessionStartInstalled,
-    headlessCapInstalled,
+    compactRestoreInstalled,
     autoApproveInstalled,
     outputFilterInstalled,
     stopGuardInstalled,
@@ -309,7 +309,8 @@ export interface InstallHooksOptions {
   llmJudgeEnabled?: boolean;
   llmJudgeTimeoutMs?: number;
   stopGuard?: boolean;
-  headlessCompaction?: boolean;
+  /** PreInvocation hook that adds workspace state once after each native compaction (CHECKPOINT). */
+  compactRestore?: boolean;
   /** Test seams for the Windows command-line strategy (default: the running platform and a real 8.3 lookup). */
   platform?: NodeJS.Platform;
   windowsShortPath?: (absPath: string) => string | null;
@@ -498,13 +499,13 @@ export function installAgyFixpackHooks(opts: InstallHooksOptions = {}): HookInst
     };
   }
 
-  if (opts.headlessCompaction === true) {
-    const script = join(hooksDir, "agy-headless-cap.mjs");
-    config["agy-fixpack-headless-cap"] = {
+  if (opts.compactRestore === true) {
+    const script = join(hooksDir, "agy-compact-restore.mjs");
+    config["agy-fixpack-compact-restore"] = {
       PreInvocation: [
         {
           type: "command",
-          command: nodeCmd("headless-cap", script, ["--state-dir", { path: stateDir }]),
+          command: nodeCmd("compact-restore", script, ["--state-dir", { path: stateDir }]),
           timeout: 5,
         },
       ],

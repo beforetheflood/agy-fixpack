@@ -49,7 +49,7 @@ describe("removed summarizer options: existing config.json and manifests", () =>
       expect(cfg["contextCap"]).toBe(250_000);
       expect(cfg["summarizer"]).toBeUndefined();
       expect(cfg["precomputeLead"]).toBeUndefined();
-      expect(cfg["summaryTimeoutMs"]).toBe(60_000);
+      expect(cfg["summaryTimeoutMs"]).toBeUndefined();
       expect((cfg["keepalive"] as { compactOnMaxPings: boolean }).compactOnMaxPings).toBe(false);
 
       store.updateConfig({ contextCap: 260_000 });

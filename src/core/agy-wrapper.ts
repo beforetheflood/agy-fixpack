@@ -1,17 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import {
-  clampContextCap,
-  type AgyFixpackConfig,
-  type InstalledManifest,
-} from "../shared/types.ts";
-import { extractCompactionBundleAsync } from "./compaction/extractor.ts";
-import { assembleFourLayerHandoff } from "./compaction/handoff.ts";
+import { clampContextCap, type AgyFixpackConfig, type InstalledManifest } from "../shared/types.ts";
 import { daemonPidFilePath, parseDaemonPidFile, probeDaemonPid, type DaemonPidVerdict } from "./daemon-pid.ts";
 import { resolveHcBinary } from "./herdr-bridge.ts";
+import { forgetOwnedPane, recordOwnedPane } from "./owned-panes.ts";
 import { defaultShimDir, resolveRealAgyBinary } from "./shim-manager.ts";
 import { AgyFixpackState, defaultAgyFixpackStateDir } from "./state.ts";
 import { planWindowsBatchSpawn, quoteWindowsBatchArg } from "./windows-batch.ts";
@@ -58,8 +52,6 @@ const FLAGS_WITH_VALUE = new Set([
 
 const PRINT_FLAGS = new Set(["-p", "--print", "--prompt"]);
 const CONVERSATION_FLAGS = new Set(["--conversation", "-r", "--resume"]);
-const CONTINUE_FLAGS = new Set(["-c", "--continue"]);
-const MAX_HEADLESS_GENERATIONS = 10;
 
 export type AgyInvocationRoute =
   | "meta-bypass"
@@ -76,23 +68,6 @@ export interface AgyInvocationClassification {
   conversationFlag: string | null;
   inHerdr: boolean;
   herdrTerminalId: string | null;
-}
-
-export interface HeadlessCapSentinel {
-  conversationId?: string;
-  conversation_id?: string;
-  sessionId?: string;
-  transcriptPath?: string;
-  transcript_path?: string;
-  usedTokens?: number;
-  used_tokens?: number;
-  capTokens?: number;
-  hardLimitTokens?: number;
-}
-
-export interface ConversationMapRecord {
-  version: 1;
-  mappings: Record<string, { latestPhysicalId: string; generations: string[]; updatedAt: string }>;
 }
 
 export interface SpawnInheritResult {
@@ -114,19 +89,22 @@ export interface AgyWrapperDeps {
   repoRoot?: string;
   platform?: NodeJS.Platform;
   isTTY?: boolean;
-  maxGenerations?: number;
   resolveRealAgy?: () => string | null;
   resolveHc?: () => string | null;
   ensureDaemon?: (stateDir: string, env: Record<string, string | undefined>) => boolean;
   spawnInherit?: (cmd: string[], opts: { cwd: string; env: Record<string, string | undefined> }) => Promise<SpawnInheritResult>;
   spawnCapture?: (cmd: string[], opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number }) => Promise<SpawnCaptureResult>;
   now?: () => number;
+  /** Command that starts this wrapper again; the plain-terminal path runs it inside the new herdr pane. */
+  selfCommand?: string[];
+  /** Signals that end the pane this wrapper created (terminal closed, wrapper killed). */
+  onEndSignal?: (handler: () => void) => () => void;
 }
 
 /**
  * Classifies an `agy` CLI invocation into one of 4 deterministic Tier-2 routing paths:
  * 1. `meta-bypass`: bypass env, `-h`/`--help`/`-v`/`--version`, meta subcommands, or non-TTY without `-p`.
- * 2. `headless-print`: `-p`/`--print`/`--prompt` (NO `herdr` — uses PreInvocation cap-stop + 4-layer relay).
+ * 2. `headless-print`: `-p`/`--print`/`--prompt` (no herdr; agy compacts natively at the configured cap).
  * 3. `in-herdr-interactive`: interactive inside existing `herdr` (`HC_TERMINAL_ID`/`HERDR_PANE_ID`/`HERDR_TERMINAL_ID`): runs agy in that pane.
  * 4. `plain-tty-interactive`: interactive in plain terminal -> auto-host in `hc` + `hc attach`.
  */
@@ -297,94 +275,6 @@ export function classifyAgyInvocation(
   };
 }
 
-function conversationMapPath(pluginDir: string): string {
-  return join(pluginDir, "conversation-map.json");
-}
-
-export function readConversationMap(pluginDir: string): ConversationMapRecord {
-  const file = conversationMapPath(pluginDir);
-  if (!existsSync(file)) return { version: 1, mappings: {} };
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<ConversationMapRecord>;
-    if (parsed && typeof parsed.mappings === "object" && parsed.mappings !== null) {
-      return { version: 1, mappings: parsed.mappings };
-    }
-  } catch {
-    // ignore corrupt map
-  }
-  return { version: 1, mappings: {} };
-}
-
-export function resolveMappedConversationId(pluginDir: string, id: string): string {
-  const map = readConversationMap(pluginDir);
-  let current = id;
-  const visited = new Set<string>();
-  while (!visited.has(current)) {
-    visited.add(current);
-    const entry = map.mappings[current];
-    if (!entry || !entry.latestPhysicalId || entry.latestPhysicalId === current) break;
-    current = entry.latestPhysicalId;
-  }
-  return current;
-}
-
-export function recordConversationMapping(
-  pluginDir: string,
-  logicalId: string,
-  nextPhysicalId: string,
-  nowMs: number = Date.now(),
-): void {
-  if (!logicalId || !nextPhysicalId) return;
-  const map = readConversationMap(pluginDir);
-  const existing = map.mappings[logicalId];
-  const gens = existing ? [...existing.generations] : [logicalId];
-  if (!gens.includes(nextPhysicalId)) gens.push(nextPhysicalId);
-  const iso = new Date(nowMs).toISOString();
-  map.mappings[logicalId] = {
-    latestPhysicalId: nextPhysicalId,
-    generations: gens.slice(-20),
-    updatedAt: iso,
-  };
-  // Also point every intermediate physical ID to the latest generation for seamless --resume
-  for (const prevId of gens) {
-    if (prevId !== nextPhysicalId && prevId !== logicalId) {
-      map.mappings[prevId] = {
-        latestPhysicalId: nextPhysicalId,
-        generations: gens.slice(-20),
-        updatedAt: iso,
-      };
-    }
-  }
-  const file = conversationMapPath(pluginDir);
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(map, null, 2) + "\n", "utf8");
-    renameSync(tmp, file);
-  } catch {
-    try { rmSync(tmp, { force: true }); } catch {}
-  }
-}
-
-export function rewriteConversationArg(argv: readonly string[], mappedId: string): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 0 && CONVERSATION_FLAGS.has(arg.slice(0, eqIdx))) {
-      out.push(`${arg.slice(0, eqIdx)}=${mappedId}`);
-      continue;
-    }
-    if (CONVERSATION_FLAGS.has(arg) && argv[i + 1] !== undefined) {
-      out.push(arg, mappedId);
-      i += 1;
-      continue;
-    }
-    out.push(arg);
-  }
-  return out;
-}
-
 /**
  * Option-shaped tokens (`-c`, `--sandbox`, `--model=x`). Anything else that merely starts with "-"
  * (`- fix A`, `-- notes`, `-1 is wrong`) is text, e.g. a headless prompt.
@@ -440,63 +330,6 @@ function locateHeadlessPrompt(argv: readonly string[]): { printIndex: number; pr
     promptIndex = positionals.find((idx) => idx > printIndex) ?? positionals[0]!;
   }
   return { printIndex, promptIndex, inline };
-}
-
-export function buildNextHeadlessArgs(
-  originalArgv: readonly string[],
-  bootstrapPrompt: string,
-): string[] {
-  const out: string[] = [];
-  const loc = locateHeadlessPrompt(originalArgv);
-  let afterDoubleDash = false;
-
-  for (let i = 0; i < originalArgv.length; i += 1) {
-    const arg = originalArgv[i]!;
-    // The previous prompt is replaced by the bootstrap prompt, wherever it stood.
-    if (i === loc.promptIndex) continue;
-    if (i === loc.printIndex) {
-      const eqIdx = arg.indexOf("=");
-      out.push(eqIdx > 0 ? arg.slice(0, eqIdx) : arg, bootstrapPrompt);
-      continue;
-    }
-    if (afterDoubleDash || !isFlagShaped(arg)) {
-      out.push(arg);
-      continue;
-    }
-    if (arg === "--") {
-      afterDoubleDash = true;
-      out.push(arg);
-      continue;
-    }
-    if (CONTINUE_FLAGS.has(arg)) continue;
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 0) {
-      const flag = arg.slice(0, eqIdx);
-      // Duplicate print flags or a stale conversation pointer must not leak into the next generation.
-      if (CONVERSATION_FLAGS.has(flag) || PRINT_FLAGS.has(flag)) continue;
-      out.push(arg);
-      continue;
-    }
-    if (CONVERSATION_FLAGS.has(arg)) {
-      if (originalArgv[i + 1] !== undefined) i += 1;
-      continue;
-    }
-    if (PRINT_FLAGS.has(arg)) {
-      const next = originalArgv[i + 1];
-      if (next !== undefined && !isFlagShaped(next) && i + 1 !== loc.promptIndex) i += 1;
-      continue;
-    }
-    if (FLAGS_WITH_VALUE.has(arg) && originalArgv[i + 1] !== undefined) {
-      out.push(arg, originalArgv[++i]!);
-      continue;
-    }
-    out.push(arg);
-  }
-
-  if (loc.printIndex < 0) {
-    out.push("-p", bootstrapPrompt);
-  }
-  return out;
 }
 
 // AGY_FIXPACK_BYPASS is per-invocation: a long-lived process (daemon, herdr server) that inherited it would pass it
@@ -678,115 +511,6 @@ export function defaultEnsureBackgroundDaemon(
   }
 }
 
-function isHeadlessCompactionEnabled(pluginDir: string, config: AgyFixpackConfig): boolean {
-  if (!config.autoCompact) return false;
-  const manifestPath = join(pluginDir, "installed-manifest.json");
-  if (existsSync(manifestPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Partial<InstalledManifest>;
-      if (typeof parsed.selections?.moduleA?.contextCompaction400k === "boolean") {
-        return parsed.selections.moduleA.contextCompaction400k;
-      }
-    } catch {
-      // fall back to config.autoCompact
-    }
-  }
-  return true;
-}
-
-function parseObservedSessionFile(filePath: string): {
-  sessionId: string | null;
-  transcriptPath: string | null;
-} | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    const sessionId =
-      (typeof raw["sessionId"] === "string" && raw["sessionId"].trim()) ||
-      (typeof raw["conversationId"] === "string" && raw["conversationId"].trim()) ||
-      (typeof raw["conversation_id"] === "string" && raw["conversation_id"].trim()) ||
-      null;
-    const transcriptPath =
-      (typeof raw["transcriptPath"] === "string" && raw["transcriptPath"].trim()) ||
-      (typeof raw["transcript_path"] === "string" && raw["transcript_path"].trim()) ||
-      null;
-    return sessionId ? { sessionId, transcriptPath } : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseSummaryRequestFile(filePath: string): {
-  sessionId: string | null;
-  transcriptPath: string;
-  usedTokens: number | null;
-  summaryFile: string | null;
-} | null {
-  try {
-    if (!existsSync(filePath)) return null;
-    const raw = JSON.parse(readFileSync(filePath, "utf8"));
-    if (!raw || typeof raw.transcriptPath !== "string") return null;
-    return {
-      sessionId: typeof raw.conversationId === "string" ? raw.conversationId : null,
-      transcriptPath: raw.transcriptPath,
-      usedTokens: typeof raw.usedTokens === "number" ? raw.usedTokens : null,
-      summaryFile: typeof raw.summaryFile === "string" ? raw.summaryFile : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function parseSentinelFile(filePath: string): {
-  sessionId: string | null;
-  transcriptPath: string | null;
-  usedTokens: number | null;
-  summaryFile?: string | null;
-} | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as HeadlessCapSentinel;
-    const sessionId =
-      (typeof raw.conversationId === "string" && raw.conversationId.trim()) ||
-      (typeof raw.conversation_id === "string" && raw.conversation_id.trim()) ||
-      (typeof raw.sessionId === "string" && raw.sessionId.trim()) ||
-      null;
-    const transcriptPath =
-      (typeof raw.transcriptPath === "string" && raw.transcriptPath.trim()) ||
-      (typeof raw.transcript_path === "string" && raw.transcript_path.trim()) ||
-      null;
-    const usedTokens =
-      typeof raw.usedTokens === "number" && Number.isFinite(raw.usedTokens)
-        ? raw.usedTokens
-        : typeof raw.used_tokens === "number" && Number.isFinite(raw.used_tokens)
-          ? raw.used_tokens
-          : null;
-    const summaryFile = typeof (raw as { summaryFile?: unknown }).summaryFile === "string" ? ((raw as { summaryFile?: string }).summaryFile as string) : null;
-    return { sessionId, transcriptPath, usedTokens, summaryFile };
-  } catch {
-    return null;
-  }
-}
-
-const HANDOFF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-
-/** Headless handoff files are read once by the next generation; drop the ones left by old relay runs. */
-function pruneStaleHandoffs(handoffDir: string, nowMs: number): void {
-  let names: string[];
-  try {
-    names = readdirSync(handoffDir);
-  } catch {
-    return;
-  }
-  for (const name of names) {
-    if (!/^headless-gen-\d+-.+\.md$/.test(name)) continue;
-    const file = join(handoffDir, name);
-    try {
-      if (nowMs - statSync(file).mtimeMs > HANDOFF_RETENTION_MS) rmSync(file, { force: true });
-    } catch {}
-  }
-}
-
 function parseHcRunAddress(stdout: string): string | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
@@ -802,12 +526,59 @@ function parseHcRunAddress(stdout: string): string | null {
   return null;
 }
 
+/** Internal first argument of `agy-fixpack agy` inside a pane the wrapper opened (see src/cli/agy-wrapper.ts). */
+export const STATE_DIR_ARG = "--agy-fixpack-state-dir";
+
+/** agy's own variable for the auto-compaction threshold (token count, `800K`, or `80%`; see `agy changelog` 1.5.15). */
+export const AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
+/** The threshold agy-fixpack hands agy, or null when the compaction feature is off (agy keeps its default). */
+export function compactionOverrideTokens(pluginDir: string, config: AgyFixpackConfig): number | null {
+  if (!config.autoCompact) return null;
+  const manifestPath = join(pluginDir, "installed-manifest.json");
+  if (existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Partial<InstalledManifest>;
+      if (parsed.selections?.moduleA?.contextCompaction400k === false) return null;
+    } catch {
+      // unreadable manifest: config.autoCompact decides
+    }
+  }
+  return clampContextCap(config.contextCap);
+}
+
+/** Environment for the real agy process only: the bypass marker and, when enabled, the compaction threshold. */
+export function agyProcessEnv(
+  env: Record<string, string | undefined>,
+  overrideTokens: number | null,
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...env, AGY_FIXPACK_BYPASS: "1" };
+  if (overrideTokens !== null) out[AUTO_COMPACT_ENV] = String(overrideTokens);
+  return out;
+}
+
+function defaultOnEndSignal(handler: () => void): () => void {
+  // SIGHUP: terminal window closed (Windows maps the console close event to it); SIGTERM/SIGINT: wrapper killed.
+  const signals: NodeJS.Signals[] = ["SIGHUP", "SIGTERM", "SIGINT"];
+  if (process.platform === "win32") signals.push("SIGBREAK" as NodeJS.Signals);
+  const wrapped = () => handler();
+  for (const s of signals) {
+    try { process.on(s, wrapped); } catch {}
+  }
+  return () => {
+    for (const s of signals) {
+      try { process.off(s, wrapped); } catch {}
+    }
+  };
+}
+
 /**
- * Executes an `agy` command through the 100% CLI-compatible Tier-2 wrapper:
- * - Meta/subcommands/bypass -> direct real `agy`.
- * - In-`herdr` interactive -> runs agy in the current herdr pane + background daemon + direct real `agy`.
- * - Plain-TTY interactive -> `hc server start` + background daemon + `hc run` + `hc attach` (graceful fallback if no `hc`).
- * - Headless `-p` -> NO `herdr`; outer-loop `PreInvocation` cap-stop sentinel + 4-layer compaction + `--conversation` ID map.
+ * Executes an `agy` command through the Tier-2 wrapper (all native flags pass through unchanged):
+ * - Meta/subcommands/bypass -> the real `agy` as is.
+ * - Inside a herdr pane -> background daemon + the real `agy` with the compaction threshold.
+ * - Plain terminal -> a new herdr pane running this wrapper (which then takes the in-pane path) + `hc attach`.
+ *   Leaving the terminal in any way ends that pane: agy-fixpack never leaves agy running unattended.
+ * - Headless `-p` -> the real `agy` with the compaction threshold; agy compacts natively within the run.
  */
 export async function runAgyWrapper(
   argv: readonly string[],
@@ -820,7 +591,6 @@ export async function runAgyWrapper(
   const stateDir = deps.stateDir ?? defaultAgyFixpackStateDir(home);
   const shimDir = deps.shimDir ?? defaultShimDir(home);
   const repoRoot = deps.repoRoot ?? resolve(dirname(import.meta.path), "..", "..");
-  const nowFn = deps.now ?? Date.now;
 
   const realAgy = deps.resolveRealAgy
     ? deps.resolveRealAgy()
@@ -834,24 +604,19 @@ export async function runAgyWrapper(
   const spawnInherit = deps.spawnInherit ?? defaultSpawnInherit;
   const spawnCapture = deps.spawnCapture ?? defaultSpawnCapture;
   const classification = classifyAgyInvocation(argv, { env, isTTY: deps.isTTY });
-  // Only the real agy we start directly gets the bypass marker. herdr (`hc server start` may spawn the long-lived
-  // server, `hc run` may auto-start it) and the daemon must never inherit it, or every later pane would run with
-  // AGY_FIXPACK_BYPASS=1 and skip the daemon and the headless relay.
-  const bypassEnv: Record<string, string | undefined> = {
-    ...env,
-    AGY_FIXPACK_BYPASS: "1",
-  };
+  // herdr (`hc server start` may spawn the long-lived server) and the daemon must never inherit the bypass marker
+  // or terminal-local settings, or every later pane would get them.
   const hostEnv = herdrHostEnv(env);
 
   // Path 1: Meta / subcommands / explicit bypass -> direct real `agy`
   if (classification.route === "meta-bypass") {
-    const res = await spawnInherit([realAgy, ...argv], { cwd, env: bypassEnv });
+    const res = await spawnInherit([realAgy, ...argv], { cwd, env: { ...env, AGY_FIXPACK_BYPASS: "1" } });
     return res.exitCode;
   }
 
   const store = new AgyFixpackState(stateDir, { persist: true });
-  const config = store.getConfig();
   const pluginDir = store.pluginDir;
+  const agyEnv = agyProcessEnv(env, compactionOverrideTokens(pluginDir, store.getConfig()));
   const ensureDaemon =
     deps.ensureDaemon ??
     ((sDir: string, dEnv: Record<string, string | undefined>) =>
@@ -860,183 +625,78 @@ export async function runAgyWrapper(
   // Path 2: already inside a herdr pane -> run agy right here
   if (classification.route === "in-herdr-interactive") {
     ensureDaemon(stateDir, hostEnv);
-    const res = await spawnInherit([realAgy, ...argv], { cwd, env: bypassEnv });
+    const res = await spawnInherit([realAgy, ...argv], { cwd, env: agyEnv });
     return res.exitCode;
   }
 
-  // Path 3: Plain terminal TTY -> transparent `hc run --bg` + `hc attach` (fallback to direct `agy` if no `hc`)
+  // Path 3: plain terminal -> a herdr pane that runs this wrapper, then attach to it
   if (classification.route === "plain-tty-interactive") {
     const hcBin = deps.resolveHc ? deps.resolveHc() : resolveHcBinary(undefined, env, platform);
     if (!hcBin) {
-      const res = await spawnInherit([realAgy, ...argv], { cwd, env: bypassEnv });
+      const res = await spawnInherit([realAgy, ...argv], { cwd, env: agyEnv });
       return res.exitCode;
     }
 
-    // Best-effort ensure hc server is running
     await spawnCapture([hcBin, "server", "start"], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
     ensureDaemon(stateDir, hostEnv);
 
+    // `hc run` starts the pane with the herdr server's environment, not ours, so the compaction threshold cannot be
+    // passed through it. The pane runs this wrapper again; inside the pane it starts the real agy with that env.
+    const self = deps.selfCommand ?? [process.execPath, "run", join(repoRoot, "bin", "agy-fixpack.ts"), "agy", STATE_DIR_ARG, stateDir];
     const runRes = await spawnCapture(
-      [
-        hcBin,
-        "run",
-        "--json",
-        "--bg",
-        "--no-parent",
-        "--no-notify",
-        "--cwd",
-        cwd,
-        "--",
-        realAgy,
-        ...argv,
-      ],
+      [hcBin, "run", "--json", "--bg", "--no-parent", "--no-notify", "--cwd", cwd, "--", ...self, ...argv],
       { cwd, env: hostEnv, timeoutMs: 10_000 },
     ).catch(() => null);
 
     const address = runRes && runRes.exitCode === 0 ? parseHcRunAddress(runRes.stdout) : null;
     if (!address) {
-      // Graceful fallback if hc cannot host this terminal
-      const res = await spawnInherit([realAgy, ...argv], { cwd, env: bypassEnv });
+      const res = await spawnInherit([realAgy, ...argv], { cwd, env: agyEnv });
       return res.exitCode;
     }
 
-    const attachRes = await spawnInherit([hcBin, "attach", address], { cwd, env: hostEnv });
-    // Propagate agy's own exit code. A detached-but-live terminal keeps running and returns 0.
-    const info = await spawnCapture([hcBin, "get", address, "--json"], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
-    try {
-      const parsed = info && info.exitCode === 0 ? JSON.parse(info.stdout) : null;
-      if (parsed && parsed.state === "finished") {
-        await spawnCapture([hcBin, "rm", address], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
-        if (typeof parsed.exit_code === "number") return parsed.exit_code;
-        return parsed.signal ? 128 : attachRes.exitCode;
-      }
-      if (parsed && parsed.state === "live") return 0;
-    } catch {}
-    return attachRes.exitCode;
-  }
-
-  // Path 4: Headless `-p` / `--print` / `--prompt` outer-loop compaction relay (NO `herdr`!)
-  let logicalConversationId = classification.conversationId;
-  let currentArgs = [...argv];
-  if (logicalConversationId) {
-    const mapped = resolveMappedConversationId(pluginDir, logicalConversationId);
-    if (mapped !== logicalConversationId) {
-      currentArgs = rewriteConversationArg(currentArgs, mapped);
-    }
-  }
-
-  // If compaction is disabled, run real `agy` directly WITHOUT setting headless cap-stop sentinel env vars
-  if (!isHeadlessCompactionEnabled(pluginDir, config)) {
-    const cleanChildEnv: Record<string, string | undefined> = { ...bypassEnv };
-    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_CAP"];
-    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_WARN"]; // legacy, no longer used
-    delete cleanChildEnv["AGY_FIXPACK_HEADLESS_SENTINEL"];
-    delete cleanChildEnv["AGY_FIXPACK_SESSION_FILE"];
-    const res = await spawnInherit([realAgy, ...currentArgs], { cwd, env: cleanChildEnv });
-    return res.exitCode;
-  }
-
-  const maxGens = deps.maxGenerations ?? MAX_HEADLESS_GENERATIONS;
-  const contextCap = clampContextCap(config.contextCap);
-  const sentinelDir = join(pluginDir, "headless-sentinels");
-  const handoffDir = join(pluginDir, "handoffs");
-  mkdirSync(sentinelDir, { recursive: true });
-  mkdirSync(handoffDir, { recursive: true });
-
-  const originalObjective = classification.headlessPrompt ?? "Continue the task from the handoff.";
-  pruneStaleHandoffs(handoffDir, Date.now());
-  let lastExitCode = 0;
-
-  for (let gen = 1; gen <= maxGens; gen += 1) {
-    const nonce = `${process.pid}-${gen}-${randomBytes(4).toString("hex")}`;
-    const sentinelFile = join(sentinelDir, `cap-${nonce}.json`);
-    const sessionFile = join(sentinelDir, `session-${nonce}.json`);
-    try { rmSync(sentinelFile, { force: true }); } catch {}
-    try { rmSync(sessionFile, { force: true }); } catch {}
-
-    const childEnv: Record<string, string | undefined> = {
-      ...bypassEnv,
-      AGY_FIXPACK_HEADLESS_CAP: String(contextCap),
-      AGY_FIXPACK_HEADLESS_SENTINEL: sentinelFile,
-      AGY_FIXPACK_SESSION_FILE: sessionFile,
-    };
-    delete childEnv["AGY_FIXPACK_HEADLESS_WARN"];
-    const requestFile = `${sentinelFile}.summary-request.json`;
-    try { rmSync(requestFile, { force: true }); } catch {}
-
-    const res = await spawnInherit([realAgy, ...currentArgs], { cwd, env: childEnv });
-    lastExitCode = res.exitCode;
-
-    let sentinel = parseSentinelFile(sentinelFile);
-    const observedSession = parseObservedSessionFile(sessionFile);
-    const request = parseSummaryRequestFile(requestFile);
-    try { rmSync(sentinelFile, { force: true }); } catch {}
-    try { rmSync(sessionFile, { force: true }); } catch {}
-    try { rmSync(requestFile, { force: true }); } catch {}
-    // The model may answer the summary request with SUMMARY_WRITTEN and end its turn before any further
-    // PreInvocation fires: a written summary file still means "relay", never "task finished".
-    const inSessionSummaryFile = sentinel?.summaryFile ?? (request?.summaryFile && existsSync(request.summaryFile) ? request.summaryFile : null);
-    let inSessionSummary: string | null = null;
-    if (inSessionSummaryFile) {
+    const hcSync = (args: string[]) => {
       try {
-        const text = readFileSync(inSessionSummaryFile, "utf8").trim();
-        if (text.length >= 80) inSessionSummary = text;
+        spawnSync(hcBin, args, { env: hostEnv as NodeJS.ProcessEnv, stdio: "ignore", timeout: 5_000, windowsHide: true });
       } catch {}
-      try { rmSync(inSessionSummaryFile, { force: true }); } catch {}
-    }
-    if (inSessionSummary && !sentinel && request) {
-      sentinel = { sessionId: request.sessionId, transcriptPath: request.transcriptPath, usedTokens: request.usedTokens, summaryFile: inSessionSummaryFile };
-    }
-
-    const activeSessionId = sentinel?.sessionId ?? observedSession?.sessionId ?? null;
-    if (activeSessionId) {
-      if (!logicalConversationId) {
-        logicalConversationId = activeSessionId;
-      } else if (logicalConversationId !== activeSessionId) {
-        recordConversationMapping(pluginDir, logicalConversationId, activeSessionId, nowFn());
-      }
-    }
-
-    if (!sentinel || !inSessionSummary) {
-      // Either the run finished below the cap, or the session never wrote its summary (it ignored the bounded
-      // requests, or the run ended first). There is nothing to relay: agy's own compaction handled the context
-      // and its exit code is the result.
-      if (request && !inSessionSummary) {
-        console.error("[agy-fixpack] The context cap was reached but the session did not write its handoff summary; agy's own compaction handled the context (no relay).");
-      }
-      return lastExitCode;
-    }
-
-    if (gen >= maxGens || !sentinel.transcriptPath || !existsSync(sentinel.transcriptPath)) {
-      return lastExitCode;
-    }
-
-    const bundle = await extractCompactionBundleAsync({
-      transcriptPath: sentinel.transcriptPath,
-      cwd,
-      rawUserTailTokens: config.rawUserTailTokens,
+    };
+    recordOwnedPane(pluginDir, address, process.pid);
+    // Closing the terminal window or killing the wrapper ends the pane too; the daemon reaps it if we die first.
+    const offSignal = (deps.onEndSignal ?? defaultOnEndSignal)(() => {
+      hcSync(["kill", address]);
+      hcSync(["rm", address]);
+      forgetOwnedPane(pluginDir, address);
+      process.exit(129);
     });
-    // The session summarized itself while its prompt cache was warm; L0/L2/L3 come from the extractor.
-    const fullHandoffPrompt = assembleFourLayerHandoff({ generation: gen, summaryText: inSessionSummary, bundle });
 
-    const bundleTokens = sentinel.usedTokens ?? bundle.telemetry.usedTokens;
-    // Unique per relay run (pid + random nonce) so concurrent headless relays never share a handoff file.
-    const handoffFile = join(handoffDir, `headless-gen-${gen + 1}-${nonce}.md`);
-    writeFileSync(
-      handoffFile,
-      [fullHandoffPrompt, "", "# Original Task (verbatim)", "", originalObjective].join("\n") + "\n",
-      "utf8",
-    );
-
-    const bootstrapPrompt = [
-      `[AGY-FIXPACK HANDOFF Gen #${gen + 1}]`,
-      `The previous generation reached ${bundleTokens.toLocaleString()} tokens (cap ${contextCap.toLocaleString()}) and was compacted.`,
-      `First read "${handoffFile}" with read_file: it holds the full working memory and, at the end, the original task verbatim.`,
-      `Then continue the task from where it stopped.`,
-    ].join(" ");
-
-    currentArgs = buildNextHeadlessArgs(argv, bootstrapPrompt);
+    try {
+      const attachRes = await spawnInherit([hcBin, "attach", address], { cwd, env: hostEnv });
+      const readInfo = async () => {
+        const info = await spawnCapture([hcBin, "get", address, "--json"], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
+        try {
+          return info && info.exitCode === 0 ? (JSON.parse(info.stdout) as { state?: string; exit_code?: unknown; signal?: unknown }) : null;
+        } catch {
+          return null;
+        }
+      };
+      let parsed = await readInfo();
+      if (parsed?.state === "live") {
+        // Detached (ctrl+\) or the attach dropped: leaving the terminal means leaving agy. Resume later with `agy -c`.
+        await spawnCapture([hcBin, "kill", address], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
+        for (let i = 0; i < 20 && parsed?.state === "live"; i += 1) {
+          await new Promise((r) => setTimeout(r, 250));
+          parsed = await readInfo();
+        }
+      }
+      await spawnCapture([hcBin, "rm", address], { cwd, env: hostEnv, timeoutMs: 5_000 }).catch(() => null);
+      if (parsed?.state === "finished" && typeof parsed.exit_code === "number") return parsed.exit_code;
+      return attachRes.exitCode;
+    } finally {
+      offSignal();
+      forgetOwnedPane(pluginDir, address);
+    }
   }
 
-  return lastExitCode;
+  // Path 4: headless `-p` -> the real agy; it compacts natively at the threshold (no herdr, no relay)
+  const res = await spawnInherit([realAgy, ...argv], { cwd, env: agyEnv });
+  return res.exitCode;
 }

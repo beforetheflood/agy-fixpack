@@ -12,6 +12,8 @@ export interface HerdrBridge {
   sendCommand(paneId: string, command: string): Promise<void>;
   /** Optional visible-screen reader (`hc read --lines 0 <pane>`) for unsent input-draft protection. */
   readScreen?(paneId: string): Promise<string | null>;
+  /** Ends a pane's program and removes the finished pane (`hc kill` + `hc rm`). */
+  endPane?(paneId: string): Promise<void>;
 }
 
 const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
@@ -21,7 +23,7 @@ const KNOWN_EMPTY_INPUT_PLACEHOLDER_RE =
 /**
  * Inspects the visible terminal screen of an `agy` pane (e.g. from `hc read --lines 0 <pane>`)
  * and returns `true` when the active bottom prompt box contains unsent user draft text.
- * Prevents keepalive pings or `/clear` compaction commands from concatenating onto or destroying user drafts.
+ * Prevents keepalive pings or `/compact` from concatenating onto or destroying user drafts.
  */
 export function hasPendingPromptDraft(screenText: string | null | undefined): boolean {
   if (!screenText || typeof screenText !== "string") return false;
@@ -360,6 +362,14 @@ export function createHcCliBridge(options: {
         return null;
       }
     },
+    async endPane(paneId: string): Promise<void> {
+      await execHcCli(options.hcBin, ["kill", paneId], timeoutMs, options.env).catch(() => null);
+      for (let i = 0; i < 20; i += 1) {
+        const res = await execHcCli(options.hcBin, ["rm", paneId], timeoutMs, options.env).catch(() => null);
+        if (res && res.code === 0) return;
+        await Bun.sleep(250);
+      }
+    },
   };
 }
 
@@ -423,6 +433,10 @@ export function createHerdrBridge(options: CreateHerdrBridgeOptions = {}): Herdr
       if (active.readScreen) return active.readScreen(paneId);
       if (hcBridge?.readScreen) return hcBridge.readScreen(paneId);
       return null;
+    },
+    async endPane(paneId: string): Promise<void> {
+      if (active.endPane) return active.endPane(paneId);
+      if (hcBridge?.endPane) return hcBridge.endPane(paneId);
     },
   };
 }

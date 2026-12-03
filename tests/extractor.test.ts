@@ -1,20 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import {
-  buildL3Pointer,
-  computeTokenTelemetry,
-  estimateTokens,
-  extractCompactionBundle,
-  extractL0HardState,
-  extractL2RawUserTail,
-  parseAgyTranscriptSteps,
-} from "../src/core/compaction/extractor.ts";
+import { computeTokenTelemetry, estimateTokens, parseAgyTranscriptSteps } from "../src/core/compaction/extractor.ts";
 import { KEEPALIVE_MARKER_PREFIX, LEGACY_KEEPALIVE_MARKER_PREFIX } from "../src/shared/types.ts";
 
 function jsonl(entries: unknown[]): string {
   return entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
 }
 
-describe("extractor: agy telemetry, CJK token math, L0/L2/L3", () => {
+describe("extractor: agy telemetry and CJK token math", () => {
   it("reads agy top-level usage, model, and lastPlannerCreatedAtMs on TokenTelemetry", () => {
     const t1 = "2026-11-28T10:00:00.000Z";
     const t2 = "2026-11-28T10:04:15.500Z";
@@ -61,106 +53,4 @@ describe("extractor: agy telemetry, CJK token math, L0/L2/L3", () => {
     expect(telemetry.usedTokens).toBe(155);
   });
 
-  it("extracts L0 deterministic hard state (commands, errors, modified files, background-work)", () => {
-    const raw = jsonl([
-      {
-        step_index: 1,
-        type: "PLANNER_RESPONSE",
-        status: "DONE",
-        content: "Running tests and editing",
-        tool_calls: [
-          { name: "edit_file", args: { Path: "src/app.ts" } },
-          { name: "run_command", args: { CommandLine: "bun test", IsDaemon: false } },
-          { name: "invoke_subagent", args: { Role: "Auditor", Prompt: "Check security" } },
-        ],
-      },
-      {
-        step_index: 2,
-        type: "GENERIC",
-        status: "DONE",
-        content: "FAIL src/app.test.ts\nAssertionError: expected 1 to be 2",
-      },
-    ]);
-    const steps = parseAgyTranscriptSteps(raw);
-    const l0 = extractL0HardState(steps, null);
-    expect(l0.modifiedFiles).toContain("src/app.ts");
-    expect(l0.recentCommands.length).toBe(1);
-    expect(l0.recentErrors.length).toBe(1);
-    expect(l0.backgroundWork.some((b) => b.includes("Auditor"))).toBe(true);
-    expect(l0.markdown).toContain("<background-work>");
-  });
-
-  it("extracts structured subagent handles (conversationId, logPath, running/replied/killed status) into L0", () => {
-    const id1 = "c42e85ff-551b-40eb-a966-ae0d68314d25";
-    const id2 = "d9f9721d-ebb0-4619-818e-7b76a824ac21";
-    const raw = jsonl([
-      {
-        step_index: 10,
-        type: "PLANNER_RESPONSE",
-        status: "DONE",
-        content: "Spawning auditors",
-        tool_calls: [
-          { name: "invoke_subagent", args: { Role: "Delta Auditor", TypeName: "research", Prompt: "Audit delta" } },
-          { name: "invoke_subagent", args: { Role: "Live Watcher", TypeName: "self", Prompt: "Watch build" } },
-        ],
-      },
-      {
-        step_index: 11,
-        type: "GENERIC",
-        status: "DONE",
-        content: `Created the following subagent:\n{\n  "conversationId": "${id1}",\n  "logAbsoluteUri": "file:///C:/Users/Test/.gemini/antigravity/brain/${id1}/.system_generated/logs/transcript.jsonl"\n}`,
-      },
-      {
-        step_index: 12,
-        type: "GENERIC",
-        status: "DONE",
-        content: `Created the following subagent:\n{\n  "conversationId": "${id2}",\n  "logAbsoluteUri": "file:///C:/Users/Test/.gemini/antigravity/brain/${id2}/.system_generated/logs/transcript.jsonl"\n}`,
-      },
-      {
-        step_index: 13,
-        type: "SYSTEM_MESSAGE",
-        status: "DONE",
-        content: `[Message] timestamp=2026-11-28T09:51:12Z sender=${id1} priority=MESSAGE_PRIORITY_HIGH content=Audit complete`,
-      },
-    ]);
-    const steps = parseAgyTranscriptSteps(raw);
-    const l0 = extractL0HardState(steps, null);
-    expect(l0.subagents.length).toBe(2);
-    expect(l0.subagents[0]).toEqual({
-      conversationId: id1,
-      role: "Delta Auditor",
-      typeName: "research",
-      logPath: `C:/Users/Test/.gemini/antigravity/brain/${id1}/.system_generated/logs/transcript.jsonl`,
-      status: "replied",
-    });
-    expect(l0.subagents[1]?.status).toBe("running");
-    expect(l0.markdown).toContain("### Subagent Handles");
-  });
-
-  it("retains verbatim L2 user tail while skipping both new and legacy keepalive pings and builds L3 archive pointer", () => {
-    const raw = jsonl([
-      { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nFirst requirement\n</USER_REQUEST>" },
-      { step_index: 2, type: "USER_INPUT", status: "DONE", content: `${KEEPALIVE_MARKER_PREFIX}abc] Reply OK` },
-      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "OK" },
-      { step_index: 4, type: "USER_INPUT", status: "DONE", content: `${LEGACY_KEEPALIVE_MARKER_PREFIX}old] Reply OK` },
-      { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "OK" },
-      { step_index: 6, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nSecond critical constraint\n</USER_REQUEST>" },
-    ]);
-    const steps = parseAgyTranscriptSteps(raw);
-    const l2 = extractL2RawUserTail(steps, 20_000);
-    expect(l2).toContain("First requirement");
-    expect(l2).toContain("Second critical constraint");
-    expect(l2).not.toContain(KEEPALIVE_MARKER_PREFIX);
-    expect(l2).not.toContain(LEGACY_KEEPALIVE_MARKER_PREFIX);
-
-    const l3 = buildL3Pointer("/tmp/session/transcript_full.jsonl", steps);
-    expect(l3).toContain("/tmp/session/transcript_full.jsonl");
-    expect(l3).toContain("0, 6");
-
-    const bundle = extractCompactionBundle({
-      transcriptPath: "/tmp/session/transcript_full.jsonl",
-      rawJsonl: raw,
-    });
-    expect(bundle.l2RawUserTail).toContain("Second critical constraint");
-  });
 });

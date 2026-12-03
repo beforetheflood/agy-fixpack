@@ -25,7 +25,6 @@ export interface AgyStore {
   cwd?: string | null;
 }
 
-export type CompactionStrategy = "clear-splice" | "native-compact";
 
 export interface AgyFixpackKeepaliveConfig {
   enabled: boolean;
@@ -104,17 +103,12 @@ export interface AgyFixpackAutoApproveRules {
 }
 
 export interface AgyFixpackConfig {
-  /** Customizable context cap in tokens (30k-450k); default 400_000. */
+  /** Token count at which agy compacts (30k-450k), handed to agy as AGY_CLI_AUTO_COMPACT_OVERRIDE; default 400_000. */
   contextCap: number;
-  /** Raw user tail budget retained verbatim (Codex-style); default 20_000. */
-  rawUserTailTokens: number;
-  /** Auto-trigger compaction when context reaches contextCap; default true. */
+  /** Hand agy the contextCap threshold; when false agy compacts at its own default. Default true. */
   autoCompact: boolean;
-  /** Cooldown between automatic compactions per pane (ms); default 90_000. */
+  /** Wait after a failed Idle-to-Compact before trying again (ms); default 90_000. */
   compactCooldownMs: number;
-  strategy: CompactionStrategy;
-  /** How long a compaction waits for the live session to write its handoff summary (ms); default 60_000. */
-  summaryTimeoutMs: number;
   keepalive: AgyFixpackKeepaliveConfig;
   statusline: AgyFixpackStatusLineConfig;
   autoApproveJudge: AgyFixpackAutoApproveJudgeConfig;
@@ -162,7 +156,7 @@ export interface KeepalivePaneState {
   lastPingStepIndex: number | null;
   prevPromptTokensBeforePing: number | null;
   /** Why keepalive is not scheduling pings right now (surfaced in the statusLine), null when active. */
-  inactiveReason?: "disabled" | "model" | "min-tokens" | "max-pings" | "cold" | null;
+  inactiveReason?: "disabled" | "model" | "min-tokens" | "max-pings" | "cold" | "busy" | null;
   /** Set when Idle-to-Compact fired in the current idle stretch (at most once per stretch). */
   idleCompactRequestedAtMs?: number | null;
 }
@@ -247,7 +241,7 @@ export interface HookInstallStatus {
   hooksFilePath: string;
   installed: boolean;
   sessionStartInstalled: boolean;
-  headlessCapInstalled: boolean;
+  compactRestoreInstalled: boolean;
   autoApproveInstalled: boolean;
   outputFilterInstalled: boolean;
   stopGuardInstalled: boolean;
@@ -384,11 +378,8 @@ export const DEFAULT_AUTO_APPROVE_RULES: AgyFixpackAutoApproveRules = {
 
 export const DEFAULT_AGY_FIXPACK_CONFIG: AgyFixpackConfig = {
   contextCap: CONTEXT_CAP_DEFAULT_TOKENS,
-  rawUserTailTokens: 20_000,
   autoCompact: true,
   compactCooldownMs: 90_000,
-  strategy: "clear-splice",
-  summaryTimeoutMs: 60_000,
   keepalive: {
     enabled: false,
     intervalsSec: [KEEPALIVE_GEMINI4_DEFAULT_SEC],

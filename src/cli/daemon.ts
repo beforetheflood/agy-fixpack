@@ -3,7 +3,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statS
 import { dirname, join } from "node:path";
 import type { HerdrPane, InstalledManifest, SafetyAlert } from "../shared/types.ts";
 import { resolveAgyStoreFromHook } from "../core/agy-binding.ts";
-import { executeCompactionForPane, tickAgyCompactionMonitor } from "../core/compaction/controller.ts";
+import { executeCompactionForPane, tickAgyTelemetry } from "../core/compaction/controller.ts";
+import { reapOrphanedPanes } from "../core/owned-panes.ts";
 import {
   createHerdrBridge,
   type HerdrBridge,
@@ -308,34 +309,20 @@ export async function runDaemonTick(ctx: DaemonTickContext): Promise<DaemonTickS
     }
   }
 
-  const getPaneStatus = async (paneId: string): Promise<HerdrPane["agent_status"] | null> => {
-    try {
-      const fresh = await bridge.listPanes();
-      return fresh.find((p) => p.pane_id === paneId)?.agent_status ?? null;
-    } catch {
-      return null;
-    }
-  };
+  // Panes the wrapper opened in a terminal that is gone (wrapper killed before it could end them).
+  if (bridge.endPane) {
+    const endPane = bridge.endPane.bind(bridge);
+    await reapOrphanedPanes(store.pluginDir, new Set(allPanes.map((p) => p.pane_id)), endPane).catch(() => []);
+  }
 
-  // Same wiring for threshold compaction and Idle-to-Compact (both need resolveSession to confirm the /clear rotation).
+  if (agyPanes.length > 0) tickAgyTelemetry(agyPanes, { store });
+
   const compactionDeps = {
     store,
     bridge,
     now: nowFn,
-    sendLine: (paneId: string, line: string) => bridge.sendPrompt(paneId, line),
     sendCommand: (paneId: string, cmd: string) => bridge.sendCommand(paneId, cmd),
-    getPaneStatus,
-    resolveSession: async (pane: HerdrPane): Promise<string | null> => {
-      if (ctx.resolveSession) {
-        return (await ctx.resolveSession(pane).catch(() => null))?.session ?? null;
-      }
-      return resolveAgyStoreFromHook(pane, { stateDir })?.session ?? null;
-    },
   };
-
-  if (agyPanes.length > 0) {
-    await tickAgyCompactionMonitor(agyPanes, compactionDeps);
-  }
 
   const warmedPanes =
     agyPanes.length > 0
@@ -376,7 +363,7 @@ function printHelp(lang: CliLang): void {
   console.log(
     tr(
       lang,
-      `agy-fixpack background daemon (Tier 2: compaction, keepalive and safety monitoring for agy panes in herdr)
+      `agy-fixpack background daemon (Tier 2: keepalive, Idle-to-Compact and safety monitoring for agy panes in herdr)
 
 Usage:
   agy-fixpack daemon [options]
@@ -391,7 +378,7 @@ Options:
   --json                Emit machine-readable JSON tick summary
   -h, --help            Show this help message
 `,
-      `agy-fixpack 后台守护进程（Tier 2：为 herdr 中的 agy 窗格提供压缩、缓存保活和安全监控）
+      `agy-fixpack 后台守护进程（Tier 2：为 herdr 中的 agy 窗格提供缓存保活、空闲后压缩和安全监控）
 
 用法：
   agy-fixpack daemon [选项]
@@ -483,8 +470,7 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
         tickIntervalMs: opts.intervalMs,
       });
       logSummary(summary);
-      // A compaction started by this tick runs in the background; exiting now could leave the pane cleared
-      // without its handoff bootstrap.
+      // An Idle-to-Compact started by this tick runs in the background; wait for its CHECKPOINT.
       await store.drainInFlightCompactions();
       return summary.ok ? 0 : 1;
     } finally {
@@ -581,7 +567,7 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
         process.off("SIGTERM", onSigTerm);
         resolveExit(0);
       };
-      // Let the current tick and any compaction it started (summary -> /clear -> bootstrap) finish first.
+      // Let the current tick and any native /compact it started finish first.
       void (async () => {
         try {
           if (inFlight) await inFlight;

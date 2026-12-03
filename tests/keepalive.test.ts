@@ -406,7 +406,6 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
       try {
         const store = new AgyFixpackState(dir);
         store.updateConfig({
-          rawUserTailTokens: 20_000,
           keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 2, minTokensRoi: 120_000, jitterSec: 0, compactOnMaxPings: enabled },
         });
         const pane = makePane("pane-ic", "agy", "idle");
@@ -446,7 +445,6 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
     try {
       const store = new AgyFixpackState(dir);
       store.updateConfig({
-        rawUserTailTokens: 20_000,
         keepalive: { enabled: true, intervalsSec: [195], maxPingsPerIdle: 5, minTokensRoi: 120_000, jitterSec: 0, compactOnMaxPings: true },
       });
       const pane = makePane("pane-cold", "agy", "idle");

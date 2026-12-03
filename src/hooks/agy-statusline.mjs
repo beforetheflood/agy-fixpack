@@ -599,7 +599,11 @@ function loadFixpackRuntimeContext(stateDir, payload) {
 
   const slCfg = (cfg.statusline && typeof cfg.statusline === "object") ? cfg.statusline : {};
   const preset = slCfg.preset === "compact" || slCfg.preset === "full" ? slCfg.preset : "balanced";
-  const contextCap = clampCap(typeof cfg.contextCap === "number" ? cfg.contextCap : CONTEXT_CAP_DEFAULT);
+  // The compaction threshold agy-fixpack hands agy (AGY_CLI_AUTO_COMPACT_OVERRIDE). When the feature is off agy
+  // compacts at its own default, so the bar uses agy's context window instead.
+  const manifest = pluginDir ? readJsonSafe(join(pluginDir, "installed-manifest.json")) : null;
+  const compactionOn = cfg.autoCompact !== false && manifest?.selections?.moduleA?.contextCompaction400k !== false;
+  const contextCap = compactionOn ? clampCap(typeof cfg.contextCap === "number" ? cfg.contextCap : CONTEXT_CAP_DEFAULT) : null;
 
   // Tier-2 liveness: the daemon writes a heartbeat into state.json after every tick.
   const hb = st.daemon && typeof st.daemon === "object" ? st.daemon : null;
@@ -693,12 +697,13 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
     return compact ? style("T2:-", ANSI.yellow) : `${style("Tier2:", ANSI.brightBlue)} ${style("not managing this pane", ANSI.yellow)}`;
   }
   const pieces = [];
-  const gen = typeof pr.generation === "number" && pr.generation >= 1 ? pr.generation : 1;
-  pieces.push(style(`Gen #${gen}`, ANSI.brightCyan));
 
   const ka = pr.keepalive && typeof pr.keepalive === "object" ? pr.keepalive : null;
   if (ka) {
-    if (ka.inactiveReason === "model") {
+    if (ka.inactiveReason === "busy") {
+      // A turn (or a long synchronous tool) is running: a ping would only queue behind it and interrupt the task.
+      pieces.push(style("KA paused(busy)", ANSI.yellow));
+    } else if (ka.inactiveReason === "model") {
       pieces.push(style("KA n/a(model)", ANSI.gray));
     } else if (ka.inactiveReason === "min-tokens") {
       pieces.push(style("KA <min", ANSI.gray));
@@ -716,6 +721,7 @@ function formatTier2Badge(runtimeCtx, compact, colorize = false) {
       pieces.push(style("KA off", ANSI.gray));
     }
   }
+  if (pieces.length === 0) pieces.push(style("on", ANSI.green));
   const joiner = colorize ? ` ${ANSI.gray}·${ANSI.reset} ` : " · ";
   return compact ? pieces.join(colorize ? `${ANSI.gray}·${ANSI.reset}` : "·") : `${style("Tier2:", ANSI.brightBlue)} ${pieces.join(joiner)}`;
 }
@@ -811,7 +817,10 @@ export function formatStatusLine(payload, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const runtimeCtx = opts.runtimeCtx ?? loadFixpackRuntimeContext(stateDir, safePayload);
   const sl = { ...runtimeCtx.statusline, ...(opts.statuslineOverrides || {}) };
-  const contextCap = clampCap(opts.contextCap ?? runtimeCtx.contextCap);
+  const metricsForCap = opts.metrics ?? extractContextMetrics(safePayload);
+  const customCap = opts.contextCap ?? runtimeCtx.contextCap;
+  const nativeCap = metricsForCap.nativeWindowSize;
+  const contextCap = typeof customCap === "number" ? Math.min(clampCap(customCap), nativeCap || Infinity) : nativeCap;
 
   const noColor = Boolean(
     opts.noColor ?? (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== ""),

@@ -844,14 +844,47 @@ function buildDoctorReport(options: DoctorOptions, toolchain: ToolchainEntry[]):
       });
     }
   }
-  // 3. Compaction postponed or failing on a pane (e.g. the session did not write its summary -> /clear not sent)
+  // 3. Option combinations that silently do nothing
+  if (manifestRaw) {
+    const sel = manifestRaw.selections;
+    const cfg = store.getConfig();
+    if (sel.moduleA.keepaliveCacheWarm && manifestRaw.sessionBindingEnabled === false) {
+      health.push({
+        id: "keepalive-needs-binding",
+        message: "Cache keepalive is on, but the session binding hook is off: the daemon cannot tell which conversation a pane runs, so keepalive and Idle-to-Compact never act.",
+        fix: "agy-fixpack feature install session-binding",
+      });
+    }
+    if (sel.moduleA.keepaliveCacheWarm && sel.moduleA.contextCompaction400k && cfg.keepalive.minTokensRoi >= cfg.contextCap) {
+      health.push({
+        id: "keepalive-roi-above-cap",
+        message: `keepalive.minTokensRoi (${cfg.keepalive.minTokensRoi.toLocaleString()}) is not below the compaction cap (${cfg.contextCap.toLocaleString()}): agy compacts before keepalive would start, so it never runs.`,
+        fix: "agy-fixpack feature config keepalive --set minTokensRoi=<lower value>  (or raise compaction contextCap)",
+      });
+    }
+    if (sel.moduleA.contextCompaction400k && !sel.agyShim) {
+      health.push({
+        id: "cap-needs-wrapper",
+        message: `The compaction cap (${cfg.contextCap.toLocaleString()}) only reaches agy started through \`agy-fixpack agy\` or the agy-shim; a plain \`agy\` compacts at agy's own default.`,
+        fix: "agy-fixpack feature install agy-shim  (or start sessions with agy-fixpack agy)",
+      });
+    }
+    if (sel.moduleD !== "smart-pretooluse-gate" && cfg.autoApproveJudge.enabled) {
+      health.push({
+        id: "judge-needs-smart-gate",
+        message: `The L2 judge is enabled, but the approval strategy is '${sel.moduleD}': the judge only runs with smart-pretooluse-gate.`,
+        fix: "agy-fixpack feature config auto-approve --set mode=smart-pretooluse-gate",
+      });
+    }
+  }
+  // 4. Idle-to-Compact failing on a pane (e.g. /compact sent but no CHECKPOINT appeared)
   for (const rt of store.listPanes()) {
     const err = rt.lastError;
     if (!err) continue;
     health.push({
       id: "compaction-error",
       message: `Pane ${rt.paneId}: ${err}`,
-      fix: "Nothing is lost: the session keeps its context and compaction is retried after the cooldown. If it keeps failing, check that the agent can write files in its workspace, or raise summaryTimeoutMs (agy-fixpack feature config compaction --set summaryTimeoutMs=120000).",
+      fix: "Nothing is lost: the session keeps its context and Idle-to-Compact is retried after the cooldown. Check that the pane accepts input (no open dialog) and that agy's own `/compact` works there.",
     });
   }
   const prefixBudget = auditTurn0PrefixBudget(home, projectDir);

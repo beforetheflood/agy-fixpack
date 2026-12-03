@@ -163,7 +163,7 @@ export async function runFeatureCli(argv: readonly string[] = process.argv.slice
       console.log(
         tier === 1
           ? tr(lang, "\n  [Tier 1 — Native agy CLI Hooks, Rules & Status Bar]", "\n  [Tier 1 — 原生 agy CLI 钩子、规则与状态栏]")
-          : tr(lang, "\n  [Tier 2 — Drop-in Runtime, Shim, Compaction & Keepalive]", "\n  [Tier 2 — 兼容包装器、压缩接力与缓存保活运行时]"),
+          : tr(lang, "\n  [Tier 2 — Drop-in Runtime, Shim, Compaction & Keepalive]", "\n  [Tier 2 — 兼容包装器、压缩与缓存保活运行时]"),
       );
       for (const f of features.filter((x) => x.tier === tier)) {
         const stateLabel = f.enabled ? tr(lang, "ENABLED", "已启用") : tr(lang, "DISABLED", "未启用");

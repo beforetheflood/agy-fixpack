@@ -7,13 +7,10 @@ import { join, resolve } from "node:path";
 import { isSubagentPayload, writePaneBinding } from "../src/hooks/agy-session-start.mjs";
 // @ts-expect-error zero-dep ESM hook script
 import { isSubagentPayload as stopGuardIsSubagent } from "../src/hooks/agy-stop-guard.mjs";
-import { buildInSessionSummaryInstruction } from "../src/shared/summary-instruction.mjs";
 import { installAgyFixpackHooks } from "../src/core/agy-binding.ts";
 import { buildKeepalivePingText } from "../src/core/keepalive.ts";
 import { parseHcTerminalsToPanes } from "../src/core/herdr-bridge.ts";
 import { herdrHostEnv, runAgyWrapper } from "../src/core/agy-wrapper.ts";
-import { renderConversation, runHistoryCli } from "../src/cli/history.ts";
-import { parseAgyTranscriptSteps } from "../src/core/compaction/extractor.ts";
 
 const HOOK = resolve(import.meta.dir, "..", "src", "hooks", "agy-session-start.mjs");
 
@@ -110,10 +107,6 @@ describe("keepalive and summary wording", () => {
     expect(text).toBe("[AGY_FIXPACK_KEEPALIVE:abc-1] Reply exactly: OK");
   });
 
-  it("the in-session summary leaves heartbeat turns out", () => {
-    const text = buildInSessionSummaryInstruction({ mode: "interactive", markerPrefix: "[X:", tag: "t", summaryFile: "/s.md" });
-    expect(text).toContain("Leave out cache keep-warm turns");
-  });
 });
 
 describe("herdr host environment", () => {
@@ -164,57 +157,5 @@ describe("herdr pane detection", () => {
     expect(panes.find((p) => p.pane_id === "t5")?.agent).toBe("agy");
     // hc builds that report no `agent` field still fall back to argv.
     expect(panes.find((p) => p.pane_id === "t6")?.agent).toBe("agy");
-  });
-});
-
-describe("agy-fixpack history", () => {
-  const line = (o: unknown) => JSON.stringify(o);
-  const transcript = [
-    line({ step_index: 0, source: "USER", type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>refactor auth</USER_REQUEST>" }),
-    line({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Done, auth refactored." }),
-    line({ step_index: 2, source: "USER", type: "USER_INPUT", status: "DONE", content: "[AGY_FIXPACK_KEEPALIVE:k1] Reply exactly: OK" }),
-    line({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "OK" }),
-  ].join("\n");
-
-  it("prints the conversation without heartbeat turns", () => {
-    const out = renderConversation(parseAgyTranscriptSteps(transcript), "en");
-    expect(out).toContain("> refactor auth");
-    expect(out).toContain("Done, auth refactored.");
-    expect(out).not.toContain("KEEPALIVE");
-    expect(out.split("\n")).not.toContain("OK");
-  });
-
-  it("lists a pane's generations and shows an earlier one", async () => {
-    const root = mkdtempSync(join(tmpdir(), "agyfx-hist-"));
-    try {
-      const plugin = join(root, "agy-fixpack");
-      mkdirSync(plugin, { recursive: true });
-      const t1 = join(root, "t1.jsonl");
-      writeFileSync(t1, transcript + "\n");
-      const seg = (generation: number, sessionId: string, transcriptPath: string, endedAt: string | null) => ({
-        generation, sessionId, transcriptPath, startedAt: "2026-12-03T00:00:00Z", endedAt,
-        summaryText: null, tokensBefore: null, tokensAfter: null, lastStepIndex: null,
-      });
-      writeFileSync(
-        join(plugin, "state.json"),
-        JSON.stringify({ version: 1, panes: { t1r: { generation: 2, segments: [seg(1, "old-1", t1, "2026-12-03T01:00:00Z"), seg(2, "new-2", join(root, "t2.jsonl"), null)] } } }),
-      );
-      const logs: string[] = [];
-      const orig = console.log;
-      console.log = (...a: unknown[]) => { logs.push(a.join(" ")); };
-      try {
-        expect(await runHistoryCli(["t1r", "--state-dir", root, "--lang", "en"])).toBe(0);
-        expect(await runHistoryCli(["t1r", "--show", "1", "--state-dir", root, "--lang", "en"])).toBe(0);
-      } finally {
-        console.log = orig;
-      }
-      const all = logs.join("\n");
-      expect(all).toContain("Gen #1  old-1");
-      expect(all).toContain("Gen #2  new-2");
-      expect(all).toContain("> refactor auth");
-      expect(statSync(join(plugin, "state.json")).size).toBeGreaterThan(0);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
   });
 });
