@@ -98,7 +98,7 @@ So keepalive checks the result of every ping:
   - **hit:** keep the interval (up to `maxPingsPerIdle` pings per idle stretch, default 5);
   - **first miss:** tighten to `120s` and try again;
   - **miss at `120s`:** stop until your next turn.
-- **Idle-to-Compact (optional, off by default, `compactOnMaxPings`).** Once the last allowed ping is spent and you are still away one more interval, the daemon types agy's native `/compact` once and waits for its `CHECKPOINT`, so returning later does not re-read the whole context.
+- **Idle-to-Compact (optional, off by default, `compactOnMaxPings`).** Once the last allowed ping is spent and you are still away one more interval, the daemon types agy's native `/compact` once and waits for its `CHECKPOINT`, so returning later does not re-read the whole context. When keepalive stops early on a cold cache, it compacts at once: waiting another interval would only risk a full cold read when the user returns.
 - **Timed from the last model request.** The cache expires by the time of the last request, so that is what keepalive counts from, not herdr's status. agy moves any command running longer than about 10 s to a background task; while it (or a subagent) runs, herdr reports `working` although the model only waits. Measured: a ping then is answered at once and the task keeps running, so keepalive pings such a pane. While agy shows its model-turn spinner a typed message waits for the running step and joins the task, so keepalive never types then (`KA paused(busy)` after two minutes).
 
 ---

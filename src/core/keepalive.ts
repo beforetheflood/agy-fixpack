@@ -214,7 +214,7 @@ export async function warmPaneOnce(
 
 /**
  * Idle-to-Compact (optional, `keepalive.compactOnMaxPings`): the user stayed away through the whole keepalive
- * stretch plus one more interval.
+ * stretch plus one more interval, or keepalive gave up on a cold cache after at least one ping (then at once).
  */
 /** Below this size a native /compact saves too little to be worth a model call. */
 const IDLE_COMPACT_MIN_TOKENS = 20_000;
@@ -228,6 +228,7 @@ async function maybeIdleCompact(
   now: number,
   store: AgyFixpackState,
   deps: KeepaliveDeps,
+  opts: { cacheCold?: boolean } = {},
 ): Promise<void> {
   const lastInterval = (rt.keepalive.currentIntervalSec ?? resolveKeepaliveIntervalSec(config, modelFamily, rt.keepalive.downgradedTo120s, 0) ?? 0) * 1000;
   const cooldownOk = rt.lastCompactedAtMs === null || now - rt.lastCompactedAtMs >= config.compactCooldownMs;
@@ -239,8 +240,9 @@ async function maybeIdleCompact(
     (rt.keepalive.idleCompactRequestedAtMs ?? null) !== null ||
     usedTokens <= IDLE_COMPACT_MIN_TOKENS ||
     rt.keepalive.lastPingAtMs === null ||
-    lastInterval <= 0 ||
-    now - rt.keepalive.lastPingAtMs < lastInterval
+    // A warm cache is worth one more interval for the user to come back to; a cold one is not: waiting only risks
+    // the user returning to a full cold read.
+    (!opts.cacheCold && (lastInterval <= 0 || now - rt.keepalive.lastPingAtMs < lastInterval))
   ) {
     return;
   }
@@ -419,10 +421,10 @@ export async function tickAgyKeepaliveMonitor(
     if (rt.keepalive.abortedByCold120s) {
       rt.keepalive.inactiveReason = "cold";
       rt.keepalive.nextPingAtMs = null;
-      // The cache already went cold. Idle-to-Compact still runs: the native /compact pays one cold read now,
-      // but the user would pay that same cold read on return anyway, and afterwards works on a small context
-      // instead of re-reading the full one on every turn.
-      await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps);
+      // The cache already went cold. Idle-to-Compact runs right away, without the extra interval: the native /compact
+      // pays one cold read now, the user would pay that same cold read on return anyway, and afterwards works on a
+      // small context instead of re-reading the full one on every turn.
+      await maybeIdleCompact(pane, rt, config, modelFamily, usedTokens, now, store, deps, { cacheCold: true });
       rt.keepalive.currentIntervalSec = null;
       continue;
     }

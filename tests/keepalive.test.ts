@@ -523,7 +523,7 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
     }
   });
 
-  it("Idle-to-Compact is off by default and still runs (when enabled) after keepalive aborted on a cold cache", async () => {
+  it("Idle-to-Compact is off by default and runs at once (when enabled) after keepalive aborted on a cold cache", async () => {
     expect(new AgyFixpackState(join(tmpdir(), "agy-fixpack-ka-default-unused"), { persist: false }).getConfig().keepalive.compactOnMaxPings).toBe(false);
     const dir = mkdtempSync(join(tmpdir(), "agy-fixpack-ka-idlecompact-cold-"));
     try {
@@ -548,13 +548,14 @@ describe("keepalive: closed-loop state machine, model families, timestamp anchor
       expect(store.getPane("pane-cold")!.keepalive.pingsInCurrentIdle).toBe(1);
       // The ping missed the cache twice: keepalive gave up for this idle stretch.
       store.getPane("pane-cold")!.keepalive.abortedByCold120s = true;
-      now += 100_000;
-      await tickAgyKeepaliveMonitor([pane], deps);
-      expect(compacted).toEqual([]);
-      now += 100_000;
+      // A cold cache is not worth waiting another interval for: compact on the next tick.
+      now += 15_000;
       await tickAgyKeepaliveMonitor([pane], deps);
       expect(store.getPane("pane-cold")!.keepalive.inactiveReason).toBe("cold");
       expect(compacted).toEqual(["pane-cold"]);
+      now += 400_000;
+      await tickAgyKeepaliveMonitor([pane], deps);
+      expect(compacted).toEqual(["pane-cold"]); // at most once per idle stretch
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
